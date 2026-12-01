@@ -19,6 +19,38 @@ Historical tags `a22x-v135` (#95), `a22x-v142` (#100),
 See [source identity and validation](../docs/KERNEL-SYNC-20261104.md)
 and the [prebuilt v144 image](../releases/v144/README.md).
 
+## BOOT kernel #166 (v148)
+
+Kernel #166 is the system's BOOT kernel for every panel of the SM-A226B:
+kernel #138 (branch `a22x-boot`, #107 plus seven commits) with what the
+recovery's kernel #164 added for the other panels, ported commit by commit
+onto the system kernel, not the recovery kernel taken as it is. Branch
+[`a22x-boot`](https://github.com/Dodaskot/linux-a22x/tree/a22x-boot), tag
+`a22x-boot-kernel166`, commit `e9a60ea717bf…`, tree `78b50cdcc295…`;
+patches [a22x-boot/0001–0036](a22x-boot/) above #107 (`79a09eba2`) give that
+tree exactly; config [a22x-boot-k166.config](config/a22x-boot-k166.config).
+
+- 0008–0014, 0021, 0023, 0026, 0030: Novatek NT36675 SPI touch (flashless,
+  `novatek_ts_fw.bin`), identified before it claims the shared chip select;
+  double tap to wake; the charger state told to the chip.
+- 0015–0020, 0022, 0028: display selection by panel: the Tianma NT36672C
+  panel natively (and, with 0031, the Truly one); otherwise the bootloader's
+  framebuffer and display power domain are kept.
+- 0029: Himax: optional double tap to wake (panel sleeping with its rails on;
+  off by default).
+- 0031–0033: Truly FT8722 and TXD ILI7807S panels with their FocalTech and
+  ILITEK touch (firmware built in).
+- 0024, 0027: USB gadget (MUSB) fixes; 0025: Panfrost; 0034: a log format.
+- 0035–0036: device tree: `mmc0`/`mmc1` aliases; torch up to 175 mA.
+
+The recovery's Android-decryption stack (TEEgris, dm-default-key, fscrypt
+hooks), its boot splash and its smaller configuration are not part of it. The
+config is the #138 one plus the drivers above and general options the
+recovery's kernel had: `UNICODE`, f2fs compression and security labels,
+`FS_VERITY`, `QFMT_V2`, `DM_SNAPSHOT`, `ANDROID_BINDERFS`, `BT_HCIVHCI`. The
+image uses `mt6833-samsung-a22x-nfc-experimental.dtb`, the same device tree
+as v145–v147 plus the touch node, the aliases and the torch limit.
+
 ## BOOT kernel #122 and recovery kernel #123
 
 Both kernels add six commits to kernel #107 (`79a09eba2`). The first four are

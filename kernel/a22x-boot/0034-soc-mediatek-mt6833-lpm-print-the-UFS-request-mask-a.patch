@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dodaskot <pessdres@gmail.com>
+Date: Sun, 22 Nov 2026 17:17:28 +0100
+Subject: [PATCH 34/36] soc: mediatek: mt6833-lpm: print the UFS request mask
+ as u32
+
+ufs_request_status_show() prints "request & SPM_UFS_REQ_MASK" with a
+32-bit conversion, while the expression is wider than that. Cast it to
+u32, as recovery kernel #164 does (the hunk of its diag1 base commit
+f43b7ca15652 that is not part of the recovery's decryption diagnostics).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/soc/mediatek/mtk-mt6833-lpm.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/soc/mediatek/mtk-mt6833-lpm.c b/drivers/soc/mediatek/mtk-mt6833-lpm.c
+index f477e01b7d2b..a462db0321de 100644
+--- a/drivers/soc/mediatek/mtk-mt6833-lpm.c
++++ b/drivers/soc/mediatek/mtk-mt6833-lpm.c
+@@ -807,7 +807,7 @@ static ssize_t ufs_request_status_show(struct device *dev,
+ 		"result=%d\nrecovery=%d\nleaf_held=%u\nsource_held=%u\n",
+ 		lpm->ufs_request_cleanup, lpm->ufs_request_fault,
+ 		lpm->ufs_request_saved_xo, lpm->ufs_request_last_xo,
+-		request, request & SPM_UFS_REQ_MASK, lpm->ufs_request_clears,
++		request, (u32)(request & SPM_UFS_REQ_MASK), lpm->ufs_request_clears,
+ 		lpm->ufs_request_result, lpm->ufs_request_recovery,
+ 		lpm->ufs_clocks_held, lpm->ufs_sources_held);
+ }

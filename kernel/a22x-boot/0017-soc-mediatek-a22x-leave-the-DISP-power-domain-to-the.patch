@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dodaskot <pessdres@gmail.com>
+Date: Thu, 19 Nov 2026 20:46:38 +0100
+Subject: [PATCH 17/36] soc: mediatek: a22x: leave the DISP power domain to the
+ bootloader
+
+The previous change disabled the whole /display-ml bus. On a JDI phone
+with force_fallback=1 that removed the clock provider that the DISP power
+domain lists, the power controller stayed in deferred probe and no power
+domain registered, so consys (Wi-Fi) and the GPU could not probe either.
+
+The beta4 tree that works on a Tianma NT36672C phone has no DISP (and no
+MD1) power domain at all. In the fallback, disable the DISP power domain
+node, which the power controller skips as unavailable, and the display
+clock controller that only it referenced. The LPM and modem nodes are
+left as they were.
+
+Refs: Dodaskot/mainline-recovery#3
+---
+ .../soc/mediatek/mtk-a22x-display-select.c    | 19 +++++++++----------
+ 1 file changed, 9 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/soc/mediatek/mtk-a22x-display-select.c b/drivers/soc/mediatek/mtk-a22x-display-select.c
+index a0fcf8559984..88866c087d64 100644
+--- a/drivers/soc/mediatek/mtk-a22x-display-select.c
++++ b/drivers/soc/mediatek/mtk-a22x-display-select.c
+@@ -42,17 +42,16 @@ static const char * const a22x_fallback_disable[] = {
+ 	"/regulator-panel-vsp",
+ 	"/regulator-panel-vsn",
+ 	/*
+-	 * Not in the simple-framebuffer devicetree that works on non-JDI panels
+-	 * (recovery 1.0.2.2-beta4 on a Tianma NT36672C phone). With them left on,
+-	 * beta5 lost the picture about 50 s after boot and the TDDI touch reports
+-	 * failed their checksum from then on (mainline-recovery issue #3). The
+-	 * fallback now matches that working tree: the whole native display bus
+-	 * (including its clock controller), the low-power controller and the
+-	 * modem power controller stay off.
++	 * The native tree adds a DISP power domain that the simple-framebuffer tree
++	 * of beta4 (working on a Tianma NT36672C phone) does not have. With every
++	 * DISP consumer disabled, Linux must not manage that domain either: the
++	 * bootloader keeps the picture running. The domain is the only remaining
++	 * user of the display clock controller, so that goes too. The /display-ml
++	 * bus itself must stay: disabling it left the power controller without the
++	 * domain's clocks, and every power domain (Wi-Fi, GPU) failed to register.
+ 	 */
+-	"/display-ml",
+-	"/power-controller@c55fce0",
+-	"/modem@10209000",
++	"/syscon@10006000/power-controller/power-domain@6",
++	"/display-ml/clock-controller-ml@14000000",
+ };
+ 
+ static const char * const a22x_fallback_enable[] = {

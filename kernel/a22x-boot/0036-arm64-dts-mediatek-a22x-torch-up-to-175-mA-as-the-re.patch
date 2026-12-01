@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dodaskot <pessdres@gmail.com>
+Date: Tue, 1 Dec 2026 07:52:44 +0100
+Subject: [PATCH 36/36] arm64: dts: mediatek: a22x: torch up to 175 mA, as the
+ recovery's
+
+The torch was limited to 100 mA. The recovery's flashlight has used
+175 mA since 0.6.177, the current of Samsung's factory torch test, well
+under the 750 mA of the flash itself; an installed system's flashlight
+now reaches the same brightness. Lower brightness steps are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/mediatek/mt6833-samsung-a22x.dts | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6833-samsung-a22x.dts b/arch/arm64/boot/dts/mediatek/mt6833-samsung-a22x.dts
+index ea542f7bbc91..3f8531802a2f 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6833-samsung-a22x.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6833-samsung-a22x.dts
+@@ -596,7 +596,11 @@ mt6360_adc: adc {
+ 			 * Only the SD card supplies are described; the other
+ 			 * MT6360 rails keep their bootloader state.
+ 			 */
+-			/* rear flash: FLED1 (vendor: torch 37.5 mA, strobe 750 mA / 1.248 s) */
++			/*
++			 * rear flash: FLED1 (vendor: torch 37.5 mA, strobe 750 mA / 1.248 s);
++			 * the torch goes up to 175 mA, the current of Samsung's factory torch
++			 * test, as in the recovery since 0.6.177
++			 */
+ 			led-controller {
+ 				compatible = "mediatek,mt6360-led";
+ 				#address-cells = <1>;
+@@ -606,7 +610,7 @@ led@4 {
+ 					reg = <4>;
+ 					function = LED_FUNCTION_FLASH;
+ 					color = <LED_COLOR_ID_WHITE>;
+-					led-max-microamp = <100000>;
++					led-max-microamp = <175000>;
+ 					flash-max-microamp = <750000>;
+ 					flash-max-timeout-us = <1248000>;
+ 				};

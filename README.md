@@ -15,20 +15,19 @@ It boots from the stock Samsung LK bootloader as an ordinary `boot.img`:
 no bootloader, modem or other partition is replaced. The userspace used
 during development is Arch Linux ARM with Phosh.
 
-The latest release is **v147 (kernel build #138)**: one battery percent for
-every system on the phone. The kernel's fuel gauge starts its count from the
-percent kept in the PMIC, where Android's gauge keeps its own, and writes what
-it shows back, so an installed Linux, the recovery and Android go on from one
-another's number instead of each guessing from the voltage at its start. It
-keeps everything v146 (#122) and v145 (#121) added: the USB link kept through
-system sleep, USB networking after sleep and during large uploads, 60/90 Hz
-changes without a dark flash, a boot splash from the first frame, and skipping
-the charging screen when the installed system asks for it. Kernel #138 is
-kernel #107 plus seven commits: branch
+The latest release is **v148 (kernel build #166)**: one BOOT image for every
+panel this phone ships with. Besides the JDI panel with Himax touch, the
+system's kernel now drives the Tianma panel with Novatek NT36675 touch, the
+Truly panel with FocalTech FT8722 and the TXD panel with ILITEK ILI7807S, as
+the recovery does: kernel #138 with the recovery kernel's panel, touch,
+display and USB fixes ported onto it, the touch firmware in the ramdisk, and
+general options the recovery had (casefolding and f2fs compression for
+Android's data, fs-verity, binderfs). Branch
 [`a22x-boot`](https://github.com/Dodaskot/linux-a22x/tree/a22x-boot) and
 [kernel/a22x-boot/](kernel/a22x-boot/). See the
-[prebuilt v147 boot.img](releases/v147/README.md)
-([v146](releases/v146/README.md), [v145](releases/v145/README.md)).
+[prebuilt v148 boot.img](releases/v148/README.md)
+([v147](releases/v147/README.md): one battery percent for every system,
+[v146](releases/v146/README.md), [v145](releases/v145/README.md)).
 
 **[Mainline Recovery 1.0.2](recovery/README.md)** ([українською](recovery/README.uk.md))
 is a Linux recovery for the RECOVERY partition, with its own kernel #139
@@ -67,8 +66,8 @@ teardown fix. See [provenance](docs/PROVENANCE.md) for the release history.
 | Area | State |
 |---|---|
 | Boot | stock LK, header-v2 boot.img with a 0x180000 shim, UART earlycon |
-| Display | native MT6833 DSI (C-PHY) + JDI HX83112F panel, DCS backlight: brightness from the system settings slider (checked live in Plasma Mobile on 2026-11-10) and automatic brightness, 60/90 Hz switched without a dark flash (v145), boot splash (v145), full power-off; simpledrm fallback |
-| Touch | Himax HX83112F zero-flash (stock firmware required) |
+| Display | native MT6833 DSI (C-PHY) + JDI HX83112F panel, DCS backlight: brightness from the system settings slider (checked live in Plasma Mobile on 2026-11-10) and automatic brightness, 60/90 Hz switched without a dark flash (v145), boot splash (v145), full power-off; simpledrm fallback; Tianma NT36672C and Truly FT8722 panels natively, TXD on the bootloader framebuffer unless `ili_native=1` (v148) |
+| Touch | Himax HX83112F zero-flash (JDI and TXD panels), Novatek NT36675 (Tianma), FocalTech FT8722 (Truly), ILITEK ILI7807S (TXD); stock firmware required for Himax and Novatek (v148) |
 | GPU | Mali-G57 via Panfrost, DVFS 390–955 MHz |
 | CPU / CCI | DVFS, little 2.0 GHz / big 2.203 GHz, CCI 1.131 GHz, PSCI CPU idle |
 | RAM | 3.44 GiB usable of 4 GiB (Android ZMC pool reclaimed), 4266 MT/s on both channels |
@@ -144,7 +143,8 @@ recovery/         Mainline Recovery 1.0.2: touch interface, Linux installer, tes
 rootfs/           ALSA UCM profile, feedbackd theme
 tools/            bring-up helpers (memtool, clock/DT generators, smoke test)
 docs/             building/flashing guide, hardware notes, provenance
-releases/v147/    latest prebuilt boot.img, kernel #138 (Git LFS)
+releases/v148/    latest prebuilt boot.img, kernel #166, every panel (Git LFS)
+releases/v147/    prebuilt boot.img, kernel #138 (Git LFS)
 releases/v146/    prebuilt boot.img, kernel #122 (Git LFS)
 releases/v145/    prebuilt boot.img, kernel #121 (Git LFS)
 releases/v144/    prebuilt boot.img, kernel #107 + minimal charger (Git LFS)

@@ -19,7 +19,6 @@ the trigger does not take. The start of the count stays judged by the
 voltage until this is understood.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_011X51ML8nmkZnA9U8adKvGD
 ---
  drivers/power/supply/mt6359-fuel-gauge.c | 20 ++++++++++++++++++--
  1 file changed, 18 insertions(+), 2 deletions(-)

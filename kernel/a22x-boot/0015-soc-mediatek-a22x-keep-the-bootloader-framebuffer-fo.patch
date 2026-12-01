@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dodaskot <pessdres@gmail.com>
+Date: Thu, 19 Nov 2026 18:39:11 +0100
+Subject: [PATCH 15/36] soc: mediatek: a22x: keep the bootloader framebuffer
+ for non-JDI panels
+
+The native-display devicetree drives the MediaTek DSI pipeline with the
+JDI HX83112F panel driver, the only A22x panel this kernel supports, and
+disables the simple-framebuffer. LK names the fitted panel as a bare
+command-line token. On a phone whose token names another panel (Tianma
+or DJN NT36672C, TXD HX83112F/ILI7807S, Truly FT8722) the JDI driver
+would program a panel it was not written for.
+
+Before any device is created, when the native devicetree is in use and
+LK names a non-JDI panel: re-enable the simple-framebuffer and its
+backlight, disable the native pipeline, the MDP clocks and the panel
+supplies, and remove the touch node's panel phandle. This is the
+devicetree the NT36675 touch driver was qualified with on a real Tianma
+phone. A JDI token, no token, or another devicetree change nothing.
+
+mtk_a22x_display_select.force_fallback=1 takes the fallback path on a
+JDI phone for testing.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ drivers/soc/mediatek/Kconfig                  |   9 ++
+ drivers/soc/mediatek/Makefile                 |   1 +
+ .../soc/mediatek/mtk-a22x-display-select.c    | 131 ++++++++++++++++++
+ 3 files changed, 141 insertions(+)
+ create mode 100644 drivers/soc/mediatek/mtk-a22x-display-select.c
+
+diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
+index 9364c36e6300..ca375d8c4d87 100644
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -5,6 +5,15 @@
+ menu "MediaTek SoC drivers"
+ 	depends on ARCH_MEDIATEK || COMPILE_TEST
+ 
++config MTK_A22X_DISPLAY_SELECT
++	bool "Samsung A22 5G display path selection by the bootloader's panel"
++	depends on OF_DYNAMIC
++	help
++	  The Galaxy A22 5G was built with several display panels, and this
++	  kernel has a native panel driver for one of them. Say Y to keep the
++	  bootloader's framebuffer on phones whose bootloader names another
++	  panel, when booted with the native-display devicetree.
++
+ config MTK_A22X_RESERVED_MEMORY
+ 	bool "Samsung A22 5G reserved memory quirks"
+ 	depends on ARM64 && OF_RESERVED_MEM
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+index 41e8b76a7b71..c19528e03a7d 100644
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_MTK_A22X_DISPLAY_SELECT) += mtk-a22x-display-select.o
+ obj-$(CONFIG_MTK_A22X_RESERVED_MEMORY) += mtk-a22x-reserved-memory.o
+ obj-$(CONFIG_MTK_MT6833_LPM) += mtk-mt6833-lpm.o
+ obj-$(CONFIG_MTK_MT6833_MODEM_POWER) += mtk-mt6833-modem-power.o
+diff --git a/drivers/soc/mediatek/mtk-a22x-display-select.c b/drivers/soc/mediatek/mtk-a22x-display-select.c
+new file mode 100644
+index 000000000000..826d1f236cf1
+--- /dev/null
++++ b/drivers/soc/mediatek/mtk-a22x-display-select.c
+@@ -0,0 +1,131 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Samsung Galaxy A22 5G (SM-A226B): choose the display path by the panel
++ * the bootloader found.
++ *
++ * The native-display devicetree describes the MediaTek DSI pipeline with the
++ * JDI HX83112F panel, the only panel this kernel has a driver for. LK names
++ * the fitted panel as a bare command-line token (the stock kernel's
++ * tp_match_lcm_name() reads the same token). When LK names another panel,
++ * keep the framebuffer LK left lit instead of driving a panel the JDI driver
++ * was not written for: before any device is created, re-enable the
++ * simple-framebuffer and its backlight, disable the native pipeline and the
++ * panel supplies, and let the touch controller run without a panel to
++ * follow. That is the devicetree the NT36675 touch driver was qualified
++ * with on a Tianma NT36672C panel.
++ *
++ * A devicetree without the native pipeline, or a command line without any
++ * panel token, is left as it is.
++ */
++#define pr_fmt(fmt) "a22x-display: " fmt
++
++#include <linux/init.h>
++#include <linux/moduleparam.h>
++#include <linux/of.h>
++#include <linux/string.h>
++
++#define A22X_PANEL_FAMILY	"_fhdp_wt_dsi_vdo_cphy_90hz_"
++#define A22X_PANEL_JDI		"hx83112f_fhdp_wt_dsi_vdo_cphy_90hz_jdi"
++
++/* Test aid: take the fallback path on a JDI phone too. */
++static bool force_fallback;
++module_param(force_fallback, bool, 0444);
++
++static const char * const a22x_fallback_disable[] = {
++	"/display-ml/syscon@14000000",
++	"/display-ml/mutex@14001000",
++	"/display-ml/rdma@14007000",
++	"/display-ml/phy@11e50000",
++	"/display-ml/dsi-ml@14013000",
++	"/clock-controller@1f000000",
++	"/regulator-panel-vdd",
++	"/regulator-panel-vsp",
++	"/regulator-panel-vsn",
++};
++
++static const char * const a22x_fallback_enable[] = {
++	"/chosen/framebuffer@7c9b0000",
++	"/backlight@14013000",
++};
++
++static int a22x_status(struct of_changeset *ocs, const char *path,
++		       const char *value, bool required)
++{
++	struct device_node *np = of_find_node_by_path(path);
++	int ret;
++
++	if (!np) {
++		if (required)
++			pr_err("%s is missing\n", path);
++		return required ? -ENOENT : 0;
++	}
++	ret = of_changeset_update_prop_string(ocs, np, "status", value);
++	of_node_put(np);
++	return ret;
++}
++
++static bool a22x_other_panel(void)
++{
++	const char *bootargs;
++
++	if (force_fallback)
++		return true;
++	if (!of_chosen || of_property_read_string(of_chosen, "bootargs", &bootargs))
++		return false;
++	return strstr(bootargs, A22X_PANEL_FAMILY) && !strstr(bootargs, A22X_PANEL_JDI);
++}
++
++static int __init a22x_display_select(void)
++{
++	struct device_node *fb, *dsi, *touch;
++	struct property *panel;
++	struct of_changeset ocs;
++	bool native;
++	int i, ret = 0;
++
++	if (!of_machine_is_compatible("samsung,a22x"))
++		return 0;
++
++	/* Only the native-display devicetree needs a choice. */
++	fb = of_find_node_by_path("/chosen/framebuffer@7c9b0000");
++	dsi = of_find_node_by_path("/display-ml/dsi-ml@14013000");
++	native = fb && dsi && !of_device_is_available(fb) && of_device_is_available(dsi);
++	of_node_put(fb);
++	of_node_put(dsi);
++	if (!native)
++		return 0;
++
++	if (!a22x_other_panel()) {
++		pr_info("JDI panel or no panel token: native MediaTek display\n");
++		return 0;
++	}
++
++	of_changeset_init(&ocs);
++	for (i = 0; !ret && i < ARRAY_SIZE(a22x_fallback_disable); i++)
++		ret = a22x_status(&ocs, a22x_fallback_disable[i], "disabled", false);
++	for (i = 0; !ret && i < ARRAY_SIZE(a22x_fallback_enable); i++)
++		ret = a22x_status(&ocs, a22x_fallback_enable[i], "okay", true);
++
++	touch = of_find_node_by_path("/spi1@11010000/novatek@0");
++	if (!ret && touch) {
++		panel = of_find_property(touch, "panel", NULL);
++		if (panel)
++			ret = of_changeset_remove_property(&ocs, touch, panel);
++	}
++	of_node_put(touch);
++
++	if (!ret)
++		ret = of_changeset_apply(&ocs);
++	if (ret) {
++		/* Nothing was changed: the native devicetree stays in force. */
++		pr_err("cannot select the bootloader framebuffer: %d\n", ret);
++		of_changeset_destroy(&ocs);
++		return 0;
++	}
++	/* The changeset is kept: its properties are part of the live tree now. */
++	pr_info("%s: bootloader framebuffer, touch without a panel follower\n",
++		force_fallback ? "forced" : "panel is not JDI");
++	return 0;
++}
++/* After the tree is unflattened, before of_platform_default_populate_init(). */
++core_initcall(a22x_display_select);

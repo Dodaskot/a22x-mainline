@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dodaskot <pessdres@gmail.com>
+Date: Sun, 22 Nov 2026 01:04:51 +0100
+Subject: [PATCH 29/36] input: himax_hx83112f: double tap to wake; drm/panel:
+ hx83112f standby with rails on
+
+The vendor's smart wakeup (HX_SMART_WAKEUP) is built and switched by the
+new parameter wake_gesture, off by default: its flag goes to the chip
+while the screen is on and again after every resume, and a double tap
+on the dark screen reports KEY_WAKEUP. The touch part of this TDDI only
+watches while powered: the JDI panel's new keep_power_in_standby keeps
+its rails on and skips deep standby while it sleeps; prepare() resets
+and initialises the panel as always, without switching the rails.
+---
+ drivers/gpu/drm/panel/panel-himax-hx83112f.c  | 23 +++++++++++
+ .../touchscreen/himax_hx83112f/himax_common.h |  2 +-
+ .../himax_hx83112f/himax_platform.c           | 41 ++++++++++++++++++-
+ 3 files changed, 64 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-himax-hx83112f.c b/drivers/gpu/drm/panel/panel-himax-hx83112f.c
+index 0bf1d9f79332..813b2ae578ec 100644
+--- a/drivers/gpu/drm/panel/panel-himax-hx83112f.c
++++ b/drivers/gpu/drm/panel/panel-himax-hx83112f.c
+@@ -22,8 +22,18 @@ struct hx83112f {
+ 	struct regulator_bulk_data *supplies;
+ 	struct gpio_desc *reset;
+ 	bool enabled;
++	bool powered;
+ };
+ 
++/*
++ * While the panel sleeps its rails stay on and it skips deep standby, so the touch part of this TDDI can
++ * watch for a double tap (the touch driver's wake_gesture; 2026-11-22, the owner). prepare() resets and
++ * initialises the panel as always; only the rails are not switched again.
++ */
++static bool keep_power_in_standby;
++module_param(keep_power_in_standby, bool, 0644);
++MODULE_PARM_DESC(keep_power_in_standby, "Keep the rails on and skip deep standby while the panel sleeps (double tap to wake)");
++
+ enum hx83112f_supply { HX83112F_VDD, HX83112F_VSP, HX83112F_VSN };
+ 
+ static const struct regulator_bulk_data hx83112f_supplies[] = {
+@@ -171,6 +181,9 @@ static int hx83112f_init(struct hx83112f *ctx)
+ 
+ static void hx83112f_power_off(struct hx83112f *ctx)
+ {
++	if (!ctx->powered)
++		return;
++	ctx->powered = false;
+ 	/* The negative rail must fall before the positive rail. */
+ 	regulator_disable(ctx->supplies[HX83112F_VSN].consumer);
+ 	usleep_range(2000, 3000);
+@@ -188,6 +201,8 @@ static int hx83112f_prepare(struct drm_panel *panel)
+ 	gpiod_set_value_cansleep(ctx->reset, 1);
+ 	usleep_range(1000, 2000);
+ 
++	if (ctx->powered)
++		goto reset;	/* slept with its rails on (keep_power_in_standby) */
+ 	ret = regulator_enable(ctx->supplies[HX83112F_VDD].consumer);
+ 	if (ret)
+ 		return ret;
+@@ -200,7 +215,9 @@ static int hx83112f_prepare(struct drm_panel *panel)
+ 	if (ret)
+ 		goto disable_vsp;
+ 	usleep_range(2000, 3000);
++	ctx->powered = true;
+ 
++reset:
+ 	gpiod_set_value_cansleep(ctx->reset, 0);
+ 	usleep_range(10000, 11000);
+ 	gpiod_set_value_cansleep(ctx->reset, 1);
+@@ -262,6 +279,12 @@ static int hx83112f_unprepare(struct drm_panel *panel)
+ 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
+ 	/* Still wait if the command failed before removing panel power. */
+ 	msleep(110);
++	if (keep_power_in_standby) {
++		/* No deep standby, rails on: the touch part watches for a double tap. */
++		if (dsi_ctx.accum_err)
++			dev_warn(&ctx->dsi->dev, "Sleep command failed: %d\n", dsi_ctx.accum_err);
++		return 0;
++	}
+ 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb9, 0x83, 0x11, 0x2f);
+ 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb1, 0x01);
+ 	/*
+diff --git a/drivers/input/touchscreen/himax_hx83112f/himax_common.h b/drivers/input/touchscreen/himax_hx83112f/himax_common.h
+index eee6da9aeac8..9047ecb2b21c 100644
+--- a/drivers/input/touchscreen/himax_hx83112f/himax_common.h
++++ b/drivers/input/touchscreen/himax_hx83112f/himax_common.h
+@@ -62,7 +62,7 @@
+ 
+ /*#define HX_NEW_EVENT_STACK_FORMAT*/
+ /*#define HX_BOOT_UPGRADE*/
+-/* #define HX_SMART_WAKEUP */
++#define HX_SMART_WAKEUP	/* a double tap wakes the screen; off unless wake_gesture (himax_platform.c) */
+ /*#define HX_GESTURE_TRACK*/
+ #define HX_RESUME_SEND_CMD	/*Need to enable on TDDI chipset*/
+ /*#define HX_HIGH_SENSE*/
+diff --git a/drivers/input/touchscreen/himax_hx83112f/himax_platform.c b/drivers/input/touchscreen/himax_hx83112f/himax_platform.c
+index e95459914f51..65187b7ae963 100644
+--- a/drivers/input/touchscreen/himax_hx83112f/himax_platform.c
++++ b/drivers/input/touchscreen/himax_hx83112f/himax_platform.c
+@@ -219,6 +219,41 @@ int himax_ts_unregister_interrupt(void)
+ 	return 0;
+ }
+ 
++/*
++ * A double tap on the dark screen wakes it (2026-11-22, the owner: as on the Tianma panel, also on Himax).
++ * The vendor's smart wakeup: the flag goes to the chip while the screen is on, and again after every
++ * resume (HX_RESUME_SEND_CMD); the panel then sleeps with its rails on and without deep standby
++ * (panel-himax-hx83112f keep_power_in_standby, which the recovery sets with this), so the touch part of
++ * this TDDI watches for the double tap and reports KEY_WAKEUP. Off by default.
++ */
++static bool wake_gesture;
++
++static void himax_apply_wake_gesture(void)
++{
++	if (!private_ts || !g_hx_chip_inited)
++		return;
++	private_ts->SMWP_enable = wake_gesture;
++	private_ts->gesture_cust_en[0] = wake_gesture;	/* gest_key_def[0]: the double click */
++	if (!private_ts->suspended && g_core_fp.fp_set_SMWP_enable)
++		g_core_fp.fp_set_SMWP_enable(private_ts->SMWP_enable, false);
++}
++
++static int wake_gesture_set(const char *value, const struct kernel_param *kp)
++{
++	int ret = param_set_bool(value, kp);
++
++	if (!ret)
++		himax_apply_wake_gesture();
++	return ret;
++}
++
++static const struct kernel_param_ops wake_gesture_ops = {
++	.set = wake_gesture_set,
++	.get = param_get_bool,
++};
++module_param_cb(wake_gesture, &wake_gesture_ops, &wake_gesture, 0644);
++MODULE_PARM_DESC(wake_gesture, "A double tap wakes the screen while the panel sleeps (with the panel's keep_power_in_standby)");
++
+ static int himax_panel_prepared(struct drm_panel_follower *follower)
+ {
+ 	int ret;
+@@ -228,10 +263,14 @@ static int himax_panel_prepared(struct drm_panel_follower *follower)
+ 		ret = himax_chip_common_init();
+ 		if (ret < 0)
+ 			return ret;
++		himax_apply_wake_gesture();
+ 		dev_info(g_device, "HX83112F touch ready after panel power-on\n");
+ 		return 0;
+ 	}
+-	return himax_chip_common_resume(private_ts);
++	ret = himax_chip_common_resume(private_ts);
++	if (private_ts->SMWP_enable)
++		dev_info(g_device, "HX83112F awake; double tap to wake stays on\n");
++	return ret;
+ }
+ 
+ static int himax_panel_unpreparing(struct drm_panel_follower *follower)

@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dodaskot <pessdres@gmail.com>
+Date: Fri, 20 Nov 2026 19:12:21 +0100
+Subject: [PATCH 24/36] usb: musb: gadget: unmap a request even after nuke()
+ released its channel
+
+nuke() aborts and releases the endpoint's DMA channel (ep->dma = NULL)
+and then gives the queued requests back. unmap_dma_buffer() returned
+early when the endpoint had no channel, so those requests kept their
+mapping and their old request.dma. f_fs queues one request per endpoint
+again and again; the next map_dma_buffer() saw a DMA address and took
+it as PRE_MAPPED, so the controller received into the old bounce buffer
+and the reader got nothing of it.
+
+On the Galaxy A22 5G (MT6833, buffers above 4 GiB bounce through
+swiotlb) this happened when the computer reset the device during an MTP
+export: swiotlb warned "Buffer overflow detected. Allocation size: 24.
+Mapping size: 65536" in musb_g_giveback(), adbd went offline (its
+24-byte header read was the stale mapping) and umtprd read zeros ("MTP
+code unsupported: 0x0000"), so the computer could not open a session.
+
+The mapping belongs to the request; unmap it whenever it is mapped.
+
+Refs: Dodaskot/mainline-recovery#3
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/usb/musb/musb_gadget.c | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/usb/musb/musb_gadget.c b/drivers/usb/musb/musb_gadget.c
+index e3ff40703f95..7f7d7de55059 100644
+--- a/drivers/usb/musb/musb_gadget.c
++++ b/drivers/usb/musb/musb_gadget.c
+@@ -84,9 +84,16 @@ static inline void map_dma_buffer(struct musb_request *request,
+ static inline void unmap_dma_buffer(struct musb_request *request,
+ 				struct musb *musb)
+ {
+-	struct musb_ep *musb_ep = request->ep;
+-
+-	if (!is_buffer_mapped(request) || !musb_ep->dma)
++	/*
++	 * The mapping belongs to the request, not to the DMA channel: nuke()
++	 * releases the channel (ep->dma = NULL) before it gives the requests
++	 * back. Returning here on !musb_ep->dma left such a request mapped
++	 * with its old address; a gadget driver that queues the same request
++	 * again (f_fs reuses one request per endpoint) then took the stale
++	 * address as PRE_MAPPED, the controller wrote into a bounce buffer
++	 * that was no longer this request's, and the reader got zeros.
++	 */
++	if (!is_buffer_mapped(request))
+ 		return;
+ 
+ 	if (request->request.dma == DMA_ADDR_INVALID) {

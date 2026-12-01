@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dodaskot <pessdres@gmail.com>
+Date: Thu, 19 Nov 2026 12:45:14 +0100
+Subject: [PATCH 11/36] input: nt36xxx: retry like the stock driver and release
+ contacts on suspend
+
+Found by the offline wire-level NT36675 harness:
+- retry a failed SPI read/write transaction five times, as
+  CTP_SPI_READ()/CTP_SPI_WRITE() do, instead of dropping a frame;
+- repeat the whole upload/boot pass three times before giving up, as
+  nvt_download_firmware_hw_crc() does, instead of waiting 4 s for the
+  next work run;
+- end every active contact when the controller is suspended, and wait
+  for the report thread before doing so.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/input/touchscreen/nt36xxx_core.c | 53 +++++++++++++++++++-----
+ drivers/input/touchscreen/nt36xxx_spi.c  | 32 ++++++++------
+ 2 files changed, 62 insertions(+), 23 deletions(-)
+
+diff --git a/drivers/input/touchscreen/nt36xxx_core.c b/drivers/input/touchscreen/nt36xxx_core.c
+index 70f87d1a55a0..5ae3396b7829 100644
+--- a/drivers/input/touchscreen/nt36xxx_core.c
++++ b/drivers/input/touchscreen/nt36xxx_core.c
+@@ -1014,15 +1014,11 @@ static int _nt36xxx_boot_prepare_firmware(struct nt36xxx_ts *ts) {
+ 	return 0;
+ }
+ 
+-static int _nt36xxx_boot_download_firmware(struct nt36xxx_ts *ts) {
+-        int i, ret, retry = 0;
+-        u8 val[8 * 4] = {0};
+-
+-	/* this also avoid suspend with delay-queue active */
+-	if (!(ts->status & NT36XXX_STATUS_PREPARE_FIRMWARE))
+-		return -EIO;
+-
+-        WARN(ts->hw_crc != 2, "ts->hw_crc != 2");
++/* One stock nvt_download_firmware_hw_crc() pass, up to the INIT state. */
++static int nt36xxx_boot_firmware_once(struct nt36xxx_ts *ts)
++{
++	int i, ret;
++	u8 val[1];
+ 
+ 	if (ts->hw_crc) {
+ 		ret = nt36xxx_download_firmware_hw_crc(ts);
+@@ -1105,7 +1101,26 @@ static int _nt36xxx_boot_download_firmware(struct nt36xxx_ts *ts) {
+ 	usleep_range(10000, 11000);
+ 
+ 	/* nvt_check_fw_reset_state() */
+-	ret = nt36xxx_check_reset_state(ts, NT36XXX_STATE_INIT);
++	return nt36xxx_check_reset_state(ts, NT36XXX_STATE_INIT);
++}
++
++static int _nt36xxx_boot_download_firmware(struct nt36xxx_ts *ts)
++{
++	int ret = -EIO, retry;
++	u8 val[2];
++
++	/* this also avoid suspend with delay-queue active */
++	if (!(ts->status & NT36XXX_STATUS_PREPARE_FIRMWARE))
++		return -EIO;
++
++	/* The stock driver repeats the whole upload and boot pass 3 times. */
++	for (retry = 0; retry < 3; retry++) {
++		ret = nt36xxx_boot_firmware_once(ts);
++		if (!ret || (ts->status & NT36XXX_STATUS_SUSPEND))
++			break;
++		dev_warn(ts->dev, "firmware boot attempt %d failed: %d\n",
++			 retry + 1, ret);
++	}
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1461,6 +1476,19 @@ int nt36xxx_probe(struct device *dev, int irq, const struct input_id *id,
+ 
+ EXPORT_SYMBOL_GPL(nt36xxx_probe);
+ 
++/* The controller stops reporting: end every contact userspace still holds. */
++static void nt36xxx_release_contacts(struct nt36xxx_ts *ts)
++{
++	int i;
++
++	for (i = 0; i < TOUCH_MAX_FINGER_NUM; i++) {
++		input_mt_slot(ts->input, i);
++		input_mt_report_slot_inactive(ts->input);
++	}
++	input_mt_sync_frame(ts->input);
++	input_sync(ts->input);
++}
++
+ static int __maybe_unused nt36xxx_internal_pm_suspend(struct device *dev)
+ {
+ 	struct nt36xxx_ts *ts = dev_get_drvdata(dev);
+@@ -1482,6 +1510,9 @@ static int __maybe_unused nt36xxx_internal_pm_suspend(struct device *dev)
+ 		dev_err(ts->dev, "Cannot enter suspend!\n");
+ 	mutex_unlock(&ts->lock);
+ 
++	/* Callers have disabled the IRQ and waited for the report thread. */
++	nt36xxx_release_contacts(ts);
++
+ 	return 0;
+ }
+ 
+@@ -1566,7 +1597,7 @@ static int panel_unpreparing(struct drm_panel_follower *follower)
+ 	ts->status |= NT36XXX_STATUS_SUSPEND;
+ 	mutex_unlock(&ts->lock);
+ 
+-	disable_irq_nosync(ts->irq);
++	disable_irq(ts->irq);
+ 
+ 	return nt36xxx_internal_pm_suspend(ts->dev);
+ }
+diff --git a/drivers/input/touchscreen/nt36xxx_spi.c b/drivers/input/touchscreen/nt36xxx_spi.c
+index 400aa4f25aff..38284613e90c 100644
+--- a/drivers/input/touchscreen/nt36xxx_spi.c
++++ b/drivers/input/touchscreen/nt36xxx_spi.c
+@@ -26,6 +26,9 @@
+ 
+ #define DEBUG 0
+ 
++/* Stock CTP_SPI_READ()/CTP_SPI_WRITE() retry a failed transfer 5 times. */
++#define NT36XXX_SPI_RETRIES	5
++
+ /*
+  * there are two kinds of spi read/write:
+  * 	(a)spi_read()/spi_write()/spi_write_then_read(),
+@@ -48,6 +51,7 @@ static int nt36xxx_spi_write(void *dev, const void *data,
+ 	u32 reg;
+ 	u8 addr[4];
+ 	void *data1;
++	int retry;
+ 
+ 	if (len < sizeof(reg))
+ 		return -EINVAL;
+@@ -64,9 +68,13 @@ static int nt36xxx_spi_write(void *dev, const void *data,
+ 
+ 	dev_dbg(dev, "%s len=0x%lx", __func__, len);
+ 
+-	ret = spi_write(spi, data1, 3);
+-	if (!ret)
+-		ret = spi_write(spi, data1 + 3, len - 3);
++	for (retry = 0; retry < NT36XXX_SPI_RETRIES; retry++) {
++		ret = spi_write(spi, data1, 3);
++		if (!ret)
++			ret = spi_write(spi, data1 + 3, len - 3);
++		if (!ret)
++			break;
++	}
+ 	if (ret)
+ 		dev_err(dev, "transfer err %d\n ", ret);
+ 	else if (DEBUG) {
+@@ -87,7 +95,7 @@ static int nt36xxx_spi_read(void *dev, const void *reg_buf,
+                                   size_t val_size)
+ {
+ 	struct spi_device *spi = to_spi_device(dev);
+-	int ret;
++	int ret, retry;
+ 	u32 reg;
+ 	u8 addr[4];
+ 	u8 *rx;
+@@ -100,12 +108,6 @@ static int nt36xxx_spi_read(void *dev, const void *reg_buf,
+ 	addr[2] = reg >> 7;
+ 	addr[3] = reg & 0x7f;
+ 
+-	ret = spi_write(spi, addr, 3);
+-	if (ret) {
+-		dev_err(dev, "transfer0 err %s %d ret=%d", __func__, __LINE__, ret);
+-		return ret;
+-	}
+-
+ 	/* NT36675 returns one dummy byte after the read command. The Samsung
+ 	 * 4.14 SPI driver discards rbuf[0] (command) and rbuf[1] (dummy);
+ 	 * spi_write_then_read() has already separated the command from RX. */
+@@ -114,9 +116,15 @@ static int nt36xxx_spi_read(void *dev, const void *reg_buf,
+ 	rx = kmalloc(val_size + 1, GFP_KERNEL | GFP_DMA);
+ 	if (!rx)
+ 		return -ENOMEM;
+-	ret = spi_write_then_read(spi, &addr[3], 1, rx, val_size + 1);
++	for (retry = 0; retry < NT36XXX_SPI_RETRIES; retry++) {
++		ret = spi_write(spi, addr, 3);
++		if (!ret)
++			ret = spi_write_then_read(spi, &addr[3], 1, rx, val_size + 1);
++		if (!ret)
++			break;
++	}
+ 	if (ret) {
+-		dev_err(dev, "transfer1 err %s %d ret=%d", __func__, __LINE__, ret);
++		dev_err(dev, "read 0x%06x failed: %d\n", reg, ret);
+ 		kfree(rx);
+ 		return ret;
+ 	}

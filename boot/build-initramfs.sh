@@ -7,6 +7,9 @@
 #   BUSYBOX   static aarch64 busybox binary (e.g. from Alpine busybox-static)
 #   HIMAX_FW  Himax_firmware_fw_jdi.bin from the stock /vendor/firmware/
 #             (touch controller firmware, Samsung/Himax proprietary)
+# Optional, for the phones with other panels (v148 carries both):
+#   NOVATEK_FW    novatek_ts_fw.bin (NT36675 is flashless: the driver loads it at every start)
+#   HIMAX_TXD_FW  Himax_firmware_fw_txd.bin (Himax on the TXD panel)
 # memtool is built from tools/memtool.c with an aarch64 cross compiler.
 # Charger uses a separate static-libc compiler: CHARGER_CC or CROSS_COMPILE.
 # See charger/README.md; the default is aarch64-linux-gnu-gcc.
@@ -33,6 +36,8 @@ install -m755 initramfs/bin/a22x-boot-bundle "$WORK/bin/"
 install -m755 initramfs/bin/reboot-download "$WORK/bin/"
 install -m755 "$BUSYBOX" "$WORK/bin/busybox"
 install -m644 "$HIMAX_FW" "$WORK/lib/firmware/Himax_firmware_fw_jdi.bin"
+[ -z "${NOVATEK_FW:-}" ] || install -m644 "$NOVATEK_FW" "$WORK/lib/firmware/novatek_ts_fw.bin"
+[ -z "${HIMAX_TXD_FW:-}" ] || install -m644 "$HIMAX_TXD_FW" "$WORK/lib/firmware/Himax_firmware_fw_txd.bin"
 python3 charger/build.py --output "$WORK/bin/a22x-charger"
 if [ -n "${CONN_MODULES:-}" ]; then
     python3 build-connectivity-bundle.py --modules "$CONN_MODULES" \

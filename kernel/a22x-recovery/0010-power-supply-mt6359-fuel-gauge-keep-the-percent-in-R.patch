@@ -43,7 +43,6 @@ same driver:
   then started from the stored 93 % (the voltage said 90 %).
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_011X51ML8nmkZnA9U8adKvGD
 ---
  drivers/power/supply/mt6359-fuel-gauge.c | 119 ++++++++++++++++-------
  1 file changed, 84 insertions(+), 35 deletions(-)

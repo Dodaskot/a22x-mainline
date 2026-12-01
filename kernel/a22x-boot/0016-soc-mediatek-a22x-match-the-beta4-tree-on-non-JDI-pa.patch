@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dodaskot <pessdres@gmail.com>
+Date: Thu, 19 Nov 2026 20:24:24 +0100
+Subject: [PATCH 16/36] soc: mediatek: a22x: match the beta4 tree on non-JDI
+ panels
+
+On a Tianma NT36672C phone the native-display devicetree with the
+display-select fallback (beta5) lost the picture about 50 s after boot,
+and the TDDI touch frames failed their checksum from then on, while the
+simple-framebuffer tree of beta4 kept working. Three groups of devices
+existed only in the beta5 tree and stayed enabled in the fallback: the
+display clock controller under /display-ml, the low-power controller and
+the modem power controller. The fallback now disables them as well; the
+JDI path is unchanged.
+
+Refs: Dodaskot/mainline-recovery#3
+---
+ drivers/soc/mediatek/mtk-a22x-display-select.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/drivers/soc/mediatek/mtk-a22x-display-select.c b/drivers/soc/mediatek/mtk-a22x-display-select.c
+index 826d1f236cf1..a0fcf8559984 100644
+--- a/drivers/soc/mediatek/mtk-a22x-display-select.c
++++ b/drivers/soc/mediatek/mtk-a22x-display-select.c
+@@ -41,6 +41,18 @@ static const char * const a22x_fallback_disable[] = {
+ 	"/regulator-panel-vdd",
+ 	"/regulator-panel-vsp",
+ 	"/regulator-panel-vsn",
++	/*
++	 * Not in the simple-framebuffer devicetree that works on non-JDI panels
++	 * (recovery 1.0.2.2-beta4 on a Tianma NT36672C phone). With them left on,
++	 * beta5 lost the picture about 50 s after boot and the TDDI touch reports
++	 * failed their checksum from then on (mainline-recovery issue #3). The
++	 * fallback now matches that working tree: the whole native display bus
++	 * (including its clock controller), the low-power controller and the
++	 * modem power controller stay off.
++	 */
++	"/display-ml",
++	"/power-controller@c55fce0",
++	"/modem@10209000",
+ };
+ 
+ static const char * const a22x_fallback_enable[] = {

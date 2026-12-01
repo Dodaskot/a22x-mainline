@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dodaskot <pessdres@gmail.com>
+Date: Thu, 19 Nov 2026 17:22:40 +0100
+Subject: [PATCH 14/36] input: nt36xxx: read touch frames the way the stock
+ driver does
+
+Second log from a real A22x NT36675: with the aligned DMA read the 65-byte
+touch frames are byte-for-byte the same static block as before, so the
+block is what the chip returns, not an SPI controller artefact. Chip ID,
+firmware upload, boot state, firmware info and the touch interrupt all
+work; only the frame content is wrong.
+
+The stock nvt_ts_work_func() differs from this port in one place: it
+sends no page select before a frame. It leaves the page at EVENT_BUF
+after nvt_get_fw_info() and reads 108 data bytes from offset 0 in one
+full-duplex transfer. Do exactly that: set the event page once after the
+download, then read frames with one [command][dummy][data] transfer and
+no page select.
+
+This is the most likely cause, not a proven one, so keep a fallback:
+after 20 consecutive bad checksums switch to the page-select read, and
+if neither mode yields a valid frame dump the event page once for
+diagnosis.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ drivers/input/touchscreen/nt36xxx.h      |  8 +++
+ drivers/input/touchscreen/nt36xxx_core.c | 78 +++++++++++++++++++++---
+ drivers/input/touchscreen/nt36xxx_spi.c  | 57 +++++++++++++++++
+ 3 files changed, 133 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/input/touchscreen/nt36xxx.h b/drivers/input/touchscreen/nt36xxx.h
+index f916d40e8b3f..0435763994bc 100644
+--- a/drivers/input/touchscreen/nt36xxx.h
++++ b/drivers/input/touchscreen/nt36xxx.h
+@@ -40,6 +40,9 @@
+  *   data[64]            two's complement checksum of data[0..63]
+  */
+ #define POINT_DATA_LEN		65
++/* The stock driver reads 108 data bytes per interrupt (POINT_DATA_LEN 108). */
++#define NT36XXX_FRAME_READ_LEN	108
++#define NT36XXX_BAD_FRAMES_SWITCH	20
+ #define POINT_DATA_CHECKSUM_LEN	65
+ #define NT36XXX_WDT_FRAMES	10
+ 
+@@ -149,6 +152,11 @@ struct nt36xxx_trim_table {
+ 	uint8_t hw_crc;
+ };
+ 
++/* Bus helpers for the touch-frame path, which the stock driver runs without
++ * a page select: it leaves the page at EVENT_BUF and reads offset 0. */
++int nt36xxx_bus_set_page(struct device *dev, u32 addr);
++int nt36xxx_bus_read_nopage(struct device *dev, u8 offset, void *val, size_t len);
++
+ int nt36xxx_probe(struct device *dev, int irq, const struct input_id *id,
+ 			struct regmap *regmap);
+ 
+diff --git a/drivers/input/touchscreen/nt36xxx_core.c b/drivers/input/touchscreen/nt36xxx_core.c
+index 09278eb7c8fb..7017288ab4c2 100644
+--- a/drivers/input/touchscreen/nt36xxx_core.c
++++ b/drivers/input/touchscreen/nt36xxx_core.c
+@@ -113,6 +113,11 @@ struct nt36xxx_ts {
+ 	unsigned int wdt_frames;
+ 	unsigned int frames_logged;
+ 	bool contact_seen;
++	/* Touch-frame read: stock shape first, page select as the fallback. */
++	bool frame_page_select;
++	unsigned int bad_frames;
++	unsigned int frame_mode_switches;
++	bool diag_dumped;
+ 
+ 	/* this is a duplicate with nt36xxx_chip_data and since the address might
+ 	 * change in boot/init/download stages so make it a copy of initial map and
+@@ -501,24 +506,70 @@ static bool nt36xxx_point_checksum_ok(const u8 *data)
+ 	return (u8)(~sum + 1) == data[POINT_DATA_CHECKSUM_LEN - 1];
+ }
+ 
+-/**
+- * nt36xxx_report - Report touch events
+- * @ts: Main driver structure
+- *
+- * Return: Always zero for success, negative number for error
+- */
++/* Runs in the IRQ thread with the line masked: nothing else uses the bus. */
++static void nt36xxx_diag_dump(struct nt36xxx_ts *ts)
++{
++	u8 buf[128];
++	int half, i;
++
++	dev_warn(ts->dev, "no valid touch frame in either read mode; event page dump:\n");
++	for (half = 0; half < 2; half++) {
++		u32 addr = ts->mmap[MMAP_EVENT_BUF_ADDR] + 128 * half;
++
++		if (regmap_raw_read(ts->regmap, addr, buf, sizeof(buf)))
++			break;
++		for (i = 0; i < sizeof(buf); i += 16)
++			dev_warn(ts->dev, "diag %05x: %16ph\n", addr + i, buf + i);
++	}
++	if (!regmap_raw_read(ts->regmap, NT36XXX_CHIP_VER_TRIM_ADDR & ~0x7f, buf, 16))
++		dev_warn(ts->dev, "diag %05x: %16ph\n",
++			 NT36XXX_CHIP_VER_TRIM_ADDR & ~0x7f, buf);
++	nt36xxx_bus_set_page(ts->dev, ts->mmap[MMAP_EVENT_BUF_ADDR]);
++}
++
++/* A frame failed its checksum: after a run of them try the other read mode. */
++static void nt36xxx_bad_frame(struct nt36xxx_ts *ts)
++{
++	dev_warn_ratelimited(ts->dev, "touch frame checksum mismatch\n");
++	if (++ts->bad_frames < NT36XXX_BAD_FRAMES_SWITCH)
++		return;
++	ts->bad_frames = 0;
++	if (ts->frame_mode_switches >= 2) {
++		if (!ts->diag_dumped) {
++			ts->diag_dumped = true;
++			nt36xxx_diag_dump(ts);
++		}
++		return;
++	}
++	ts->frame_mode_switches++;
++	ts->frame_page_select = !ts->frame_page_select;
++	ts->frames_logged = 0;
++	dev_warn(ts->dev, "%u bad frames: reading frames %s a page select now\n",
++		 NT36XXX_BAD_FRAMES_SWITCH, ts->frame_page_select ? "with" : "without");
++	nt36xxx_bus_set_page(ts->dev, ts->mmap[MMAP_EVENT_BUF_ADDR]);
++}
++
++/* Read one touch frame and report its contacts. */
+ static void nt36xxx_report(struct nt36xxx_ts *ts)
+ {
+ 	struct nt36xxx_abs_object *obj = &ts->abs_obj;
+ 	struct input_dev *input = ts->input;
+-	u8 point[POINT_DATA_LEN];
++	u8 point[NT36XXX_FRAME_READ_LEN];
+ 	int i, ret;
+ 
+ 	if (ts->status & NT36XXX_STATUS_SUSPEND)
+ 		return;
+ 
+-	ret = regmap_raw_read(ts->regmap, ts->mmap[MMAP_EVENT_BUF_ADDR],
+-				point, sizeof(point));
++	/*
++	 * Stock nvt_ts_work_func(): no page select, one transfer, 108 data
++	 * bytes from offset 0 of the page left at EVENT_BUF. On a real A22x a
++	 * page select before each frame returned a static block instead.
++	 */
++	if (ts->frame_page_select)
++		ret = regmap_raw_read(ts->regmap, ts->mmap[MMAP_EVENT_BUF_ADDR],
++				      point, sizeof(point));
++	else
++		ret = nt36xxx_bus_read_nopage(ts->dev, 0, point, sizeof(point));
+ 	if (ret < 0) {
+ 		dev_err_ratelimited(ts->dev,
+ 				    "Cannot read touch point data: %d\n", ret);
+@@ -552,9 +603,10 @@ static void nt36xxx_report(struct nt36xxx_ts *ts)
+ 		return;
+ 
+ 	if (!nt36xxx_point_checksum_ok(point)) {
+-		dev_warn_ratelimited(ts->dev, "touch frame checksum mismatch\n");
++		nt36xxx_bad_frame(ts);
+ 		return;
+ 	}
++	ts->bad_frames = 0;
+ 
+ 	for (i = 0; i < TOUCH_MAX_FINGER_NUM; i++) {
+ 		const u8 *p = &point[6 * i];
+@@ -1171,6 +1223,12 @@ static int _nt36xxx_boot_download_firmware(struct nt36xxx_ts *ts)
+ 	else
+ 		dev_info(ts->dev, "Touch IC fw 0x%02x loaded ok\n", val[0]);
+ 
++	/* Stock nvt_get_fw_info() ends here: frames are read from this page. */
++	ret = nt36xxx_bus_set_page(ts->dev, ts->mmap[MMAP_EVENT_BUF_ADDR]);
++	if (ret)
++		return ret;
++	ts->bad_frames = 0;
++
+ 	ts->status |= NT36XXX_STATUS_DOWNLOAD_COMPLETE;
+ 
+ 	return 0;
+diff --git a/drivers/input/touchscreen/nt36xxx_spi.c b/drivers/input/touchscreen/nt36xxx_spi.c
+index 773a6d7e2161..9ed62c356265 100644
+--- a/drivers/input/touchscreen/nt36xxx_spi.c
++++ b/drivers/input/touchscreen/nt36xxx_spi.c
+@@ -170,6 +170,63 @@ static int nt36xxx_spi_read(void *dev, const void *reg_buf,
+ 	return ret;
+ }
+ 
++/* Vendor nvt_set_page(): 0xFF, addr[22:15], addr[14:7]. */
++int nt36xxx_bus_set_page(struct device *dev, u32 addr)
++{
++	struct spi_device *spi = to_spi_device(dev);
++	u8 *cmd;
++	int ret, retry;
++
++	cmd = kmalloc(4, GFP_KERNEL | GFP_DMA);
++	if (!cmd)
++		return -ENOMEM;
++	cmd[0] = 0xff;
++	cmd[1] = addr >> 15;
++	cmd[2] = addr >> 7;
++	for (retry = 0; retry < NT36XXX_SPI_RETRIES; retry++) {
++		ret = spi_write(spi, cmd, 3);
++		if (!ret)
++			break;
++	}
++	kfree(cmd);
++	return ret;
++}
++
++/*
++ * Vendor CTP_SPI_READ() exactly: one full-duplex transfer of
++ * [command][dummy][data...] with zeros on MOSI after the command, no page
++ * select before it, separate TX and RX buffers.
++ */
++int nt36xxx_bus_read_nopage(struct device *dev, u8 offset, void *val, size_t len)
++{
++	struct spi_device *spi = to_spi_device(dev);
++	struct spi_transfer xfer = { };
++	u8 *tx, *rx;
++	int ret = -ENOMEM, retry;
++
++	if (!len || len > NT36XXX_TRANSFER_LEN)
++		return -EINVAL;
++	tx = kzalloc(len + 2, GFP_KERNEL | GFP_DMA);
++	rx = kzalloc(len + 2, GFP_KERNEL | GFP_DMA);
++	if (!tx || !rx)
++		goto out;
++	tx[0] = offset & 0x7f;
++	xfer.tx_buf = tx;
++	xfer.rx_buf = rx;
++	xfer.len = len + 2;
++	for (retry = 0; retry < NT36XXX_SPI_RETRIES; retry++) {
++		ret = spi_sync_transfer(spi, &xfer, 1);
++		if (!ret)
++			break;
++	}
++	if (!ret)
++		memcpy(val, rx + 2, len);
++out:
++	kfree(tx);
++	kfree(rx);
++	return ret;
++}
++
+ static const struct regmap_config nt36xxx_regmap_config_32bit = {
+ 	.name = "nt36xxx_hw",
+ 	.reg_bits = 32,

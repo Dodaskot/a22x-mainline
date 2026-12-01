@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dodaskot <pessdres@gmail.com>
+Date: Sat, 21 Nov 2026 23:50:02 +0100
+Subject: [PATCH 28/36] soc: mediatek: a22x: drive the Tianma panel natively by
+ default
+
+The native display of the Tianma NT36672C panel ran on a tester's phone
+through recovery betas 12 to 14 with tianma_native=1 on the command line.
+The first beta without it fell back to the bootloader's framebuffer: the
+recovery could not blank or dim that screen, touch had no panel to follow,
+and the tester lost touch. tianma_native is now on by default; =0 keeps the
+framebuffer path.
+---
+ drivers/soc/mediatek/mtk-a22x-display-select.c | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/soc/mediatek/mtk-a22x-display-select.c b/drivers/soc/mediatek/mtk-a22x-display-select.c
+index 8395b87e13b1..bd1c613337fa 100644
+--- a/drivers/soc/mediatek/mtk-a22x-display-select.c
++++ b/drivers/soc/mediatek/mtk-a22x-display-select.c
+@@ -18,9 +18,12 @@
+  * A devicetree without the native pipeline, or a command line without any
+  * panel token, is left as it is.
+  *
+- * Field test: with tianma_native=1 a Tianma NT36672C panel keeps the native
+- * pipeline instead, driven by its own panel driver, and its touch part follows
+- * that panel. Without the parameter it takes the framebuffer path above.
++ * A Tianma NT36672C panel keeps the native pipeline instead, driven by its own
++ * panel driver, and its touch part follows that panel (tianma_native, on by
++ * default since 2026-11-21: confirmed on a tester's phone through betas 12-14;
++ * a beta without it fell back to the framebuffer, where the recovery could not
++ * blank or dim the screen and its touch was lost). tianma_native=0 takes the
++ * framebuffer path above.
+  */
+ #define pr_fmt(fmt) "a22x-display: " fmt
+ 
+@@ -39,8 +42,8 @@
+ static bool force_fallback;
+ module_param(force_fallback, bool, 0444);
+ 
+-/* Field test: drive a Tianma NT36672C panel natively (see above). */
+-static bool tianma_native;
++/* Drive a Tianma NT36672C panel natively (see above); =0 for the framebuffer. */
++static bool tianma_native = true;
+ module_param(tianma_native, bool, 0444);
+ 
+ static const char * const a22x_fallback_disable[] = {

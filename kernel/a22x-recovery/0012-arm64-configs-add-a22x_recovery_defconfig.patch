@@ -13,7 +13,6 @@ no modules.
   make ARCH=arm64 a22x_recovery_defconfig
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_011X51MKJthVPvtS2DAvZBdY
 ---
  arch/arm64/configs/a22x_recovery_defconfig | 6182 ++++++++++++++++++++
  1 file changed, 6182 insertions(+)

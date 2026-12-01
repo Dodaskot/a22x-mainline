@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "release": "v148",
+  "device": "Samsung Galaxy A22 5G SM-A226B / a22x / MediaTek MT6833",
+  "boot_image": {
+    "filename": "boot.img",
+    "bytes": 33554432,
+    "sha256": "07e2433c64fe7cc0e641ac0a8d215472d1b89987e39e740a86e43ee3177b8ff3",
+    "internal_name": "BOOT v1r9",
+    "header_version": 2,
+    "page_size": 2048,
+    "board": "SRPTL28A011",
+    "command_line": "bootopt=64S3,32N2,64N2 earlycon=mt6833uart,0x11002000 console=ttyS0,921600n8 loglevel=8 ignore_loglevel clk_ignore_unused pd_ignore_unused printk.devkmsg=on mem_sleep_default=s2idle cma=96M mt6359_regulator.a22x_lp_probe=1 mt6359_regulator.a22x_lp_stock_init=1 fbcon=logo-count:0 vt.global_cursor_default=0 fbcon=vc:1-62",
+    "base": "v147 (5faafaa0), rebuilt bit for bit from its parts before the kernel, DTB and ramdisk were replaced",
+    "avb": "hash footer, algorithm NONE (not an OEM signature)"
+  },
+  "kernel": {
+    "release": "7.2.0-a22x+",
+    "build": 166,
+    "version_string": "Linux version 7.2.0-a22x+ (a22x@mainline-recovery) (ClangBuiltLinux clang version 23.1.1 (https://github.com/llvm/llvm-project.git 6dfe1677ab8dffbc6ec13d53a1e0215d75147689), ClangBuiltLinux LLD 23.1.1 (https://github.com/llvm/llvm-project.git 6dfe1677ab8dffbc6ec13d53a1e0215d75147689)) #166 SMP PREEMPT Tue Dec  1 12:00:00 UTC 2026",
+    "source_repository": "https://github.com/Dodaskot/linux-a22x",
+    "source_branch": "a22x-boot",
+    "source_tag": "a22x-boot-kernel166",
+    "source_commit": "e9a60ea717bf720c6122136a78d097893e7fcb31",
+    "source_tree": "78b50cdcc2959b7b0a13ce19bacdf7bab1cce4d5",
+    "base_commit_kernel107": "79a09eba25ef8cb4e03a98325c6ec1e606961810",
+    "patches_above_kernel107": "kernel/a22x-boot/ (36)",
+    "config_path": "kernel/config/a22x-boot-k166.config",
+    "config_sha256": "24e2a2aac6fafe270328d8d4c35561e2b11ef9cdedb2d30f084a0a9691c927b4",
+    "image_sha256": "9c43eb50c59f02424b3b95e9e7460cc1420e59802edf44fdef8bc476983a7601",
+    "image_gz_sha256": "603bc75200144156b648ef1a37820c9d49dddd51370f16b0bca9ce452b9b8ce4",
+    "shimmed_image_sha256": "c0735afbfe53589f9738890ad204ff5f31d73d4381b0b96765381f3aa259a0d9",
+    "boot_payload_sha256": "58f563a1c2d7a8d188bbe66e8ffe315e3093b671ee02ccea2f6ef9a8143fac3d",
+    "toolchain": "LLVM 23.1.1 (ClangBuiltLinux)"
+  },
+  "dtb": {
+    "source": "arch/arm64/boot/dts/mediatek/mt6833-samsung-a22x-nfc-experimental.dts at the source commit",
+    "appended_sha256": "d7fa305b81f7511092f1c91495d8704011d0c7d6d85c433fa8544203157f481b",
+    "changes_from_v147": [
+      "aliases mmc0 (eMMC) and mmc1 (SD card)",
+      "torch led-max-microamp 175000 (was 100000)",
+      "touch node: compatible novatek,NVT-ts-spi, mediatek,7807s_touch, focaltech,ft8722, himax,hx83112f, himax,common; firmware-name novatek_ts_fw.bin and the Novatek properties"
+    ]
+  },
+  "ramdisk": {
+    "sha256": "deeaf83ec8dded40a162618faf3e061bd54361fd4bb41c31fb3ba9fc37103343",
+    "layout": "the v147 ramdisk byte for byte, then a second gzip newc archive with the two added firmware files",
+    "files_sha256": {
+      "bin/a22x-charger": "eec42faac2a435cc8a9742b221f0eb3b934e62be5fcb57fb874823ef2a7b518d",
+      "bin/busybox": "7d93682be37cf6ed46699f6fff546b80bf133cf8ec342c2d04bc23387f78bc34",
+      "bin/memtool": "03e36287f15eeb20473a79a772b002250b8a91c33e2dc4df5723deb44ef050cc",
+      "bin/reboot-download": "a21266617997c68f00ea5af6d2c60d1cccd8d68da21fcc81951afbe93b653bf1",
+      "init": "c5b8c9c3a33f925b1edac40d6cf221926eed471b35c0c6898546109464c705db",
+      "lib/firmware/Himax_firmware_fw_jdi.bin": "fd4df971965dfe5e550ba4a6a9e94e1b67d5ca128dad3eb74ebaa1873d591f1a",
+      "lib/firmware/Himax_firmware_fw_txd.bin": "b58260db3229a4d5339e8b8ba9a497bb7b92f9f5460aba204b54949ca48d7793",
+      "lib/firmware/novatek_ts_fw.bin": "6a75652cd36b48da932bad83624cd12505b6a536236ec83da9fd30dd116a2cb1"
+    },
+    "added_from_v147": [
+      "lib/firmware/novatek_ts_fw.bin",
+      "lib/firmware/Himax_firmware_fw_txd.bin"
+    ],
+    "connectivity_modules_embedded": false,
+    "root_filesystem_included": false
+  },
+  "firmware": {
+    "Himax_firmware_fw_jdi.bin": "Samsung stock /vendor/firmware, proprietary (unchanged from v147)",
+    "Himax_firmware_fw_txd.bin": "Samsung stock /vendor/firmware, proprietary",
+    "novatek_ts_fw.bin": "Samsung stock /vendor/firmware, proprietary (NT36675 is flashless: the driver loads it at every start)"
+  },
+  "connectivity_modules": "unchanged: the conn/ modules built for 7.2.0-a22x+ serve kernel 166; rebuilt against kernels 165 and 166, their code is identical but for one build-time digit",
+  "verification": {
+    "flashed_with": "the A22x recovery 1.1.0-beta61 (private build of the same flash helper): rollback copy saved, partition read back",
+    "boot_partition_readback_hash_matches": true,
+    "phone": "the owner's SM-A226B, JDI panel, Himax HX83112F touch",
+    "normal_boot_kernel_166_observed": true,
+    "stage_reached": "initramfs (no Linux root on that phone: userdata holds Android); USB NCM and telnet up",
+    "display": "a22x-display: JDI panel, native MediaTek display; DSI-1 connected and enabled; mediatekdrmfb fb0; backlight 200/255",
+    "touch_driver": "spi0.0 (compatible list now starting with novatek,NVT-ts-spi) bound to himax-hx83112f only: 'HX83112F touch ready after panel power-on'; himax-touchscreen input device and interrupt present; firmware files present",
+    "touch_by_finger": "not checked with this image (nobody at the phone)",
+    "kernel_log_compared_with_kernel148_same_phone": "identical set of 68 error/warning lines; new only fsverity=yes and 'SPI driver focaltech-ft8722 has no spi_device_id'",
+    "returned_to_recovery": "SRAM markers 0x11d534=0x12345678, 0x11d538=0x12345674, reboot -f; previous BOOT restored and read back",
+    "not_checked": [
+      "an installed Linux system (Wi-Fi, Bluetooth, sound, sleep, desktop)",
+      "Novatek NT36675, ILITEK ILI7807S and FocalTech FT8722 touch; Tianma, Truly and TXD panels (no such phone available)",
+      "cellular modem (not provided)"
+    ]
+  }
+}

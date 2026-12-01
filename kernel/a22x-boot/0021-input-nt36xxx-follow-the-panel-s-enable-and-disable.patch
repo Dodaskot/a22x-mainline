@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dodaskot <pessdres@gmail.com>
+Date: Fri, 20 Nov 2026 11:40:18 +0100
+Subject: [PATCH 21/36] input: nt36xxx: follow the panel's enable and disable
+
+The vendor driver of the A22x Tianma NT36672C panel tells the touch part
+to resume after display-on and to suspend before display-off. The
+mainline-style panel driver sends display-on in enable(), after
+prepare(), so the touch part now resumes once the panel is enabled and
+suspends before it is disabled. Only the native Tianma path uses the
+follower; elsewhere the panel property is removed.
+
+Refs: Dodaskot/mainline-recovery#3
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/input/touchscreen/nt36xxx_core.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/input/touchscreen/nt36xxx_core.c b/drivers/input/touchscreen/nt36xxx_core.c
+index 7017288ab4c2..e41d14f9208c 100644
+--- a/drivers/input/touchscreen/nt36xxx_core.c
++++ b/drivers/input/touchscreen/nt36xxx_core.c
+@@ -1687,9 +1687,15 @@ static int panel_unpreparing(struct drm_panel_follower *follower)
+ 	return nt36xxx_internal_pm_suspend(ts->dev);
+ }
+ 
++/*
++ * Resumed once the panel is enabled (initialized, out of sleep and on) and suspended
++ * before it is disabled, where the vendor driver notifies the touch part: after its
++ * display-on, before its display-off (2026-11-20: the A22x Tianma NT36672C panel sends
++ * display-on in enable(), after prepare()).
++ */
+ static struct drm_panel_follower_funcs nt36xxx_panel_follower_funcs = {
+-	.panel_prepared = panel_prepared,
+-	.panel_unpreparing = panel_unpreparing,
++	.panel_enabled = panel_prepared,
++	.panel_disabling = panel_unpreparing,
+ };
+ 
+ MODULE_LICENSE("GPL");

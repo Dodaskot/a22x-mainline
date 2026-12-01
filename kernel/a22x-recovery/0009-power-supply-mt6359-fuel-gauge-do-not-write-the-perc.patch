@@ -30,7 +30,6 @@ Tested on SM-A226B (recovery kernel #130): "start from OCV at 90% (the
 RTC keeps 0xe00d)", and no failed reading of the voltage afterwards.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_011X51ML8nmkZnA9U8adKvGD
 ---
  drivers/power/supply/mt6359-fuel-gauge.c | 114 +++--------------------
  1 file changed, 13 insertions(+), 101 deletions(-)

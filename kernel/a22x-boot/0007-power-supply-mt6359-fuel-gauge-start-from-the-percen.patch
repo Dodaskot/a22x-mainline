@@ -35,7 +35,6 @@ stored 93 %. The system was running with no failed unit, Wi-Fi and USB
 networking up.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_011X51ML8nmkZnA9U8adKvGD
 ---
  drivers/power/supply/mt6359-fuel-gauge.c | 219 ++++++++++++++++++++++-
  1 file changed, 214 insertions(+), 5 deletions(-)

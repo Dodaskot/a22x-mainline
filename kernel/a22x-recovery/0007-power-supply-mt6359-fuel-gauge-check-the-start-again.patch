@@ -34,7 +34,6 @@ Tested on SM-A226B (recovery kernel #126): three restarts in a row began
 at 66 to 68 % with 4.01 V at the terminals while charging at 0.19 A.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_011X51ML8nmkZnA9U8adKvGD
 ---
  drivers/power/supply/mt6359-fuel-gauge.c | 240 ++++++++++++++++++++++-
  1 file changed, 236 insertions(+), 4 deletions(-)
