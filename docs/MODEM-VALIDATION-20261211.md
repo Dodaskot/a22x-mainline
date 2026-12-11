@@ -1,15 +1,17 @@
-# SIM1 READY, LTE registration and the first SMS, 2026-12-11
+# LTE, the first SMS and the first mobile data, 2026-12-11
 
 The bounded development harness now takes the modem from HS2 to **SIM1
 READY**. On 2026-12-11 it **registered in the home mobile network, first over
-2G and then over LTE,** and **sent a text message that was delivered**. All
-three are firsts. This report follows the
+2G and then over LTE,** **sent a text message that was delivered** and
+**exchanged packets with the internet**. All are firsts. This report follows
+the
 [2026-11-03 investigation](MODEM-VALIDATION-20261103.md), whose DigRF
 assertion is explained and fixed below.
 
 None of this is in a published boot image. The harness loads a test module,
-serves the modem for at most 50 seconds and reboots. There are no calls and
-no mobile data, and incoming messages are not handled yet.
+serves the modem for at most 50 seconds and reboots. There are no calls, no
+network interface for programs to use, and incoming messages are not handled
+yet.
 
 ## State
 
@@ -21,10 +23,11 @@ no mobile data, and incoming messages are not handled yet.
 | SIM1 READY and phone book ready | repeated in every full-length run |
 | Modem starts with the radio on | works without a command from Linux |
 | Registered in the home network over 2G | **yes, two runs**, 44 s and 33 s after service start |
-| Registered in the home network over LTE | **yes, one run**, 17 s after service start, kept to the end of the window |
+| Registered in the home network over LTE | **yes, in all nine runs since**, 11 to 17 s after service start |
 | Outgoing SMS | **sent and delivered, one message** |
 | 5G registration | not yet |
-| Incoming SMS, calls, mobile data | not yet |
+| Mobile data | **packets work, one run**: 6 of 6 pings and 6 of 6 DNS queries answered; no network interface yet |
+| Incoming SMS, calls | not yet |
 
 ## Assertion 342: the modem's digital RF supply
 
@@ -70,6 +73,28 @@ now sends the same frame, byte for byte, with the APN of the SIM in use. The
 modem then registered on LTE with the same sequence of notifications as under
 Android.
 
+## Mobile data
+
+User data does not go through the shared-memory rings that carry file requests
+and commands. It uses DPMAIF, a separate hardware block. The harness sets it up
+in the stock order before the modem's second handshake and polls its receive
+ring; interrupts stay off.
+
+Three things were needed besides the setup:
+
+- **A reply to an RPC request.** When a session opens, the modem asks which
+  uplink queue a network interface uses (`0x400d`) and waits. Without the
+  answer it assigns no address.
+- **IPv6.** The access point used here is IPv6 only.
+- **Opening the session twice.** With this operator the first session after
+  an attach carries no internet traffic. The same happens in a stock Android
+  trace, where 214 of 214 DNS queries went unanswered. Android closes the
+  session and opens it again about three seconds later with identical
+  commands, and traffic flows. The harness now does the same.
+
+In the run that followed, two public servers answered all pings and DNS
+queries. The first ping took 20 ms.
+
 ## The first SMS
 
 The harness read the message centre's address from the SIM, waited for
@@ -108,7 +133,7 @@ runs do not show which of the changes registration needs.
 
 ## Limits
 
-- LTE registration was seen in one run. The APN is fixed for the SIM in use;
+- Data was seen in one run, with a handful of packets. The APN is fixed for the SIM in use;
   choosing it from the SIM is still to be done.
 - Runs that use the radio fail the host's SIPC audit: it does not know the new
   record type for frames sent by the AP. The captures are complete, but that
@@ -126,3 +151,4 @@ Raw captures stay private, because they contain device and SIM data.
 | 017, home network | `83d14ee7ac8617919ef877121af0d3df304f7b90d3facaa89feabaf8022deb5a` | `7c12a6e732ba5dd3f5e87bd241327a31a289d415221c0b4691a923b67ae74aa3` |
 | 020, SMS delivered | `0ff4be282b76f3e7ce981c474c6f5ee358fe1c88cdb10b891630564544429898` | `274c2a368f9ffebce9df11da34519df6903a0d449dc340f4437bfc5b66587e13` |
 | 021, LTE | `27a029c83d2780275c9c9362549b791940a739b970821b5486ac44236b240edc` | `526c7fd2a0e54ebc034ae8ddb2fa90454b8e86a72ad6862711df7e397b5d2d48` |
+| 029, mobile data | `d5aed8668c6a54c9871114da05f175579ff2ee968076e14268e57131c4a3b932` | `5c81ba7530fc2ae8e41d68fb1b941dccfa8aaaf2620d9f95ad621f2af5d0d0d6` |
