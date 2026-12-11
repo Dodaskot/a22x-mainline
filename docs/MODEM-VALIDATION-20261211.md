@@ -1,16 +1,14 @@
-# LTE, the first SMS and the first mobile data, 2026-12-11
+# Mobile data, SMS and the first calls, 2026-12-11
 
-The bounded development harness now takes the modem from HS2 to **SIM1
-READY**. On 2026-12-11 it **registered in the home mobile network, first over
-2G and then over LTE,** **sent a text message that was delivered** and
-**exchanged packets with the internet**. All are firsts. This report follows
-the
+On 2026-12-11 the modem of one A22x went from SIM1 READY to everyday first
+steps in Debian: it **starts with the phone, registers over LTE with 5G (NSA)
+and gives Phosh mobile data**. It also **sent and received text messages** and
+**answered a call**. All are firsts. This report follows the
 [2026-11-03 investigation](MODEM-VALIDATION-20261103.md), whose DigRF
 assertion is explained and fixed below.
 
-None of this is in a published boot image. The harness loads a test module,
-serves the modem for at most 50 seconds and reboots. There are no calls, and
-incoming messages are not handled yet.
+None of this is in a release. It runs on one phone with one SIM, as a test
+module and a set of services that are not published yet.
 
 ## State
 
@@ -24,9 +22,14 @@ incoming messages are not handled yet.
 | Registered in the home network over 2G | **yes, two runs**, 44 s and 33 s after service start |
 | Registered in the home network over LTE | **yes, in all nine runs since**, 10 to 17 s after service start |
 | Outgoing SMS | **sent and delivered, one message** |
-| 5G registration | not yet |
-| Mobile data | **works for ordinary programs, one run**: 5 MB in 0.56 s over LTE |
-| Incoming SMS, calls | not yet |
+| 5G (NSA) | **added to LTE by the network** while data flows; the share of data it carries is not measured |
+| Starts with the phone | **yes**: registered about 30 s after switching on, no computer needed |
+| Longest session so far | 16 minutes, ended by a restart; no modem crash in it |
+| Mobile data in Phosh | **works**, confirmed by the user: 25 MB in 1.3 s at best |
+| Incoming calls | **reported, two calls; one answered.** The other side heard the A22x; the earpiece is not checked yet |
+| Outgoing calls | **one call from GNOME Calls, answered**; it took about 20 s to start ringing |
+| Incoming SMS | **works over 2G**, two messages. Over LTE none has arrived yet |
+| Sleep with the modem on | one sleep of 8 s; network and data worked afterwards |
 
 ## Assertion 342: the modem's digital RF supply
 
@@ -95,9 +98,42 @@ In the run that followed, two public servers answered all pings and DNS
 queries. The first ping took 20 ms.
 
 The next run added a Linux network interface. During it, `curl` on the phone,
-bound to that interface, downloaded 1 MB in 0.24 s and 5 MB in 0.56 s (about
-71 Mbit/s) over HTTPS. The interface counted no dropped packets. This is one short
-measurement, not a speed test.
+bound to that interface, downloaded 5 MB in 0.56 s (about 71 Mbit/s). Later
+25 MB took 1.3 s (about 156 Mbit/s). These are single short measurements, not
+a speed test.
+
+## Everyday service
+
+The 50-second test window is gone. A service starts the modem with the phone,
+and a kernel thread then serves it. Since the phone side now speaks the
+ModemManager D-Bus interface, NetworkManager and Phosh see an ordinary mobile
+modem: the connection comes up by itself, and the panel has a working
+"Cellular" switch. Connections from the mobile network to the phone are
+blocked, because the image has SSH enabled.
+
+The modem used to be polled every few milliseconds. It now raises interrupts,
+after the scheme in Serlk's mainline driver for the Unihertz Titan 2
+([titan2-linux](https://github.com/Serlk/titan2-linux)). They are handled
+during suspend-to-idle too, so the modem's file requests do not have to wake
+the phone.
+
+## Calls
+
+For a call the network moves the phone from LTE to 2G (there is no VoLTE).
+That worked from the start, but the modem did not report the call to Linux.
+Stock Android sends one command at every start that had been left out,
+`IpcTxCallSetCallBlockStatus` with value 0. With it the modem reports
+incoming calls.
+
+The voice does not pass through Linux: the modem and the audio front end
+exchange it directly. Linux sets the audio switches and tells the modem's
+speech engine to start. The messages for that were taken from the protocol
+description in [t2-speechd](https://github.com/Serlk/titan2-tools), also for
+the Titan 2; the A22x modem answers them as described.
+
+GNOME Calls and Chatty are installed and connected to the modem. An outgoing
+call from GNOME Calls rang and was answered, and Chatty took over the two
+received messages. Ringing for an incoming call is not tested yet.
 
 ## The first SMS
 
@@ -137,14 +173,15 @@ runs do not show which of the changes registration needs.
 
 ## Limits
 
-- The network interface was used in one run, for about two seconds. The APN
-  is fixed for the SIM in use;
-  choosing it from the SIM is still to be done.
-- Runs that use the radio fail the host's SIPC audit: it does not know the new
+- The access point is fixed for the SIM in use; choosing it from the SIM is
+  still to be done. It is IPv6 only, so IPv4 sites need a DNS64 resolver.
+- One SIM only. The second slot has not been tried.
+- Harness runs that use the radio fail the host's SIPC audit: it does not know the new
   record type for frames sent by the AP. The captures are complete, but that
   log has no independent check.
-- Incoming SMS are not acknowledged on purpose, because there is no storage
-  for them yet.
+- Incoming SMS are acknowledged only after they are written to the phone's
+  storage and read back.
+- When the modem stops, only a restart of the phone brings it back.
 
 ## Evidence
 
@@ -158,3 +195,4 @@ Raw captures stay private, because they contain device and SIM data.
 | 021, LTE | `27a029c83d2780275c9c9362549b791940a739b970821b5486ac44236b240edc` | `526c7fd2a0e54ebc034ae8ddb2fa90454b8e86a72ad6862711df7e397b5d2d48` |
 | 029, mobile data | `d5aed8668c6a54c9871114da05f175579ff2ee968076e14268e57131c4a3b932` | `5c81ba7530fc2ae8e41d68fb1b941dccfa8aaaf2620d9f95ad621f2af5d0d0d6` |
 | 030, network interface | `66da6e6ce9a67ee99d8894faed748271f8181ec723babedaef3982763e8569a1` | `2e773e5a367b930e47c1b921871534c43ec2a7c544fc16e65f2450dac38873de` |
+| boot `a25a56a9`, first answered call and incoming SMS | `9ac9692c1a0659f4ca357febd4ccb3cd8d903eb1b740c2b9928ff0ce7452715f` | not archived |

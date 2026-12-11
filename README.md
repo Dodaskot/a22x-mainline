@@ -87,10 +87,8 @@ Not working / not done:
 - **Cellular modem and SIM** — in progress, not part of this baseline. The
   bounded development harness reached **HS2 after 1446 verified filesystem
   requests** on 2026-10-24. On 2026-12-11 the DigRF assertion was fixed,
-  **SIM1 reached READY, the modem registered in its home network over 2G and
-  LTE, a text message was sent and delivered, and programs on the phone used
-  mobile data**, inside a 50-second test window. Calls and incoming messages do
-  not work yet, and nothing of this is in a release. See the
+  **the modem registers over LTE with 5G, Phosh uses mobile data, and first
+  calls and text messages worked**, on one phone. It is not in a release. See the
   [current modem report](docs/MODEM-VALIDATION-20261211.md).
 - Camera.
 - GPS and fingerprint (deferred).
@@ -112,9 +110,9 @@ cellular service in that image.
 
 The [2026-12-11 modem report](docs/MODEM-VALIDATION-20261211.md) records
 the cause of the DigRF assertion (a missing low-power vote for the RF
-transceiver's supply), SIM1 READY, the first 2G and LTE registration, the
-first delivered SMS and the first mobile data. It describes the test harness, not a published boot
-image.
+transceiver's supply), SIM1 READY, LTE with 5G, mobile data
+in Phosh, and the first text messages and calls. It describes a test module on
+one phone, not a published boot image.
 
 The [2026-11-03 SIM1 report](docs/MODEM-VALIDATION-20261103.md) records the
 earlier ASSERT107, RF power/clock checks, captured PC Monitor limits and a
