@@ -88,9 +88,9 @@ Not working / not done:
   bounded development harness reached **HS2 after 1446 verified filesystem
   requests** on 2026-10-24. On 2026-12-11 the DigRF assertion was fixed,
   **SIM1 reached READY, the modem registered in its home network over 2G and
-  LTE, a text message was sent and delivered, and the first internet packets
-  were exchanged**, inside a 50-second test window. Calls, incoming messages
-  and a usable data connection do not work yet. See the
+  LTE, a text message was sent and delivered, and programs on the phone used
+  mobile data**, inside a 50-second test window. Calls and incoming messages do
+  not work yet, and nothing of this is in a release. See the
   [current modem report](docs/MODEM-VALIDATION-20261211.md).
 - Camera.
 - GPS and fingerprint (deferred).
