@@ -1,4 +1,10 @@
-# Hardware status (accepted v135 / kernel #95)
+# Hardware status
+
+The original baseline is accepted v135 / kernel #95; later changes are
+identified in the rows below. **The modem and call-related entries were
+updated on 2026-12-12** using the Debian 13.8 / kernel #166 / n057 development
+setup and tests from 2026-12-11. They are not bundled in the existing release
+images.
 
 States describe what was verified on the test handset. Short qualification
 runs are not the same as long daily-use reliability.
@@ -20,12 +26,12 @@ runs are not the same as long daily-use reliability.
 | Bluetooth | OK | own `btmtk_stp.ko` (H4 over WMT/STP), A2DP and HID tested; factory BD_ADDR restored after WMT power cycles |
 | IMU | working, intermittent error observed | ICM-40607 on SPI2 (inv_icm42600 + new ID); auto-rotate tested on earlier baseline. Raw acceleration reads passed on v142, but one SPI timeout/FIFO error was logged; full orientation retest pending. |
 | Magnetometer | OK | MMC5603 on I2C1 |
-| Light / proximity | response tested | MN78911: cover/uncover proximity transitions and light-driven automatic backlight verified on v142. Lux scale remains an estimate; call-time screen blanking not tested. |
+| Light / proximity | response tested | MN78911: cover/uncover proximity transitions and light-driven automatic backlight verified on v142. Lux scale remains an estimate. Call-time screen blanking at the ear was confirmed by the user on the December modem development setup. |
 | Torch / vibration | OK | MT6360 FLED1 (`white:flash`), VIBR LDO at 3.3 V |
 | Keys / RTC | OK | power, volume keys, MT6359 RTC |
-| Sleep | OK | s2idle with CPU/cluster off, 26 MHz off >99 % of the sleep. Installed systems suspend by themselves (Plasma Mobile/PowerDevil, GNOME) and with the Power key, and wake with the Power key; display, Wi-Fi and USB networking come back (USB re-attach since #121, link kept to a computer since #122, while a computer is attached its traffic wakes the phone). Measured sleep current about 11.3 mA (build #89, USB unplugged, series of 120 s RTC-timed sleeps, phone fuel gauge charge counter); stock Android about 7.3–7.9 mA. `deep` (SYSTEM_SUSPEND) reboots; keep `mem_sleep` on `s2idle`. The recovery blanks the screen (Power key, timeout) without suspending. |
+| Sleep | OK | s2idle with CPU/cluster off, 26 MHz off >99 % of the sleep. Installed systems suspend by themselves (Plasma Mobile/PowerDevil, GNOME) and with the Power key, and wake with the Power key; display, Wi-Fi and USB networking come back (USB re-attach since #121, link kept to a computer since #122, while a computer is attached its traffic wakes the phone). Measured sleep current without the modem about 11.3 mA (build #89, USB unplugged, series of 120 s RTC-timed sleeps, phone fuel gauge charge counter); stock Android about 7.3–7.9 mA. `deep` (SYSTEM_SUSPEND) reboots; keep `mem_sleep` on `s2idle`. The recovery blanks the screen (Power key, timeout) without suspending. With the n057 modem development stack, a bounded 418.7 s sleep and post-wake ping/HTTPS passed; this does not establish its battery standby current. See the [modem report](MODEM-VALIDATION-20261211.md). |
 | NFC | reader/writer works | Samsung S3NRN82 on I2C3 (`-nfc-experimental` DTB, the default). Reading and writing ISO-DEP Type 4 tags verified; a PolygoCard transit card was read with its data. No card emulation, so no contactless payments or banking apps. Not yet integrated with sleep: NFC is powered down during suspend, so holding a card to the phone does not wake it. |
-| Modem / SIM | FS1446 / HS2 revalidated; SIM1 unavailable | v135 only owns and parks the MD1 power domain. The experimental CCCI harness revalidated the full FS1–1446 prefix and HS2 on 2026-11-03, but the later READY stage ended with DigRF ASSERT107. RF power/clock checks, PC Monitor capture and a post-fault DHL test have not established the cause. A 39-test stock RF comparison controller is ready offline; its Android capture is pending. See the [current SIM1 report](MODEM-VALIDATION-20261103.md) and [original HS2 milestone](MODEM-VALIDATION-20261024.md). Network registration, calls and data remain unavailable; the harness is not bundled in the published image. |
+| Modem / SIM | Working in development; not yet packaged in a release | SIM1 readiness, LTE registration, mobile data through NetworkManager/Phosh and 5G NSA are verified. Incoming/outgoing CS calls, outgoing VoLTE with AMR-WB and user-confirmed two-way audio, SMS sending/delivery/receiving/storage, and wakeup from calls/SMS work in the tested scenarios. Incoming calls currently use CSFB; persistent IMS/incoming VoLTE, DTMF/ringback, generic NV persistence, complete SIM2/PIN qualification and long-duration reliability remain unfinished. Uses a custom ModemManager-compatible D-Bus daemon, not an upstream plugin. See the [current modem report](MODEM-VALIDATION-20261211.md); older [HS2](MODEM-VALIDATION-20261024.md) and [SIM1 investigations](MODEM-VALIDATION-20261103.md) are historical checkpoints. |
 | Camera | not working | |
 | GPS, fingerprint | deferred | |
 

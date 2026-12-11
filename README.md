@@ -13,7 +13,8 @@ attached to the GitHub releases).
 Linux 7.2 port for the Samsung Galaxy A22 5G, MediaTek MT6833 (Dimensity 700).
 It boots from the stock Samsung LK bootloader as an ordinary `boot.img`:
 no bootloader, modem or other partition is replaced. The userspace used
-during development is Arch Linux ARM with Phosh.
+for the published setup is Arch Linux ARM with Phosh. The latest modem
+validation uses Debian 13.8 with Phosh on kernel build #166.
 
 The latest release is **v148 (kernel build #166)**: one BOOT image for every
 panel this phone ships with. Besides the JDI panel with Himax touch, the
@@ -57,9 +58,12 @@ Earlier v135, v142, v143 and v144 releases remain unchanged. v144 also retains
 their USB-C/OTG and GPU watchdog fixes and the subsequent #102 Himax
 teardown fix. See [provenance](docs/PROVENANCE.md) for the release history.
 
-> **Status: experimental.** Usable as a development phone, not as a daily
-> phone: no cellular modem, no camera. Flashing anything may brick your
-> device. You need an unlocked bootloader. Keep a stock `boot.img` for rollback.
+> **Status: experimental.** Cellular data, SMS and calls now work in the
+> development setup, including outgoing VoLTE with two-way audio. The modem
+> runtime and services are not yet included in the published images; camera
+> support and long-term daily-use qualification are still missing. Flashing
+> anything may brick your device. You need an unlocked bootloader. Keep a
+> stock `boot.img` for rollback.
 
 ## What works
 
@@ -79,19 +83,43 @@ teardown fix. See [provenance](docs/PROVENANCE.md) for the release history.
 | Battery | MT6359 fuel gauge (coulomb counter), MT6360 charger; v144 adds an initramfs-only power-off charging display; v147 starts the count from the percent kept in the PMIC and keeps it there, shared with the recovery and Android's gauge |
 | Sensors | ICM-40607 IMU, MMC5603 magnetometer, MN78911 light/proximity and auto-brightness; absolute lux scale uncalibrated |
 | Misc | torch, vibration, volume/power keys, RTC |
-| Sleep | s2idle (CPU/cluster off, 26 MHz off) works in everyday use: installed systems suspend by themselves and with the Power key and wake with the Power key; display, Wi-Fi and USB come back. About 11.3 mA asleep (stock Android: about 7.3–7.9 mA). While a computer is attached (v146), its USB traffic keeps the phone awake and the link up |
+| Sleep | s2idle (CPU/cluster off, 26 MHz off) works in everyday use: installed systems suspend by themselves and with the Power key and wake with the Power key; display, Wi-Fi and USB come back. The earlier measurement without the modem was about 11.3 mA asleep (stock Android: about 7.3–7.9 mA); it is not a standby-current figure for the current modem stack. While a computer is attached (v146), its USB traffic keeps the phone awake and the link up |
 | NFC | Samsung S3NRN82: reading and writing tags/cards works (e.g. a PolygoCard transit card); no contactless payments; a tag cannot wake the phone from sleep yet |
+
+## Cellular modem: verified development status
+
+**Updated 2026-12-12, using hardware tests and the user's call checks from
+2026-12-11.** This is the experimental Debian 13.8 / kernel #166 / n057
+modem stack on the test SM-A226B. It is not yet an installable modem update
+for the existing release images.
+
+| Function | Verified development status |
+|---|---|
+| SIM1 and network registration | Working; the modem starts with the phone and registers on the tested network |
+| LTE mobile data | Working in Phosh through NetworkManager; real IP traffic and HTTPS transfers verified |
+| 5G NSA | Verified NR secondary-cell activation; the user reports stable data. NR-specific throughput and continuous NR activity have not been measured |
+| Outgoing VoLTE | Working, including an AMR-WB/16 kHz call with microphone and received audio confirmed by the user |
+| Incoming calls | Working via circuit-switched fallback (CSFB); persistent incoming VoLTE is still unfinished |
+| SMS | Sending with a delivery report, receiving, local storage and Chatty integration work in the tested scenarios |
+| Incoming-event wakeup | Calls and SMS wake the phone; incoming-call ringtone confirmed |
+| Proximity during calls | Screen turns off when the phone is held to the ear |
+| Suspend/resume with the modem | Verified in bounded tests; n057 completed a 418.7 s sleep and recovered ping/HTTPS traffic afterwards |
+
+The desktop integration uses a custom daemon with a compatible ModemManager
+D-Bus API; it is not an upstream ModemManager plugin. IMS registration is
+currently established for an outgoing VoLTE call and removed afterwards.
+Two-way audio in that call does not establish incoming VoLTE support.
+
+Remaining modem work includes persistent IMS/incoming VoLTE, DTMF and local
+ringback, general NV persistence, a reproducible package, and longer
+reliability and battery tests. The earlier 11.5 mA result came from a
+different, short test; it is not a qualified standby figure for n057.
+See the [modem validation report](docs/MODEM-VALIDATION-20261211.md) for
+evidence, implementation scope and limitations.
 
 Not working / not done:
 
-- **Cellular modem and SIM** — in progress, not part of this baseline. The
-  bounded development harness reached **HS2 after 1446 verified filesystem
-  requests** on 2026-10-24. On 2026-12-11 the DigRF assertion was fixed,
-  **the modem registers over LTE with 5G, Phosh uses mobile data, calls and
-  text messages work, and the phone sleeps at 11.5 mA with the modem on**, on
-  one phone; VoLTE registration and outgoing calls work in a first client. It
-  is not in a release. See the
-  [current modem report](docs/MODEM-VALIDATION-20261211.md).
+- Modem release integration and the remaining modem functions listed above.
 - Camera.
 - GPS and fingerprint (deferred).
 
@@ -110,11 +138,12 @@ no AP reboot during the corrected run. The test infrastructure remains
 separate from the published boot release; reaching HS2 does not enable
 cellular service in that image.
 
-The [2026-12-11 modem report](docs/MODEM-VALIDATION-20261211.md) records
-the cause of the DigRF assertion (a missing low-power vote for the RF
-transceiver's supply), SIM1 READY, LTE with 5G, mobile data
-in Phosh, and the first text messages and calls. It describes a test module on
-one phone, not a published boot image.
+The [modem report](docs/MODEM-VALIDATION-20261211.md), updated on
+2026-12-12, records the DigRF supply fix, SIM1, LTE/5G NSA data, calls, SMS,
+modem-triggered wakeup, and outgoing VoLTE with user-confirmed two-way audio.
+It separates incoming CSFB from unfinished incoming VoLTE and documents the
+limits of the sleep measurements. These are development-stack results on
+one phone, not a new published boot image.
 
 The [2026-11-03 SIM1 report](docs/MODEM-VALIDATION-20261103.md) records the
 earlier ASSERT107, RF power/clock checks, captured PC Monitor limits and a

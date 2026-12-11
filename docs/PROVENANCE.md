@@ -173,3 +173,22 @@ charger runtime source is byte-identical to the tested source; the release
 The image retains opt-in RF-LDO LP parameters from the tested #107 profile;
 this does not establish cellular service. Matching connectivity modules and
 the root filesystem are separate.
+
+## Modem functionality update (2026-12-12)
+
+The [modem validation report](MODEM-VALIDATION-20261211.md) now includes the
+late 2026-12-11 tests on Debian 13.8, kernel build #166 and runtime n057:
+SIM1/network registration, LTE data and 5G NSA, calls and SMS, network-event
+wakeup, call-time proximity, bounded suspend/resume with working data, and an
+outgoing AMR-WB VoLTE call with two-way audio confirmed by the user.
+
+The report distinguishes outgoing VoLTE from incoming calls over CSFB,
+records unfinished persistent IMS/incoming VoLTE, and separates earlier
+short battery measurements from the current stack's unqualified standby
+current. The runtime hash and a sanitized call-event summary identify the
+tested development state without publishing private captures.
+
+This is a documentation update. It adds no modem runtime, firmware, NV data,
+boot image or root filesystem package. Existing release contents are
+unchanged; installing an existing image alone does not install this modem
+stack. Unexecuted overnight candidates are not counted as hardware results.

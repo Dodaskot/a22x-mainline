@@ -1,14 +1,26 @@
-# Mobile data, SMS and the first calls, 2026-12-11
+# A22x modem: data, SMS, calls and outgoing VoLTE
 
-On 2026-12-11 the modem of one A22x went from SIM1 READY to everyday first
-steps in Debian: it **starts with the phone, registers over LTE with 5G (NSA)
-and gives Phosh mobile data**. It also **sent and received text messages** and
-**answered a call**. All are firsts. This report follows the
-[2026-11-03 investigation](MODEM-VALIDATION-20261103.md), whose DigRF
+**Status updated 2026-12-12.** The latest hardware evidence and user call
+checks are from 2026-12-11 on Debian 13.8, kernel 7.2.0-a22x+ build #166,
+with the n057 modem runtime.
+
+The modem **starts with the phone, registers on LTE with 5G NSA, provides
+mobile data in Phosh, sends and receives SMS, and supports ordinary incoming
+and outgoing calls**. **Outgoing VoLTE with AMR-WB and two-way audio is now
+confirmed**: the call trace establishes the IMS session and the user checked
+both microphone and received audio. Calls and SMS wake the phone; ringtone
+and proximity-based screen blanking are also confirmed in the tested setup.
+
+Incoming calls currently use CSFB. Persistent IMS registration and incoming
+VoLTE remain unfinished. The report below retains the earlier bring-up
+history, with the current voice and power limits made explicit. It follows
+the [2026-11-03 investigation](MODEM-VALIDATION-20261103.md), whose DigRF
 assertion is explained and fixed below.
 
-None of this is in a release. It runs on one phone with one SIM, as a test
-module and a set of services that are not published yet.
+These results are not bundled in a release. They describe one phone and one
+tested SIM/network configuration, using a local runtime module and services.
+The current runtime includes private device-specific state; a reproducible
+package for other handsets is still needed.
 
 ## State
 
@@ -24,16 +36,18 @@ module and a set of services that are not published yet.
 | Outgoing SMS | **sent and delivered, one message** |
 | 5G (NSA) | **added to LTE by the network** while data flows; the share of data it carries is not measured |
 | Starts with the phone | **yes**: registered about 30 s after switching on, no computer needed |
-| Longest session so far | 16 minutes, ended by a restart; no modem crash in it |
+| Reliability scope | The earlier 16-minute run and later n057 runtime/suspend checks passed their bounded scenarios; long-duration daily-use reliability is not yet qualified |
 | Mobile data in Phosh | **works**, confirmed by the user: 25 MB in 1.3 s at best |
 | Incoming calls | **work**, confirmed by the user in both directions of sound; the screen goes dark at the ear |
 | Outgoing calls | **work** from GNOME Calls; over 2G they take 6 to 30 s to start ringing |
 | Incoming SMS | **works over LTE and 2G**, also while the phone sleeps |
 | Outgoing SMS from Chatty's interface | **sent and received**, one message |
 | Sleep with the modem on | **works**: an SMS and a call woke the phone; data works afterwards |
-| Sleep current with the modem on | about **45 mA** in plain s2idle, **11.5 mA** in the SoC's deep sleep (one 6-minute sleep, no cable) |
+| Sleep current with the modem on | Historical short tests: about **45 mA** in plain s2idle and **11.5 mA** in one earlier low-power interval; **not a qualified n057 standby-current result** (see Sleep) |
 | Airplane mode, choice of 2G/3G/4G/5G | **work** from the desktop's settings |
-| VoLTE | **registration and outgoing calls work from Linux**; sound from the other side measured, the rest is open (see below) |
+| Outgoing VoLTE | **Working with two-way audio confirmed by the user**, including AMR-WB/16 kHz; SIP call completion independently recorded |
+| Persistent IMS / incoming VoLTE | **Unfinished**; IMS is registered for an outgoing call and deregistered afterwards; incoming calls use CSFB |
+| Ringtone and call-time proximity | **Confirmed by the user**: incoming call rings and wakes the phone, and the screen turns off at the ear |
 
 ## Assertion 342: the modem's digital RF supply
 
@@ -48,8 +62,10 @@ Linux has to set bit 1 of the MT6359 register `0x149a`. With that bit set
 before the first radio sleep, VPU stays at its low-power level and the
 assertion has not returned.
 
-The harness still writes the bit at each run. The change to the kernel's own
-LP table is drafted but not built or tested.
+The development stack reapplies the VPU low-power fix automatically during
+modem startup on each boot. It is part of the current automatic startup path,
+not a one-off manual register change. Integration into the kernel's own LP table
+is drafted but has not been built or hardware-tested.
 
 ## Why the radio stayed off
 
@@ -82,9 +98,9 @@ Android.
 ## Mobile data
 
 User data does not go through the shared-memory rings that carry file requests
-and commands. It uses DPMAIF, a separate hardware block. The harness sets it up
-in the stock order before the modem's second handshake and polls its receive
-ring; interrupts stay off.
+and commands. It uses DPMAIF, a separate hardware block. In the initial data
+tests, the harness set it up in the stock order before the modem's second
+handshake and polled its receive ring with DPMAIF interrupts off.
 
 Three things were needed besides the setup:
 
@@ -109,11 +125,12 @@ a speed test.
 ## Everyday service
 
 The 50-second test window is gone. A service starts the modem with the phone,
-and a kernel thread then serves it. Since the phone side now speaks the
-ModemManager D-Bus interface, NetworkManager and Phosh see an ordinary mobile
-modem: the connection comes up by itself, and the panel has a working
-"Cellular" switch. Connections from the mobile network to the phone are
-blocked, because the image has SSH enabled.
+and a kernel thread then serves it. A custom userspace daemon implements a
+compatible ModemManager D-Bus interface, so NetworkManager and Phosh see a
+mobile modem: the connection comes up by itself, and the panel has a working
+"Cellular" switch. This is not an upstream ModemManager plugin. Connections
+from the mobile network to the phone are blocked, because the image has SSH
+enabled.
 
 The modem used to be polled every few milliseconds. It now raises interrupts,
 after the scheme in Serlk's mainline driver for the Unihertz Titan 2
@@ -123,8 +140,10 @@ the phone.
 
 ## Calls
 
-For a call the network moves the phone from LTE to 2G (there is no VoLTE).
-That worked from the start, but the modem did not report the call to Linux.
+For circuit-switched calls the network moves the phone from LTE to 2G.
+This remains the incoming-call path in the current setup; outgoing VoLTE is
+described below. CS fallback worked from the start, but the modem initially
+did not report the call to Linux.
 Stock Android sends one command at every start that had been left out,
 `IpcTxCallSetCallBlockStatus` with value 0. With it the modem reports
 incoming calls.
@@ -149,15 +168,27 @@ Serlk's sleep broker for the Titan 2
 screen goes off, unless a call, sound, an SSH session or a computer on the
 cable holds it.
 
-In plain suspend-to-idle with the modem registered the phone drew about
-45 mA. The 11.3 mA of the [hardware table](HARDWARE.md) came from the SoC's
-own deep sleep, which the kernel's `mt6833-lpm` driver only enters after its
-firmware has been prepared by hand. That preparation now runs at every start
-and the deep state is armed before each sleep. With the modem registered and
-idle, one six-minute sleep without a cable drew **11.5 mA**; the 26 MHz
-crystal was off for 80 to 97 % of the test sleeps. While the modem still
-holds its connection (about half a minute after the last packet) the crystal
-stays on.
+Earlier plain suspend-to-idle tests with the modem registered drew about
+45 mA. The 11.3 mA in the [hardware table](HARDWARE.md) is an older result
+without the modem. The kernel's `mt6833-lpm` low-power preparation now runs at
+startup and the deeper SoC power state is armed before sleep; the Linux
+suspend mode remains `s2idle`.
+
+An earlier n047 battery interval lasted about 359.45 s and consumed 1,150
+microamp-hours, corresponding to **11.52 mA**. That run later had an RX stall,
+and a subsequent interval was higher. It is useful evidence of a low-power
+interval, not a stable battery-current result for the latest combined stack.
+
+In the later **n057** test, sleep lasted **418.7 s** and the 26 MHz reference
+clock was off for **96.49%** of that interval. After wake, ping returned 4/4
+replies and a 5 MB HTTPS transfer completed successfully. This run used USB,
+RTC wake and a full battery, so it does **not** establish battery standby
+current. The clock-off fraction is not a percentage energy saving. Wakeup
+from calls/SMS is confirmed in the recorded and user-tested scenarios, but
+those checks are not all one combined long-duration test.
+
+Current n057 battery consumption, extended call/SMS reliability after long
+idle periods, and consumption with persistent IMS still need qualification.
 
 In that sleep the data path's block (DPMAIF) loses the state of its
 power-gated half, as the stock driver expects: it checks a marker register on
@@ -194,16 +225,38 @@ off the captures of stock Android:
   for the IMS state, the call list and the media (addresses, ports, the codec
   of the SDP answer). The modem does the RTP and the voice coding itself.
 
-Outgoing calls ring after 5 to 8 s instead of up to 30 s over 2G. The sound
-from the other side arrives: measured on the phone at the modem's audio
-output during a call (silent without one). Two things had to match stock for
-that: the modem's speech path has to be on before the call is signalled, and
-the codec given to the modem has to be the one the network answered with.
+Earlier outgoing tests recorded nonzero received audio. The later
+**2026-12-11 23:36 CET** call is stronger evidence: the phone recorded
+successful IMS registration, SIP progress/ringing responses, a 200 OK
+answer, **AMR-WB/16000**, media activation and a remote BYE after about
+74 seconds. The user confirmed that both participants could hear one
+another. The daemon journal independently records the VoLTE call and its
+remote termination.
 
-Open: sound towards the other side is not confirmed, incoming VoLTE calls
-reach the client but were not connected yet (the network tries the 2G path
-for 15 s first), and nothing keeps the registration up between tests. Calls
-therefore still use 2G in everyday use.
+Sanitized event summary from that call (identifiers and network endpoints
+omitted):
+
+~~~text
+IMS registration completed in 1.1 s
+SIP 100 Trying -> 183 Session Progress -> 180 Ringing -> 200 OK
+Answer codec: AMR-WB/16000
+SDP: sendrecv
+Media started
+Remote BYE after about 74 s
+IMS deregistered
+~~~
+
+The SIP trace establishes the protocol and codec; user confirmation
+establishes audible speech in both directions. SDP sendrecv alone is not an
+audio-quality test. Matching the modem speech path and the negotiated codec
+was necessary for working audio.
+
+The current integration registers IMS for an outgoing VoLTE call and
+deregisters when it ends, intentionally retaining incoming CSFB calls.
+**Incoming VoLTE and persistent IMS are not complete.** Two-way audio in an
+outgoing call must not be described as VoLTE call initiation working in both
+directions. DTMF transmission and local audible ringback are also unfinished;
+SIP 180/183 responses alone do not establish audible ringback.
 
 ## The first SMS
 
@@ -243,9 +296,23 @@ runs do not show which of the changes registration needs.
 
 ## Limits
 
+- Persistent IMS registration and incoming VoLTE are unfinished; incoming
+  calls currently use CSFB. DTMF and local ringback still need implementation
+  and end-to-end validation.
+- General modem NV persistence is not implemented. New modem NV writes are
+  held in RAM; this is separate from incoming SMS storage, which works.
+- This is a custom runtime and ModemManager-compatible userspace stack, not
+  an upstream modem driver/plugin or a device-independent installer. Private
+  firmware/NV inputs must be separated before a reproducible release.
+- Long-duration stability and the battery standby current of the latest
+  combined stack remain unqualified. Other carriers, roaming and the full
+  SIM-PIN workflow have not been validated.
 - The access point is fixed for the SIM in use; choosing it from the SIM is
-  still to be done. It is IPv6 only, so IPv4 sites need a DNS64 resolver.
-- One SIM only. The second slot has not been tried.
+  still to be done. The current data path is IPv6-only; access to IPv4-only
+  destinations requires a working NAT64/DNS64 path or another translation
+  solution.
+- The current desktop telephony stack exposes one SIM. Complete SIM2
+  telephony has not been implemented or qualified.
 - Harness runs that use the radio fail the host's SIPC audit: it does not know the new
   record type for frames sent by the AP. The captures are complete, but that
   log has no independent check.
@@ -259,7 +326,17 @@ runs do not show which of the changes registration needs.
 
 ## Evidence
 
-Raw captures stay private, because they contain device and SIM data.
+Raw captures stay private, because they contain device and SIM data. No
+telephone numbers, SIM identifiers, authentication material, private network
+endpoints or raw NV payloads are published here.
+
+The latest n057 runtime matched on the PC and handset with SHA-256
+`6daf0bd5fda70c7a0e24773bd33e37bf3ac4ae1c9c5ba1a10cebb9079dd8a90b`.
+The late-evening phone audit checked the installed services, VoLTE call log,
+sleep log and modem state. The call-audio, ringtone and proximity results also
+include the user's physical checks. The hash identifies the tested local
+artifact; it is not a downloadable modem release. The table below retains
+the earlier bring-up checkpoints.
 
 | Run | Module SHA-256 | Evidence archive SHA-256 |
 |---|---|---|
