@@ -1,9 +1,9 @@
-# SIM1 READY, network registration and the first SMS, 2026-12-11
+# SIM1 READY, LTE registration and the first SMS, 2026-12-11
 
 The bounded development harness now takes the modem from HS2 to **SIM1
-READY**. On 2026-12-11 it **registered in the home mobile network** and
-**sent a text message that was delivered**, both for the first time. This
-report follows the
+READY**. On 2026-12-11 it **registered in the home mobile network, first over
+2G and then over LTE,** and **sent a text message that was delivered**. All
+three are firsts. This report follows the
 [2026-11-03 investigation](MODEM-VALIDATION-20261103.md), whose DigRF
 assertion is explained and fixed below.
 
@@ -20,9 +20,10 @@ no mobile data, and incoming messages are not handled yet.
 | File service after HS2 | up to 1,586 requests in one 50 s window, no unanswered request left |
 | SIM1 READY and phone book ready | repeated in every full-length run |
 | Modem starts with the radio on | works without a command from Linux |
-| Registered in the home network | **yes, two runs**, over 2G, 44 s and 33 s after service start |
+| Registered in the home network over 2G | **yes, two runs**, 44 s and 33 s after service start |
+| Registered in the home network over LTE | **yes, one run**, 17 s after service start, kept to the end of the window |
 | Outgoing SMS | **sent and delivered, one message** |
-| LTE / 5G registration | not yet: the LTE attempts in both runs did not complete |
+| 5G registration | not yet |
 | Incoming SMS, calls, mobile data | not yet |
 
 ## Assertion 342: the modem's digital RF supply
@@ -53,6 +54,21 @@ The harness keeps files in RAM and used to forget the modem's own update. It
 now returns the record that the modem wrote after the radio was switched on.
 The modem then starts with the radio on, like stock Android, with no SIM
 restart. Nothing is written to the phone's partitions.
+
+## LTE: an access point left over from another SIM
+
+In the first two runs the modem stayed on an LTE cell for 18 seconds with a
+good signal (RSRP about -96 dBm), never registered and fell back to 2G.
+
+The modem stores the access point name (APN) for LTE in its own files. A SIM
+of another operator had been used before, and its APN was still stored. 2G
+calls and SMS do not need an APN, so only LTE failed. In every stock trace the
+stored APN matches the operator of the SIM.
+
+Stock Android sends the data profile with the IPC command `0d25`. The harness
+now sends the same frame, byte for byte, with the APN of the SIM in use. The
+modem then registered on LTE with the same sequence of notifications as under
+Android.
 
 ## The first SMS
 
@@ -92,7 +108,8 @@ runs do not show which of the changes registration needs.
 
 ## Limits
 
-- Registration was seen in two runs and always over 2G.
+- LTE registration was seen in one run. The APN is fixed for the SIM in use;
+  choosing it from the SIM is still to be done.
 - Runs that use the radio fail the host's SIPC audit: it does not know the new
   record type for frames sent by the AP. The captures are complete, but that
   log has no independent check.
@@ -108,3 +125,4 @@ Raw captures stay private, because they contain device and SIM data.
 | 016, radio on from start | `6fada2038a234f189f50e4c4bf901e915db61285b361651ed13d82dba0518e88` | `6892fdc6d1c979be6593de44e74f990c24b6d675afec24bd27db4265643ced17` |
 | 017, home network | `83d14ee7ac8617919ef877121af0d3df304f7b90d3facaa89feabaf8022deb5a` | `7c12a6e732ba5dd3f5e87bd241327a31a289d415221c0b4691a923b67ae74aa3` |
 | 020, SMS delivered | `0ff4be282b76f3e7ce981c474c6f5ee358fe1c88cdb10b891630564544429898` | `274c2a368f9ffebce9df11da34519df6903a0d449dc340f4437bfc5b66587e13` |
+| 021, LTE | `27a029c83d2780275c9c9362549b791940a739b970821b5486ac44236b240edc` | `526c7fd2a0e54ebc034ae8ddb2fa90454b8e86a72ad6862711df7e397b5d2d48` |
