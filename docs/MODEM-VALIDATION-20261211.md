@@ -26,10 +26,14 @@ module and a set of services that are not published yet.
 | Starts with the phone | **yes**: registered about 30 s after switching on, no computer needed |
 | Longest session so far | 16 minutes, ended by a restart; no modem crash in it |
 | Mobile data in Phosh | **works**, confirmed by the user: 25 MB in 1.3 s at best |
-| Incoming calls | **reported, two calls; one answered.** The other side heard the A22x; the earpiece is not checked yet |
-| Outgoing calls | **one call from GNOME Calls, answered**; it took about 20 s to start ringing |
-| Incoming SMS | **works over 2G**, two messages. Over LTE none has arrived yet |
-| Sleep with the modem on | one sleep of 8 s; network and data worked afterwards |
+| Incoming calls | **work**, confirmed by the user in both directions of sound; the screen goes dark at the ear |
+| Outgoing calls | **work** from GNOME Calls; over 2G they take 6 to 30 s to start ringing |
+| Incoming SMS | **works over LTE and 2G**, also while the phone sleeps |
+| Outgoing SMS from Chatty's interface | **sent and received**, one message |
+| Sleep with the modem on | **works**: an SMS and a call woke the phone; data works afterwards |
+| Sleep current with the modem on | about **45 mA** in plain s2idle, **11.5 mA** in the SoC's deep sleep (one 6-minute sleep, no cable) |
+| Airplane mode, choice of 2G/3G/4G/5G | **work** from the desktop's settings |
+| VoLTE | **registration and outgoing calls work from Linux**; sound from the other side measured, the rest is open (see below) |
 
 ## Assertion 342: the modem's digital RF supply
 
@@ -131,9 +135,75 @@ speech engine to start. The messages for that were taken from the protocol
 description in [t2-speechd](https://github.com/Serlk/titan2-tools), also for
 the Titan 2; the A22x modem answers them as described.
 
-GNOME Calls and Chatty are installed and connected to the modem. An outgoing
-call from GNOME Calls rang and was answered, and Chatty took over the two
-received messages. Ringing for an incoming call is not tested yet.
+GNOME Calls and Chatty are installed and connected to the modem. Calls in
+both directions were made from GNOME Calls with sound both ways, and the
+proximity sensor darkens the screen at the ear (its threshold had to come
+down from 200 to 150).
+
+## Sleep
+
+Phosh did not let the phone sleep: GNOME's "about to suspend" notification
+turned the screen on once a minute. Sleep is now decided by `t2-powerd`,
+Serlk's sleep broker for the Titan 2
+([titan2-tools](https://github.com/Serlk/titan2-tools)): 20 s after the
+screen goes off, unless a call, sound, an SSH session or a computer on the
+cable holds it.
+
+In plain suspend-to-idle with the modem registered the phone drew about
+45 mA. The 11.3 mA of the [hardware table](HARDWARE.md) came from the SoC's
+own deep sleep, which the kernel's `mt6833-lpm` driver only enters after its
+firmware has been prepared by hand. That preparation now runs at every start
+and the deep state is armed before each sleep. With the modem registered and
+idle, one six-minute sleep without a cable drew **11.5 mA**; the 26 MHz
+crystal was off for 80 to 97 % of the test sleeps. While the modem still
+holds its connection (about half a minute after the last packet) the crystal
+stays on.
+
+In that sleep the data path's block (DPMAIF) loses the state of its
+power-gated half, as the stock driver expects: it checks a marker register on
+resume and sets the uplink up again. The module now does the same; before
+that, no packet left the phone after a deep sleep.
+
+## The data session comes back
+
+The modem closes the internet session when the radio is switched off, and
+the network may close it too. The module then opens it again with the same
+sequence as at the start, and the phone-side service hands the new addresses
+to NetworkManager. After airplane mode the internet is back in about 13 s.
+
+Airplane mode sends the stock command for it (`IPC_PWR_PHONE_STATE`, low
+power and normal), and the choice of networks goes to `IPC_NET_MODE_SEL`.
+With this operator's IPv6 access point there is no data in GSM-only mode;
+stock Android's own capture shows the same refusal.
+
+## VoLTE
+
+On this modem the IMS client is not in the modem: under Android a Samsung
+service on the application processor registers over SIP and only tells the
+modem what happened. A first client for Linux does the following, all read
+off the captures of stock Android:
+
+- opens the IMS session with the stock frames and gives it its own network
+  interface;
+- registers with the operator's P-CSCF: the SIM answers the AKA challenge
+  through the modem (`IPC_SEC_IMS_AUTH`), and the IPsec associations (ESP,
+  HMAC-SHA1, no encryption, which is what the network offers) are done in
+  user space, because the kernel has no ESP;
+- renews and ends the registration;
+- places a call: INVITE with AMR-WB and AMR, then the modem's own messages
+  for the IMS state, the call list and the media (addresses, ports, the codec
+  of the SDP answer). The modem does the RTP and the voice coding itself.
+
+Outgoing calls ring after 5 to 8 s instead of up to 30 s over 2G. The sound
+from the other side arrives: measured on the phone at the modem's audio
+output during a call (silent without one). Two things had to match stock for
+that: the modem's speech path has to be on before the call is signalled, and
+the codec given to the modem has to be the one the network answered with.
+
+Open: sound towards the other side is not confirmed, incoming VoLTE calls
+reach the client but were not connected yet (the network tries the 2G path
+for 15 s first), and nothing keeps the registration up between tests. Calls
+therefore still use 2G in everyday use.
 
 ## The first SMS
 
@@ -182,6 +252,10 @@ runs do not show which of the changes registration needs.
 - Incoming SMS are acknowledged only after they are written to the phone's
   storage and read back.
 - When the modem stops, only a restart of the phone brings it back.
+- Once, at a start, the module's service stopped four seconds after it began;
+  the next start was normal. The cause is not known.
+- After the deep-sleep preparation the CPUs idle in WFI only while awake; what
+  that costs in awake current is not measured.
 
 ## Evidence
 

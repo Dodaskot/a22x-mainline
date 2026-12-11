@@ -87,8 +87,10 @@ Not working / not done:
 - **Cellular modem and SIM** — in progress, not part of this baseline. The
   bounded development harness reached **HS2 after 1446 verified filesystem
   requests** on 2026-10-24. On 2026-12-11 the DigRF assertion was fixed,
-  **the modem registers over LTE with 5G, Phosh uses mobile data, and first
-  calls and text messages worked**, on one phone. It is not in a release. See the
+  **the modem registers over LTE with 5G, Phosh uses mobile data, calls and
+  text messages work, and the phone sleeps at 11.5 mA with the modem on**, on
+  one phone; VoLTE registration and outgoing calls work in a first client. It
+  is not in a release. See the
   [current modem report](docs/MODEM-VALIDATION-20261211.md).
 - Camera.
 - GPS and fingerprint (deferred).
