@@ -1,0 +1,110 @@
+# SIM1 READY, network registration and the first SMS, 2026-12-11
+
+The bounded development harness now takes the modem from HS2 to **SIM1
+READY**. On 2026-12-11 it **registered in the home mobile network** and
+**sent a text message that was delivered**, both for the first time. This
+report follows the
+[2026-11-03 investigation](MODEM-VALIDATION-20261103.md), whose DigRF
+assertion is explained and fixed below.
+
+None of this is in a published boot image. The harness loads a test module,
+serves the modem for at most 50 seconds and reboots. There are no calls and
+no mobile data, and incoming messages are not handled yet.
+
+## State
+
+| Step | Result |
+|---|---|
+| Boot handshake, HS2 | works, as before |
+| Assertion `drv_drf_common.c:342` after HS2 | cause found, not seen since the fix |
+| File service after HS2 | up to 1,586 requests in one 50 s window, no unanswered request left |
+| SIM1 READY and phone book ready | repeated in every full-length run |
+| Modem starts with the radio on | works without a command from Linux |
+| Registered in the home network | **yes, two runs**, over 2G, 44 s and 33 s after service start |
+| Outgoing SMS | **sent and delivered, one message** |
+| LTE / 5G registration | not yet: the LTE attempts in both runs did not complete |
+| Incoming SMS, calls, mobile data | not yet |
+
+## Assertion 342: the modem's digital RF supply
+
+The modem asserted about 12 ms after its first radio sleep. During that
+sleep (about 22 ms) the PMIC rail VPU, which feeds the digital part of the RF
+transceiver on this board, dropped to zero instead of its low-power level.
+
+Stock Android sets a low-power vote for VPU in
+`pmic_buck_vpu_lp(SRCLKEN1, 1, 1, HW_LP)`. The Linux LP table had copied the
+votes of four LDOs and missed this buck. The modem sets the enable bit itself;
+Linux has to set bit 1 of the MT6359 register `0x149a`. With that bit set
+before the first radio sleep, VPU stays at its low-power level and the
+assertion has not returned.
+
+The harness still writes the bit at each run. The change to the kernel's own
+LP table is drafted but not built or tested.
+
+## Why the radio stayed off
+
+The modem keeps its radio state in the NVRAM file `IP36_003`: one byte per SIM
+for "radio off", one per SIM for the network mode, then a 32-byte check value.
+On the test phone Android had last been shut down in flight mode, so the modem
+came up with the radio off every time. Switching it on later made the modem
+restart the SIM, after which it did not return to service.
+
+The harness keeps files in RAM and used to forget the modem's own update. It
+now returns the record that the modem wrote after the radio was switched on.
+The modem then starts with the radio on, like stock Android, with no SIM
+restart. Nothing is written to the phone's partitions.
+
+## The first SMS
+
+The harness read the message centre's address from the SIM, waited for
+registration and sent one message with a status report requested. The network
+accepted it after 4.2 s with error code 0. Five seconds later the status report
+arrived: same message reference, same recipient, status 0 (delivered).
+
+The request format was taken from the stock RIL, because none of the stock
+traces contains an SMS sent this way.
+
+## Other fixes
+
+- **Request order.** The first requests after HS2 no longer have to arrive in
+  one fixed order. That order had ended several runs after a few requests.
+- **Missing files.** Files that exist on the phone but not in the service
+  table are served from the phone's own copies. The modem used to be told they
+  were missing and created defaults.
+- **SIM toolkit.** The SIM's first command (SET UP EVENT LIST) gets the same
+  answer that stock Android gives.
+- **Capacity.** One run can hold 6,144 requests (1,280 before).
+- **Checking.** Each run is compared with 15 stock Android traces (49,834 file
+  transactions). In runs 014 and later no reply status was unknown to stock
+  among the requests that could be matched.
+
+- **Faster registration.** The modem gets back four state files that it wrote
+  itself in the previous run. In the one run with them, registration took 33 s
+  instead of 44 s.
+
+## What was tried and did not help
+
+Sending the radio-on command early or late, replaying the stock RIL's start-up
+configuration, reporting SMS readiness, answering the SIM toolkit command and
+serving the missing files each worked as intended, but none of them led to
+registration with the SIM that was used then. That SIM was unpaid, so those
+runs do not show which of the changes registration needs.
+
+## Limits
+
+- Registration was seen in two runs and always over 2G.
+- Runs that use the radio fail the host's SIPC audit: it does not know the new
+  record type for frames sent by the AP. The captures are complete, but that
+  log has no independent check.
+- Incoming SMS are not acknowledged on purpose, because there is no storage
+  for them yet.
+
+## Evidence
+
+Raw captures stay private, because they contain device and SIM data.
+
+| Run | Module SHA-256 | Evidence archive SHA-256 |
+|---|---|---|
+| 016, radio on from start | `6fada2038a234f189f50e4c4bf901e915db61285b361651ed13d82dba0518e88` | `6892fdc6d1c979be6593de44e74f990c24b6d675afec24bd27db4265643ced17` |
+| 017, home network | `83d14ee7ac8617919ef877121af0d3df304f7b90d3facaa89feabaf8022deb5a` | `7c12a6e732ba5dd3f5e87bd241327a31a289d415221c0b4691a923b67ae74aa3` |
+| 020, SMS delivered | `0ff4be282b76f3e7ce981c474c6f5ee358fe1c88cdb10b891630564544429898` | `274c2a368f9ffebce9df11da34519df6903a0d449dc340f4437bfc5b66587e13` |

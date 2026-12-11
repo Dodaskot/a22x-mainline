@@ -1,5 +1,8 @@
 # SIM1 investigation and stock RF preparation, 2026-11-03
 
+> **Superseded on 2026-12-11.** The assertion is explained and SIM1 works in the
+> harness: see the [newer report](MODEM-VALIDATION-20261211.md).
+
 The latest independently audited modem run still confirms **FS1–1446 and
 HS2**. The subsequent READY stage fails, and **SIM1 service is not working**.
 Network registration, calls and mobile data remain unavailable. This report
