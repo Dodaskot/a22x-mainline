@@ -1,0 +1,39 @@
+SPDX-License-Identifier: GPL-3.0-or-later
+
+--- a/plugins/provider/mm/calls-mm-origin.c
++++ b/plugins/provider/mm/calls-mm-origin.c
+@@ -481,18 +481,27 @@
+   g_signal_emit_by_name (CALLS_ORIGIN (self), "call-added",
+                          CALLS_CALL (call));
+ 
++  g_debug ("Call `%s' added", path);
++
+   if (mm_call_get_state (mm_call) == MM_CALL_STATE_TERMINATED) {
+-    /* Delete any remnant disconnected call */
++    /* Delete any remnant disconnected call. */
+     delete_call (self, call);
++    return;
+   }
+ 
+-  g_debug ("Call `%s' added", path);
++  /* Secondary calls are unsupported. A disconnected call can remain here
++   * while its asynchronous DeleteCall is waiting for CallDeleted. */
++  GHashTableIter iter;
++  gpointer other_call;
+ 
+-  /* FIXME: Hang up the call, since accepting a secondary call does not currently work.
+-   * CallsMMCall[28822]: WARNING: Error accepting ModemManager call to `+4916XXXXXXXX': GDBus.Error:org.freedesktop.ModemManager1.Error.Core.Failed: This call was not ringing, cannot accept
+-   */
+-  if (g_hash_table_size (self->calls) > 1)
+-    calls_call_hang_up (CALLS_CALL (call));
++  g_hash_table_iter_init (&iter, self->calls);
++  while (g_hash_table_iter_next (&iter, NULL, &other_call)) {
++    if (other_call != call &&
++        calls_call_get_state (CALLS_CALL (other_call)) != CALLS_CALL_STATE_DISCONNECTED) {
++      calls_call_hang_up (CALLS_CALL (call));
++      break;
++    }
++  }
+ }
+ 
+ 

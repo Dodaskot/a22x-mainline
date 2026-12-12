@@ -117,6 +117,10 @@ different, short test; it is not a qualified standby figure for n057.
 See the [modem validation report](docs/MODEM-VALIDATION-20261211.md) for
 evidence, implementation scope and limitations.
 
+On Debian 13 arm64, the [GNOME Calls 48.2 provider fixes](rootfs/gnome-calls-mm/)
+prevent phantom calls and keep new incoming calls ringing while the previous
+call is being removed. The directory includes build, test and rollback instructions.
+
 Not working / not done:
 
 - Modem release integration and the remaining modem functions listed above.
