@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.apk
+*.dex
+*.ko
+*.log
+*.json
+SHA256SUMS
+output*/
+private*/

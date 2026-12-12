@@ -1,0 +1,51 @@
+# A22x persistent IMS voice service
+
+This is the application processor side of the experimental SM-A226B voice stack. It keeps a single registration while LTE is available and handles incoming and outgoing calls through the same session. The modem handles SIM authentication and voice media. The reference system runs Debian 13 on the mainline development kernel.
+
+An incoming call over TCP and an outgoing call used one live registration. Both had two-way speech and working IPv4 and IPv6 data during the conversations. The phone was awake for both. [Development evidence and remaining work](../../docs/MODEM-VALIDATION-20261212.md)
+
+## Reproduce the offline tests
+
+Use Linux with CPython 3.11 or newer. From this directory run
+
+```sh
+python3 -IB check.py
+```
+
+The runner assembles the service in a temporary directory, supplies synthetic profile data and tests the resulting imports. It needs no phone, APK, mobile network, root access or Python packages outside the standard library. The suite covers call delivery, stream framing, concurrent registration renewal, contact expiry, multiple registrations, modem verdict timing, return from circuit-switched calls and the wake deadline. A skipped test fails the run.
+
+## Build the service locally
+
+Use your own copy of Samsung's SM-A226B A226BXXSBDZC3 `imsservice.apk` and the Android SDK's Linux host `dexdump` tool. The stock package is located in `system/priv-app/imsservice/` on the system image. Only the qualified input is accepted. No APK is installed on Linux. No Android process is required on the phone.
+
+| Reference | SHA-256 |
+| --- | --- |
+| Input APK | `52f5f4b2bc28b624319d46b8ef59da2486b0e9a179a824b3586beaa8d87c98b7` |
+| Tested dexdump | `ef273cb9e5a01ccbba046ea7c80d73203f0c908d2779b4c58e21091753c86049` |
+| Local media-stock.json | `f03dc1859875693836a596b2d02174b17d63032735f35ecc4d3495a2733ec4a2` |
+| Output SHA256SUMS file | `6a3019141d7787bd4507e77712e544e20011c45b87cf3091d0c29c10320fbb23` |
+
+Set `APK` and `DEXDUMP` to the input file and executable paths. Set `OUTPUT` to a new directory outside the repository. Its parent must already exist and support hard links.
+
+```sh
+python3 -IB build/assemble.py --dexdump "$DEXDUMP" "$APK" "$OUTPUT"
+(cd "$OUTPUT" && sha256sum --check SHA256SUMS && sha256sum SHA256SUMS)
+```
+
+The builder verifies the input digest before invoking dexdump, reads the stock carrier mapping, selects unambiguous LTE voice profiles and constructs SIPC media settings. A change to the expected profile digest stops the build. The reference build produced 509 network-to-media mappings and 279 sets of registration settings. These counts describe the table. They do not measure carrier compatibility. Keep the APK and generated tables local.
+
+## Integration requirements
+
+The output consists of seven Python files, the generated profile and a checksum manifest. It is a component for an existing modem stack. A clean installation of the public phone images still needs the kernel driver, firmware loader, data service, audio routing and controlling daemon. The built files have passed offline tests. A full installation from this repository and live regression are pending.
+
+- The controller `a22x-modemd` owns the service process and its stdin and stdout. It launches `/usr/local/lib/a22x-volte/a22x_ims.py` when IMS is enabled and the SIM is ready. It provides call control to the desktop and chooses the circuit-switched path when needed. Running a second copy would compete for this registration.
+- The driver supplies the `a22x1` IMS bearer, network-provided proxy addresses and the modem command, response and state interfaces under `/sys/kernel/debug/a22x_sms`. The current integration also needs the equipment identity interface provided by the development driver. No handset or SIM identity is supplied at build time.
+- The tested runtime uses CPython with `os.unshare`, iproute2, IPv6, network namespaces and TUN. The TCP listener is isolated from other interfaces. The controller needs the corresponding Linux privileges, a writable runtime directory, a persistent registration marker and access to the power daemon for the renewal deadline.
+- The home network and number formatting use the SIM, the system's mobile broadband provider database and the configured APN database. National number conversion uses Python phonenumbers or Evolution Data Server. Ambiguous home networks are left unresolved.
+- The controller needs exclusive ownership throughout installation or rollback. The build commands above only create a new output directory. They leave the existing host and handset services unchanged. Discarding that directory reverses the staging step.
+
+## Privacy and limits
+
+Keep the controller pipes private. They carry dialled and incoming numbers. Never publish live control traffic, device identifiers, modem data, subscriber information, generated profiles or runtime files. The tested registration uses integrity protection. The call tests establish no end-to-end voice encryption.
+
+No emergency call functionality has been qualified. Continue to use a supported phone for essential calls. Multi-call handling, call continuity during loss of LTE, power consumption during long standby and interoperability across distributions require separate verification.

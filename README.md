@@ -59,9 +59,9 @@ their USB-C/OTG and GPU watchdog fixes and the subsequent #102 Himax
 teardown fix. See [provenance](docs/PROVENANCE.md) for the release history.
 
 > **Status: experimental.** Cellular data, SMS and calls now work in the
-> development setup, including outgoing VoLTE with two-way audio. The modem
-> runtime and services are not yet included in the published images; camera
-> support and long-term daily-use qualification are still missing. Flashing
+> development setup. Incoming and outgoing VoLTE calls carried two-way
+> audio on one registration. The published images still lack the modem
+> stack. Camera support and long-term qualification remain open. Flashing
 > anything may brick your device. You need an unlocked bootloader. Keep a
 > stock `boot.img` for rollback.
 
@@ -88,10 +88,9 @@ teardown fix. See [provenance](docs/PROVENANCE.md) for the release history.
 
 ## Cellular modem: verified development status
 
-**Updated 2026-12-12, using hardware tests and the user's call checks from
-2026-12-11.** This is the experimental Debian 13.8 / kernel #166 / n057
-modem stack on the test SM-A226B. It is not yet an installable modem update
-for the existing release images.
+**Updated 2026-12-12.** The SM-A226B development system uses Debian 13 and
+kernel build 166. The latest voice tests used an n063-derived driver.
+Older results refer to the development builds identified in each report.
 
 | Function | Verified development status |
 |---|---|
@@ -99,23 +98,22 @@ for the existing release images.
 | LTE mobile data | Working in Phosh through NetworkManager; real IP traffic and HTTPS transfers verified |
 | 5G NSA | Verified NR secondary-cell activation; the user reports stable data. NR-specific throughput and continuous NR activity have not been measured |
 | Outgoing VoLTE | Working, including an AMR-WB/16 kHz call with microphone and received audio confirmed by the user |
-| Incoming calls | Working via circuit-switched fallback (CSFB); persistent incoming VoLTE is still unfinished |
+| Incoming calls | Circuit-switched fallback and an incoming VoLTE call over TCP both worked. The owner confirmed two-way audio |
 | SMS | Sending with a delivery report, receiving, local storage and Chatty integration work in the tested scenarios |
-| Incoming-event wakeup | Calls and SMS wake the phone; incoming-call ringtone confirmed |
+| Incoming-event wakeup | Earlier circuit-switched calls and SMS woke the phone. Wakeup on incoming VoLTE remains unverified |
 | Proximity during calls | Screen turns off when the phone is held to the ear |
 | Suspend/resume with the modem | Verified in bounded tests; n057 completed a 418.7 s sleep and recovered ping/HTTPS traffic afterwards |
 
-The desktop integration uses a custom daemon with a compatible ModemManager
-D-Bus API; it is not an upstream ModemManager plugin. IMS registration is
-currently established for an outgoing VoLTE call and removed afterwards.
-Two-way audio in that call does not establish incoming VoLTE support.
+The custom desktop daemon exposes a ModemManager-compatible D-Bus API.
+Its [IMS service](rootfs/a22x-ims/) handled an outgoing call and then an
+incoming call using one registration. Both carried speech in both directions
+while IPv4 and IPv6 mobile data worked. The phone was awake for both calls.
+See the [call evidence and limits](docs/MODEM-VALIDATION-20261212.md).
 
-Remaining modem work includes persistent IMS/incoming VoLTE, DTMF and local
-ringback, general NV persistence, a reproducible package, and longer
-reliability and battery tests. The earlier 11.5 mA result came from a
-different, short test; it is not a qualified standby figure for n057.
-See the [modem validation report](docs/MODEM-VALIDATION-20261211.md) for
-evidence, implementation scope and limitations.
+Remaining work includes VoLTE wakeup from suspend, general NV persistence,
+a reproducible full installation, and long-duration reliability and power
+measurements. The earlier 11.5 mA result came from a short test on a
+different build.
 
 On Debian 13 arm64, the [GNOME Calls 48.2 provider fixes](rootfs/gnome-calls-mm/)
 prevent phantom calls and keep new incoming calls ringing while the previous
@@ -142,12 +140,10 @@ no AP reboot during the corrected run. The test infrastructure remains
 separate from the published boot release; reaching HS2 does not enable
 cellular service in that image.
 
-The [modem report](docs/MODEM-VALIDATION-20261211.md), updated on
-2026-12-12, records the DigRF supply fix, SIM1, LTE/5G NSA data, calls, SMS,
-modem-triggered wakeup, and outgoing VoLTE with user-confirmed two-way audio.
-It separates incoming CSFB from unfinished incoming VoLTE and documents the
-limits of the sleep measurements. These are development-stack results on
-one phone, not a new published boot image.
+The [2026-12-11 modem report](docs/MODEM-VALIDATION-20261211.md) covers
+the DigRF supply fix, SIM1, LTE and 5G NSA data, calls, SMS and wakeup.
+The [2026-12-12 follow-up](docs/MODEM-VALIDATION-20261212.md) documents
+incoming and outgoing VoLTE with simultaneous mobile data.
 
 The [2026-11-03 SIM1 report](docs/MODEM-VALIDATION-20261103.md) records the
 earlier ASSERT107, RF power/clock checks, captured PC Monitor limits and a
