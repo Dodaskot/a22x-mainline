@@ -2,7 +2,7 @@
 
 This is the application processor side of the experimental SM-A226B voice stack. It keeps a single registration while LTE is available and handles incoming and outgoing calls through the same session. The modem handles SIM authentication and voice media. The reference system runs Debian 13 on the mainline development kernel.
 
-An incoming call over TCP and an outgoing call used one live registration. Both had two-way speech and working IPv4 and IPv6 data during the conversations. The phone was awake for both. [Development evidence and remaining work](../../docs/MODEM-VALIDATION-20261212.md)
+One outgoing and two incoming calls used the same live registration. Both incoming calls arrived over TCP. The second woke the handset from s2idle with USB disconnected. Speech worked in both directions and IPv4 and IPv6 data worked during all three calls. The first automatic renewal succeeded after the calls. [Development evidence and remaining work](../../docs/MODEM-VALIDATION-20261212.md)
 
 ## Reproduce the offline tests
 

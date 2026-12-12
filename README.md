@@ -100,20 +100,20 @@ Older results refer to the development builds identified in each report.
 | Outgoing VoLTE | Working, including an AMR-WB/16 kHz call with microphone and received audio confirmed by the user |
 | Incoming calls | Circuit-switched fallback and an incoming VoLTE call over TCP both worked. The owner confirmed two-way audio |
 | SMS | Sending with a delivery report, receiving, local storage and Chatty integration work in the tested scenarios |
-| Incoming-event wakeup | Earlier circuit-switched calls and SMS woke the phone. Wakeup on incoming VoLTE remains unverified |
+| Incoming-event wakeup | An incoming VoLTE call woke the handset from s2idle with USB disconnected. Earlier tests covered circuit-switched calls and SMS |
 | Proximity during calls | Screen turns off when the phone is held to the ear |
 | Suspend/resume with the modem | Verified in bounded tests; n057 completed a 418.7 s sleep and recovered ping/HTTPS traffic afterwards |
 
 The custom desktop daemon exposes a ModemManager-compatible D-Bus API.
-Its [IMS service](rootfs/a22x-ims/) handled an outgoing call and then an
-incoming call using one registration. Both carried speech in both directions
-while IPv4 and IPv6 mobile data worked. The phone was awake for both calls.
+Its [IMS service](rootfs/a22x-ims/) handled an outgoing call and two incoming
+calls on one registration. The second incoming call woke the handset after
+94 seconds in s2idle. Two-way speech and IPv4 and IPv6 mobile data worked
+during all three calls. The service then renewed its registration automatically.
 See the [call evidence and limits](docs/MODEM-VALIDATION-20261212.md).
 
-Remaining work includes VoLTE wakeup from suspend, general NV persistence,
-a reproducible full installation, and long-duration reliability and power
-measurements. The earlier 11.5 mA result came from a short test on a
-different build.
+Remaining work includes general NV persistence, a reproducible full
+installation, extended reliability testing and an overnight standby
+measurement with the modem and daily services enabled.
 
 On Debian 13 arm64, the [GNOME Calls 48.2 provider fixes](rootfs/gnome-calls-mm/)
 prevent phantom calls and keep new incoming calls ringing while the previous
