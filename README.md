@@ -105,11 +105,16 @@ Older results refer to the development builds identified in each report.
 | Suspend/resume with the modem | Verified in bounded tests; n057 completed a 418.7 s sleep and recovered ping/HTTPS traffic afterwards |
 
 The custom desktop daemon exposes a ModemManager-compatible D-Bus API.
-Its [IMS service](rootfs/a22x-ims/) handled an outgoing call and two incoming
-calls on one registration. The second incoming call woke the handset after
+The single-call version of the [IMS service](rootfs/a22x-ims/) handled an
+outgoing call and two incoming calls on one registration. The second incoming call woke the handset after
 94 seconds in s2idle. Two-way speech and IPv4 and IPv6 mobile data worked
 during all three calls. The service then renewed its registration automatically.
 See the [call evidence and limits](docs/MODEM-VALIDATION-20261212.md).
+
+The next version adds call waiting, hold and switching over IMS and
+user-initiated supplementary services. These additions have passed offline
+tests. They need a compatible controller and an updated Calls provider.
+The older provider may reject a waiting call before it appears on screen.
 
 Remaining work includes general NV persistence, a reproducible full
 installation, extended reliability testing and an overnight standby

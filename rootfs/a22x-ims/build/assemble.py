@@ -8,6 +8,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from make_profile import build, write_new
+from data_index import merge_index
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = ('a22x_ims', 'call_out', 'dialplan', 'ims', 'reg_event', 'reginfo', 'volte_in')
@@ -45,15 +46,19 @@ def main():
     parser.add_argument('apk', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--dexdump', default='dexdump')
+    parser.add_argument('--data-profile', type=Path, help='Local profile with a compatible data_profiles_v1 index')
     args = parser.parse_args()
     if args.output.exists() or args.output.is_symlink():
         parser.error('Output exists. Choose a new directory.')
     try:
         payload, channels, voices = build(args.apk, args.dexdump)
+        if args.data_profile is not None:
+            payload = merge_index(payload, args.data_profile)
         manifest = assemble(args.output, payload)
-    except (OSError, ValueError, KeyError) as err:
+    except (OSError, ValueError, KeyError, RecursionError, OverflowError) as err:
         parser.error('Build failed ('+type(err).__name__+'). Check input package, dexdump and output directory.')
     print(json.dumps(dict(files=len(manifest),media_networks=channels,voice_networks=voices,
+                          ussi_networks=len(json.loads(payload)['ussi_by_plmn']),
                           profile=manifest['media-stock.json'])))
 
 

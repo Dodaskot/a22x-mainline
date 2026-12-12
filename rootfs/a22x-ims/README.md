@@ -2,7 +2,9 @@
 
 This is the application processor side of the experimental SM-A226B voice stack. It keeps a single registration while LTE is available and handles incoming and outgoing calls through the same session. The modem handles SIM authentication and voice media. The reference system runs Debian 13 on the mainline development kernel.
 
-One outgoing and two incoming calls used the same live registration. Both incoming calls arrived over TCP. The second woke the handset from s2idle with USB disconnected. Speech worked in both directions and IPv4 and IPv6 data worked during all three calls. The first automatic renewal succeeded after the calls. [Development evidence and remaining work](../../docs/MODEM-VALIDATION-20261212.md)
+On the earlier single-call build, one outgoing and two incoming calls used the same live registration. Both incoming calls arrived over TCP. The second woke the handset from s2idle with USB disconnected. Speech worked in both directions and IPv4 and IPv6 data worked during all three calls. The first automatic renewal succeeded after the calls. [Development evidence and remaining work](../../docs/MODEM-VALIDATION-20261212.md)
+
+The current build adds a second voice dialog and user-initiated supplementary services over IMS (USSI). Those paths have passed offline tests only. They share the original registration and receive loop. The service uses the primary slot and ignores replies from the other slot.
 
 ## Reproduce the offline tests
 
@@ -12,7 +14,7 @@ Use Linux with CPython 3.11 or newer. From this directory run
 python3 -IB check.py
 ```
 
-The runner assembles the service in a temporary directory, supplies synthetic profile data and tests the resulting imports. It needs no phone, APK, mobile network, root access or Python packages outside the standard library. The suite covers call delivery, stream framing, concurrent registration renewal, contact expiry, multiple registrations, modem verdict timing, return from circuit-switched calls and the wake deadline. A skipped test fails the run.
+The runner assembles the service in a temporary directory, supplies synthetic profile data and tests the resulting imports. It needs no phone, APK, mobile network, root access or Python packages outside the standard library. It covers call delivery, concurrent registration renewal, contact expiry, modem verdict timing, return from circuit-switched calls and the wake deadline. Additional tests exercise holding and switching, concurrent USSI and calls, home network changes and profile validation. A skipped test fails the run.
 
 ## Build the service locally
 
@@ -22,8 +24,8 @@ Use your own copy of Samsung's SM-A226B A226BXXSBDZC3 `imsservice.apk` and the A
 | --- | --- |
 | Input APK | `52f5f4b2bc28b624319d46b8ef59da2486b0e9a179a824b3586beaa8d87c98b7` |
 | Tested dexdump | `ef273cb9e5a01ccbba046ea7c80d73203f0c908d2779b4c58e21091753c86049` |
-| Local media-stock.json | `f03dc1859875693836a596b2d02174b17d63032735f35ecc4d3495a2733ec4a2` |
-| Output SHA256SUMS file | `6a3019141d7787bd4507e77712e544e20011c45b87cf3091d0c29c10320fbb23` |
+| Local media-stock.json without a data index | `ff019c555c50edb67d4acf11715ba39aa03aea82f0d64c3f84e94095eb9a4102` |
+| Output SHA256SUMS file without a data index | `6d08456ea327a242972ce274a450fc3d6b70c64dcaef9ccfb3dc2051f8d72e85` |
 
 Set `APK` and `DEXDUMP` to the input file and executable paths. Set `OUTPUT` to a new directory outside the repository. Its parent must already exist and support hard links.
 
@@ -32,13 +34,16 @@ python3 -IB build/assemble.py --dexdump "$DEXDUMP" "$APK" "$OUTPUT"
 (cd "$OUTPUT" && sha256sum --check SHA256SUMS && sha256sum SHA256SUMS)
 ```
 
-The builder verifies the input digest before invoking dexdump, reads the stock carrier mapping, selects unambiguous LTE voice profiles and constructs SIPC media settings. A change to the expected profile digest stops the build. The reference build produced 509 network-to-media mappings and 279 sets of registration settings. These counts describe the table. They do not measure carrier compatibility. Keep the APK and generated tables local.
+The builder verifies the input digest before invoking dexdump. It reads the stock carrier mapping, selects unambiguous LTE voice profiles and constructs SIPC media settings. It excludes USSI where stock policy requires additional runtime evidence. A change to either the voice or the supplementary profile digest stops the build. The reference build produced 509 network-to-media mappings, 279 sets of registration settings and 115 USSI entries. These counts describe the table. They do not measure carrier compatibility. Keep the APK and generated tables local.
+
+An existing modem build may keep its data catalogue in this same file. To preserve it, add `--data-profile "$LOCAL_PROFILE"` to the assembly command. Supply a local profile from the corresponding data build with a `data_profiles_v1` table and the same voice settings. The builder checks that the rest matches the current voice and USSI profile or its voice-only predecessor. It accepts a null row for an unresolved network. This validates the format and the shared voice configuration. A local catalogue still requires separate provenance and operator testing. The combined profile changes both output hashes above.
 
 ## Integration requirements
 
 The output consists of seven Python files, the generated profile and a checksum manifest. It is a component for an existing modem stack. A clean installation of the public phone images still needs the kernel driver, firmware loader, data service, audio routing and controlling daemon. The built files have passed offline tests. A full installation from this repository and live regression are pending.
 
 - The controller `a22x-modemd` owns the service process and its stdin and stdout. It launches `/usr/local/lib/a22x-volte/a22x_ims.py` when IMS is enabled and the SIM is ready. It provides call control to the desktop and chooses the circuit-switched path when needed. Running a second copy would compete for this registration.
+- Waiting and holding require a matching controller and desktop call provider. A compatible controller also selects USSI only for an eligible home network after a new user request. A profile entry alone never initiates a request.
 - The driver supplies the `a22x1` IMS bearer, network-provided proxy addresses and the modem command, response and state interfaces under `/sys/kernel/debug/a22x_sms`. The current integration also needs the equipment identity interface provided by the development driver. No handset or SIM identity is supplied at build time.
 - The tested runtime uses CPython with `os.unshare`, iproute2, IPv6, network namespaces and TUN. The TCP listener is isolated from other interfaces. The controller needs the corresponding Linux privileges, a writable runtime directory, a persistent registration marker and access to the power daemon for the renewal deadline.
 - The home network and number formatting use the SIM, the system's mobile broadband provider database and the configured APN database. National number conversion uses Python phonenumbers or Evolution Data Server. Ambiguous home networks are left unresolved.

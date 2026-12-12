@@ -78,7 +78,7 @@ def request(cmd_hex, prefix, timeout=8, primary_replies=()):
         for l in entries:
             f = l.split()
             if len(f) >= 4 and f[0].isdigit() and int(f[0]) > n and f[3].startswith(prefix):
-                if primary_replies and (f[2] != 'ipc0' or f[3] not in primary_replies):
+                if f[2] != 'ipc0' or (primary_replies and f[3] not in primary_replies):
                     continue
                 return bytes.fromhex(f[4]) if len(f) > 4 else b''
         time.sleep(0.1)

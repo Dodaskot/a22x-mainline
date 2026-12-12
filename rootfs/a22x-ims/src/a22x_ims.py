@@ -6,7 +6,11 @@ modem the registration state as stock Android does (1608 and the frames around i
 over IMS, and makes calls over the same registration. Without a registration (2G, no IMS session, refusals) calls go the
 ordinary way: a22x-modemd decides that from the lines below.
 
+USSI shares the process pipes through the ussi command and event. Its data must never be logged.
 stdin, one command per line:  call NUMBER | answer | hangup | busy | quit
+D14 negotiated extension:    multi enable -> multi ready
+                             multi hold|accept|replace|drop KEY | multi drop-all
+                             multi KEY waiting|active|held|ended|failed [DETAIL] | multi done
 stdout, one event per line:   registered | unregistered WHY | incoming NUMBER |
                               progress | ringing | active | ended WHY | fallback WHY     (the current call)
 "fallback": the outgoing call did not reach anybody over IMS; the caller dials it the ordinary way.
@@ -482,9 +486,1567 @@ class RegistrationWake:
                 pass
 
 
+# D14. This section is assembled into a22x_ims.py, beside its single reader.
+# The controlling process must first negotiate the additional command set.
+import ipaddress as _ip
+from types import SimpleNamespace as _Record
+
+
+def _one(message, name, optional=False):
+    values = I_.headers(message, name)
+    if not values and optional:
+        return ''
+    if len(values) != 1 or not values[0] or re.search(r'[\r\n\x00]', values[0]):
+        raise ValueError('missing or ambiguous SIP header')
+    return values[0]
+
+
+def _tag(address):
+    # A URI parameter or quoted display name is not a dialog tag.
+    tail = address.rpartition('>')[2]
+    items = [x.partition('=')[2].strip() for x in _unquoted_parts(tail, ';')
+             if x.partition('=')[0].strip().lower() == 'tag']
+    if not items:
+        return ''
+    if len(items) != 1 or not re.fullmatch(r"[a-zA-Z0-9!%*+.~_\x60'\-]{1,256}", items[0]):
+        raise ValueError('invalid tag')
+    return items[0]
+
+
+def _target(message, optional=False):
+    value = _one(message, 'Contact', optional)
+    if not value:
+        return None
+    address = re.fullmatch(r'(?:[^<>,]*<(?P<angle>sip:[^<>\s]+)>[ \t]*(?:;[^<>,]*)?|(?P<plain>sip:[^<>,;\s]+))',
+                           value, re.I)
+    if not address:
+        raise ValueError('unsupported contact')
+    return address['angle'] or address['plain']
+
+
+def _routes(message, incoming):
+    route = []
+    for value in I_.headers(message, 'Record-Route'):
+        entries = list(_unquoted_parts(value, ','))
+        if not entries:
+            raise ValueError('unusable route')
+        for address in entries:
+            if not (re.fullmatch(r'[^<>]*<sip:[^<>\s]+>(?:;[^<>\s]+)?', address, re.I)
+                    and re.search(r';lr(?:[;>]|=)', address, re.I)):
+                raise ValueError('only loose IMS routing supported')
+            route.append(address)
+    return route if incoming else list(reversed(route))
+
+
+def _seq(message, method):
+    m = re.fullmatch(r'([0-9]{1,10})[ \t]+' + re.escape(method), _one(message, 'CSeq'))
+    if not m or int(m[1]) >= 2**31:
+        raise ValueError('invalid CSeq')
+    return int(m[1])
+
+
+def _via_branch(message):
+    via = next(_unquoted_parts(I_.header(message, 'Via'), ','), '')
+    fields = [v.partition('=')[2] for v in _unquoted_parts(via, ';')
+              if v.partition('=')[0].lower() == 'branch']
+    if len(fields) != 1 or not re.fullmatch(r"z9hG4bK[a-zA-Z0-9!%*+.~_\x60'\-]+", fields[0]):
+        raise ValueError('missing transaction branch')
+    return fields[0]
+
+
+def _remote_id(invite):
+    dest = invite.split(' ', 2)[1]
+    called = I_.headers(invite, 'P-Called-Party-ID')
+    if not called:
+        return dest
+    if len(called) == 1:
+        m = re.fullmatch(r'(?:(?:"(?:\\.|[^"\\])*"|[\w .-]+)?\s*<([^<>\s,]+)>|([^<>\s,]+))', called[0])
+        if m:
+            return m[1] or m[2]
+    return ''
+
+
+def _display_number(invite):
+    if any(v.strip().lower() in ('id', 'user', 'header') for field in I_.headers(invite, 'Privacy')
+           for v in field.split(';')):
+        return ''
+    value = I_.header(invite, 'P-Asserted-Identity') or I_.header(invite, 'From')
+    m = re.search(r'(?:^|<)(?:tel:|sip:)(\+?[0-9]{1,32})(?=[@;>]|$)', value, re.I)
+    return m[1] if m else ''
+
+
+def _sdp_body(message):
+    if _one(message, 'Content-Type').partition(';')[0].strip().lower() != 'application/sdp':
+        raise ValueError('unsupported content type')
+    return body_of(message)
+
+
+class _Audio:
+    """One IPv6 AMR media stream, without a second channel or media transport."""
+    directions = {'sendrecv', 'sendonly', 'recvonly', 'inactive'}
+
+    def __init__(self, body):
+        if not body.isascii() or '\x00' in body or len(body) > 32768:
+            raise ValueError('unsupported SDP')
+        lines = body.splitlines()
+        if not lines or lines[0] != 'v=0' or sum(x.startswith('m=') for x in lines) != 1:
+            raise ValueError('one audio stream required')
+        origins = [x.split() for x in lines if x.startswith('o=')]
+        if len(origins) != 1 or len(origins[0]) != 6 or not all(
+                re.fullmatch(r'[0-9]{1,20}', part) for part in origins[0][1:3]):
+            raise ValueError('invalid session origin')
+        self.origin = origins[0]
+        if any(int(field) >= 2**64 for field in self.origin[1:3]):
+            raise ValueError('unsupported origin')
+        self.version = int(self.origin[2])
+        self.identity = tuple(self.origin[:2] + self.origin[3:])
+        if sum(x.startswith('c=') for x in lines) != 1:
+            raise ValueError('ambiguous address')
+        endpoint = co.sdp_remote('\r\n\r\n' + body)
+        if not endpoint:
+            raise ValueError('invalid audio endpoint')
+        addr = _ip.IPv6Address(endpoint[0])
+        if addr.is_unspecified or addr.is_multicast or addr.is_loopback or addr.ipv4_mapped:
+            raise ValueError('unsupported audio endpoint')
+        self.endpoint = (str(addr), endpoint[1])
+        self.body = body
+        modes = [x[2:] for x in lines if x[2:] in self.directions and x.startswith('a=')]
+        if len(modes) > 1:
+            raise ValueError('ambiguous direction')
+        self.mode = modes[0] if modes else 'sendrecv'
+        media = next(line for line in lines if line.startswith('m='))
+        if not re.fullmatch(r'm=audio [1-9][0-9]{0,4} RTP/AVP(?: [0-9]{1,3})+', media):
+            raise ValueError('unsupported audio line')
+        pts, maps, pt = co.audio_codec(body)
+        if media.split()[3:] != pts:
+            raise ValueError('invalid audio format list')
+        self.codec = pt, maps[pt].upper().removesuffix('/1')
+        self.mappings = {p: maps[p].upper().removesuffix('/1') for p in pts if p in maps}
+        if (len(pts) != len(self.mappings)
+                or len([x for x in lines if x.startswith('a=rtpmap:')]) != len(self.mappings)
+                or any(x.startswith(('a=crypto:', 'a=fingerprint:', 'a=ice-', 'a=candidate:',
+                                     'a=rtcp-mux', 'a=rtcp:', 'a=group:BUNDLE')) for x in lines)):
+            raise ValueError('unsupported media negotiation')
+
+    def describe(self, direction, version):
+        if direction not in self.directions or not self.version < version <= 2**64 - 1:
+            raise ValueError('invalid SDP update')
+        lines = []
+        for line in self.body.splitlines():
+            if line.startswith('o='):
+                line = ' '.join(self.origin[:2] + [str(version)] + self.origin[3:])
+            if not (line.startswith('a=') and line[2:] in self.directions):
+                lines.append(line)
+        return '\r\n'.join(lines + ['a=' + direction, ''])
+
+    def offered(self, answer):
+        return all(self.mappings.get(pt) == codec for pt, codec in answer.mappings.items())
+
+    def precedes(self, other):
+        return (self.identity == other.identity and
+                (self.version < other.version or self.version == other.version and self.body == other.body))
+
+
+class _BriefSession(ValueError):
+    """The offered session interval is shorter than the supported minimum."""
+
+
+def _lifetime(message):
+    raw = _one(message, 'Session-Expires', optional=True)
+    if not raw:
+        return None
+    m = re.fullmatch(r'([0-9]{1,8})(?:\s*;\s*refresher=(uac|uas))?', raw, re.I)
+    if not m:
+        raise ValueError('unsupported session timer')
+    if int(m[1]) < 90:
+        raise _BriefSession()
+    return int(m[1]), (m[2] or 'uac').lower()
+
+
+class _Leg:
+    """Per-dialog direction, sequence numbers and media. No registration state."""
+    def __init__(self, incoming, invite, answer, number, identity, local_sdp, remote_sdp, *,
+                 cseq=0, tag=None, ack=None, local_routes=None):
+        self.incoming, self.invite, self.number, self.identity = incoming, invite, number, identity
+        self.key = None
+        self.cid = _one(invite, 'Call-ID')
+        self.invite_seq = _seq(invite, 'INVITE')
+        self.remote_seq = self.invite_seq if incoming else -1
+        self.cseq = cseq
+        self.local = (_one(invite, 'To') + ';tag=' + tag if incoming else _one(invite, 'From'))
+        self.peer = _one(invite, 'From') if incoming else _one(answer, 'To')
+        self.to_tag = _tag(self.local)
+        self.from_tag = _tag(self.peer)
+        if not self.to_tag or not self.from_tag or incoming and _tag(_one(invite, 'To')):
+            raise ValueError('missing dialog tags')
+        self.target = _target(invite if incoming else answer)
+        self.routes = _routes(invite if incoming else answer, incoming) or list(local_routes or ())
+        self.sdp = _Audio(local_sdp)
+        self.peer_sdp = _Audio(remote_sdp)
+        # An MT dialog can originate its own re-INVITE later. Media then
+        # follows the new SDP answer, independently of the initial direction.
+        self.negotiated = self.sdp if incoming else self.peer_sdp
+        self.version = self.sdp.version
+        if not (self.peer_sdp.offered(self.sdp) if incoming else self.sdp.offered(self.peer_sdp)):
+            raise ValueError('incompatible audio')
+        if self.sdp.mode != 'sendrecv' or self.peer_sdp.mode != 'sendrecv':
+            raise ValueError('non-duplex primary')
+        self.state = 'active' if answer else 'waiting'
+        self.ack = ack
+        self.answer = answer
+        self.expires = self.renew = self.refresh = None
+        self.se = None
+        self.rseq = self.repeat = None
+        self.prack = False
+        self.pending_resume = False
+        self.manual_hold = False
+        self.awaiting_ack = None
+        self.local_stop = False
+        if answer:
+            self.timer(answer, not incoming)
+
+    def timer(self, message, sent_request):
+        info = _lifetime(message)
+        if not info:
+            # RFC 4028 section 7.2. A peer can omit the timer on renewal.
+            # Continue refreshing our requested interval as UAC.
+            if self.se is None or not sent_request:
+                return
+            info = self.se, 'uac'
+        self.se, refresher = info
+        self.renew = (refresher == 'uac') == sent_request
+        self.refresh = elapsed() + self.se / 2 if self.renew else None
+        self.expires = elapsed() + self.se
+
+    def timing(self, sent_request):
+        if self.se is None:
+            return 'Supported: timer\r\n'
+        role = 'uac' if self.renew == sent_request else 'uas'
+        return f'Supported: timer\r\nSession-Expires: {self.se};refresher={role}\r\n'
+
+    def matches(self, message, response):
+        local = _tag(_one(message, 'From' if response else 'To'))
+        remote = _tag(_one(message, 'To' if response else 'From'))
+        return _one(message, 'Call-ID') == self.cid and local == self.to_tag and remote == self.from_tag
+
+    def request(self, ims, method, *, sdp='', ref=None, success=False):
+        if ref is None:
+            self.cseq += 1
+            if self.cseq >= 2**31:
+                raise ValueError('CSeq exhausted')
+            n = self.cseq
+        else:
+            n = _seq(ref, 'INVITE')
+        same = ref is not None and not success
+        uri = ref.split(' ', 2)[1] if same else self.target
+        via = (I_.header(ref, 'Via') if same else
+               'SIP/2.0/UDP [%s]:%d;branch=z9hG4bK%x;rport' % (ims.me, ims.pc, random.getrandbits(64)))
+        route = ''.join('Route: %s\r\n' % row for row in self.routes)
+        extra = ''
+        if method in ('INVITE', 'UPDATE'):
+            extra = 'Contact: %s\r\n' % ims.contact() + self.timing(True)
+        if method == 'INVITE':
+            extra += 'Allow: INVITE,ACK,CANCEL,BYE,UPDATE,PRACK,OPTIONS\r\n'
+        if sdp:
+            extra += 'Content-Type: application/sdp\r\n'
+        if same:
+            security = _one(ref, 'Security-Verify')
+        else:
+            security = ims.server
+            extra += 'Proxy-Require: sec-agree\r\nRequire: sec-agree\r\n'
+        return (f'{method} {uri} SIP/2.0\r\nVia: {via}\r\nMax-Forwards: 70\r\n{route}'
+                f'From: {self.local}\r\nTo: {self.peer}\r\nCall-ID: {self.cid}\r\nCSeq: {n} {method}\r\n'
+                f'Security-Verify: {security}\r\n{extra}Content-Length: {len(sdp.encode())}\r\n\r\n{sdp}')
+
+    def new_sdp(self, direction):
+        self.version += 1
+        return _Audio(self.sdp.describe(direction, self.version))
+
+
+class _MediaUncertain(RuntimeError):
+    """The modem has not confirmed release. Do not send new call media."""
+
+
+class _MultiVoice:
+    """One reader, one modem media owner and at most two confirmed or early dialogs.
+
+    No synchronous request() calls here. The underlying Ims client handles
+    registration responses and event subscriptions ahead of this dispatcher.
+    """
+    t1 = 0.5
+    lifetime = 32.0
+
+    def __init__(self, service, first):
+        self.service = service
+        self.ims = service.ims
+        self.legs = {}
+        self.playing = first
+        self.change = self.retry = self.choice = None
+        self.finished = False
+        self.replies = {}
+        self.acks = {}
+        self.ended_offers = {}
+        self.refreshes = {}
+        self.byes = {}
+        self.add(first)
+        if first.incoming:
+            self.remember(first.invite, first.answer)
+
+    def add(self, leg):
+        self.service.multi_serial += 1
+        used = {leg.key.split('-')[0] for leg in self.legs.values()}
+        slot = next(slot for slot in ('1', '2') if slot not in used)
+        leg.key = '%s-%d' % (slot, self.service.multi_serial)
+        self.legs[leg.key] = leg
+
+    def alive(self, leg):
+        return leg is not None and self.legs.get(leg.key) is leg
+
+    def remaining(self, state):
+        return next((leg for leg in self.legs.values() if leg.state == state), None)
+
+    def event(self, leg, state, detail=''):
+        # The number is used only on the private control pipe. It is never logged.
+        say(('multi %s %s %s' % (leg.key, state, detail)).rstrip())
+
+    def deadline(self, packet, kind):
+        return _Record(packet=packet, start=elapsed(), next=elapsed()+self.t1, gap=self.t1,
+                       kind=kind)
+
+    def cache(self, registry, key, item):
+        if len(registry) >= 48 and key not in registry:
+            del registry[next(iter(registry))]
+        registry[key] = (elapsed() + self.lifetime, item)
+
+    @staticmethod
+    def reply_key(request):
+        return (I_.transaction_key(request), request.partition('\r\n')[0],
+                I_.header(request, 'From'), I_.header(request, 'To'))
+
+    def remember(self, request, response):
+        self.cache(self.replies, self.reply_key(request), (request, response))
+
+    def answer(self, request, code, text, extra='', body='', tag=None):
+        try:
+            response = self.service.reply(request, code, text, extra, body, tag)
+        except (OSError, RuntimeError):
+            idle_observation('IMS additional dialog reply unavailable')
+            return None
+        if code >= 180:
+            self.remember(request, response)
+        return response
+
+    def replay(self, response):
+        try:
+            self.ims.answer(response)
+            return True
+        except (OSError, RuntimeError):
+            return False
+
+    def send(self, packet):
+        try:
+            self.ims.send(packet)
+            return True
+        except (RuntimeError, ValueError, OSError):
+            return False
+
+    def release(self):
+        if self.playing is None:
+            return
+        self.playing = None
+        try:
+            co.media_stop(strict=True)
+        except (co.MediaRefused, OSError, RuntimeError):
+            raise _MediaUncertain('unconfirmed stop') from None
+
+    def acquire(self, leg):
+        if self.playing is not None or not self.alive(leg):
+            raise _MediaUncertain('media ownership conflict')
+        self.playing = leg
+        try:
+            # 1606 and 1612 are the same local setup for MO and MT on D13.
+            co.incoming_prepare(self.ims, strict=True)
+            co.media_start(self.ims, *leg.peer_sdp.endpoint, body=leg.negotiated.body,
+                           incoming=leg.incoming, strict=True)
+            co.call_list(leg.number, 1, incoming=leg.incoming)
+            return True
+        except (OSError, RuntimeError, ValueError):
+            self.release()
+            return False
+
+    def bye(self, leg):
+        request = leg.request(self.ims, 'BYE')
+        self.send(request)
+        self.byes[leg.cid] = self.deadline(request, 'bye')
+
+    def interrupt(self, tx):
+        # A concurrent local or remote hangup can remove the holder while
+        # the controller still owns a pending action on the other dialog.
+        if not tx.aborted and tx.kind == 'hold' and self.alive(tx.target):
+            self.event(tx.target, 'failed', 'interrupted')
+        tx.aborted = True
+
+    def leave(self, leg, cause, *, notify_peer=False, recover=True):
+        if not self.alive(leg):
+            return
+        if notify_peer and leg.state != 'waiting':
+            self.bye(leg)
+        if self.playing is leg:
+            self.release()
+        self.refreshes.pop(leg.cid, None)
+        if self.retry and (self.retry.leg is leg or
+                           self.retry.kind == 'hold' and self.retry.target is leg):
+            self.interrupt(self.retry)
+            self.retry = None
+        if self.choice and self.choice[0] is leg:
+            self.choice = None
+        if self.change and self.change.leg is leg:
+            # A final response crossed a BYE. It may still require an ACK.
+            self.interrupt(self.change)
+            self.cache(self.ended_offers, self.change.packet, self.change)
+            self.change = None
+        del self.legs[leg.key]
+        self.event(leg, 'ended', cause)
+        if not recover or self.finished:
+            return
+        if self.playing is None and self.change is None:
+            self.recover()
+
+    def recover(self):
+        if self.playing or self.change or self.retry or self.finished:
+            return
+        held = self.remaining('held')
+        if (held and len(self.legs) == 1 and not held.local_stop and not held.manual_hold and
+                not self.service.dialog_rejected(held.identity)):
+            if held.awaiting_ack is not None or held.cid in self.refreshes:
+                held.pending_resume = True
+            else:
+                self.offer(held, 'resume')
+
+    def reject(self, leg, code, text, cause):
+        if self.alive(leg):
+            self.answer(leg.invite, code, text, tag=leg.to_tag)
+            self.leave(leg, cause)
+
+    def cancelled(self, leg):
+        poll = getattr(type(self.ims), 'queued_cancel', None)
+        if poll:
+            message = poll(self.ims, leg.invite)
+            if message:
+                self.inbound(message)
+        return not self.alive(leg)
+
+    def offer(self, leg, action, target=None, again=False):
+        if (self.change or self.retry or not self.alive(leg) or leg.awaiting_ack is not None
+                or leg.cid in self.refreshes or self.finished or leg.local_stop):
+            return False
+        if (action == 'hold') != (leg is self.playing):
+            return False
+        leg.pending_resume = False
+        try:
+            proposal = leg.new_sdp('sendonly' if action == 'hold' else 'sendrecv')
+            request = leg.request(self.ims, 'INVITE', sdp=proposal.body)
+        except ValueError:
+            self.event(target if action == 'hold' and self.alive(target) else leg, 'failed', 'offer')
+            if action == 'resume' and self.alive(target) and target.state == 'held':
+                self.offer(target, 'resume')
+            return True
+        self.change = self.deadline(request, action)
+        self.change.leg = leg
+        self.change.target = target
+        self.change.again = again
+        self.change.sdp = proposal
+        self.change.aborted = False
+        self.change.provisional = False
+        if not self.send(request):
+            self.refused(503)
+        return True
+
+    def command(self, value):
+        action, _, key = value.partition(' ')
+        leg = self.legs.get(key)
+        if not leg or action not in ('accept', 'replace', 'drop', 'hold'):
+            return
+        if action == 'drop':
+            if leg.state == 'waiting':
+                self.reject(leg, 486, 'Busy Here', 'busy')
+            elif leg.awaiting_ack is not None or (self.change and self.change.leg is leg):
+                # MT 2xx must be acknowledged or time out before sending BYE.
+                leg.local_stop = True
+                if self.playing is leg:
+                    self.release()
+            else:
+                self.leave(leg, 'local', notify_peer=True)
+            return
+        if self.choice or self.change or self.retry or self.service.binding_loss or self.finished:
+            self.event(leg, 'failed', 'pending')
+            return
+        if action == 'hold':
+            if leg.state == 'held':
+                self.event(leg, 'held', 'manual' if leg.manual_hold else '')
+            elif (len(self.legs) != 1 or leg.state != 'active' or self.playing is not leg
+                  or leg.awaiting_ack is not None or leg.cid in self.refreshes or leg.local_stop):
+                self.event(leg, 'failed', 'pending')
+            else:
+                self.offer(leg, 'hold')
+            return
+        if leg.state not in ('held', 'waiting') or leg.local_stop:
+            self.event(leg, 'failed', 'state')
+            return
+        current = self.playing
+        if current and (current.awaiting_ack or current.local_stop):
+            self.event(leg, 'failed', 'pending')
+            return
+        if leg.awaiting_ack is not None or leg.cid in self.refreshes:
+            self.event(leg, 'failed', 'pending')
+            return
+        if leg.state == 'waiting':
+            if self.cancelled(leg):
+                return
+            if leg.rseq and not leg.prack:
+                self.choice = (leg, action)
+                return
+        if action == 'replace' and current:
+            self.leave(current, 'local', notify_peer=True, recover=False)
+            current = None
+        if current:
+            if current.cid in self.refreshes:
+                self.event(leg, 'failed', 'session-refresh')
+                return
+            self.offer(current, 'hold', leg)
+        else:
+            self.connect(leg)
+
+    def connect(self, leg, previous=None):
+        if not self.alive(leg):
+            self.recover()
+            return
+        if leg.state == 'held':
+            if not self.offer(leg, 'resume', previous) and not self.change:
+                self.event(leg, 'failed', 'pending')
+            return
+        if leg.state != 'waiting' or self.playing:
+            self.event(leg, 'failed', 'state')
+            return
+        if self.cancelled(leg):
+            return
+        if self.service.binding_loss or elapsed() >= leg.expires:
+            self.reject(leg, 480, 'Temporarily Unavailable', 'unavailable')
+            return
+        if not self.acquire(leg):
+            self.reject(leg, 480, 'Temporarily Unavailable', 'failed-media')
+            return
+        if self.cancelled(leg):
+            return
+        if self.service.binding_loss or elapsed() >= leg.expires:
+            self.reject(leg, 480, 'Temporarily Unavailable', 'unavailable')
+            return
+        extra = ('Contact: %s\r\nAllow: INVITE,ACK,CANCEL,BYE,UPDATE,PRACK,OPTIONS\r\n'
+                 % self.ims.contact()) + leg.timing(False)
+        reply = self.answer(leg.invite, 200, 'OK', extra, leg.sdp.body, leg.to_tag)
+        if not reply:
+            self.leave(leg, 'failed-transport')
+            return
+        leg.state = 'answering'
+        leg.answer = reply
+        leg.awaiting_ack = leg.invite_seq
+        leg.repeat = self.deadline(reply, 'ok')
+        leg.expires = None
+        leg.timer(reply, False)
+
+    def refused(self, code):
+        tx, self.change = self.change, None
+        leg = tx.leg
+        if not self.alive(leg):
+            self.recover()
+            return
+        if leg.local_stop:
+            self.interrupt(tx)
+            self.leave(leg, 'local', notify_peer=True)
+            return
+        if code in (408, 481):
+            self.interrupt(tx)
+            self.leave(leg, 'failed-dialog', notify_peer=(code == 408))
+            return
+        desired = tx.kind == 'resume' or tx.target is None or self.alive(tx.target)
+        if code == 491 and not tx.again and desired:
+            # Call-ID owner uses the longer window (RFC 3261 14.1).
+            self.retry = tx
+            tx.next = elapsed() + (random.randint(0, 200) if leg.incoming else random.randint(210, 400)) / 100
+            return
+        if tx.kind == 'hold':
+            if tx.target is None:
+                self.event(leg, 'failed', 'hold')
+            elif self.alive(tx.target):
+                self.event(tx.target, 'failed', 'hold')
+            return
+        self.event(leg, 'failed', 'resume')
+        if self.alive(tx.target) and tx.target.state == 'held':
+            self.offer(tx.target, 'resume')
+
+    def committed(self, response, contact_ok):
+        tx, self.change = self.change, None
+        leg = tx.leg
+        if not self.alive(leg):
+            self.recover()
+            return
+        if leg.local_stop:
+            self.interrupt(tx)
+            self.leave(leg, 'local', notify_peer=True)
+            return
+        try:
+            peer = _Audio(_sdp_body(response))
+            allowed = ('recvonly', 'inactive') if tx.kind == 'hold' else ('sendrecv',)
+            if (not contact_ok or peer.mode not in allowed or not tx.sdp.offered(peer)
+                    or not leg.peer_sdp.precedes(peer)):
+                raise ValueError('unsupported negotiation')
+            leg.timer(response, True)
+        except (ValueError, StopIteration, IndexError):
+            # A 2xx has changed the remote state. Do not start the second call.
+            # Reconcile a possible hold using a fresh offer on the original dialog.
+            if tx.kind == 'hold':
+                self.release()
+                leg.state = 'held'
+                self.event(leg, 'held')
+                if self.alive(tx.target):
+                    self.event(tx.target, 'failed', 'answer')
+                self.offer(leg, 'resume')
+            else:
+                self.leave(leg, 'failed-answer', notify_peer=True)
+            return
+        leg.sdp, leg.peer_sdp, leg.negotiated = tx.sdp, peer, peer
+        if tx.kind == 'hold':
+            self.release()
+            leg.state = 'held'
+            leg.manual_hold = tx.target is None
+            self.event(leg, 'held', 'manual' if leg.manual_hold else '')
+            if self.alive(tx.target):
+                self.connect(tx.target, leg)
+            else:
+                self.recover()
+        elif self.acquire(leg):
+            leg.state = 'active'
+            leg.manual_hold = False
+            self.event(leg, 'active')
+        else:
+            self.leave(leg, 'failed-media', notify_peer=True)
+
+    def response(self, message):
+        status = I_.status(message)
+        if status >= 200:
+            for request, (until, ack) in tuple(self.acks.items()):
+                if (elapsed() < until and I_.matches_response(request, message)
+                        and _tag(_one(request, 'To')) == _tag(_one(message, 'To'))
+                        and _tag(_one(request, 'From')) == _tag(_one(message, 'From'))
+                        and (200 <= status < 300) == (I_.header(request, 'Via') != I_.header(ack, 'Via'))):
+                    self.send(ack)
+                    return
+            for packet, (until, old) in tuple(self.ended_offers.items()):
+                if (elapsed() < until and I_.matches_response(packet, message)
+                        and old.leg.matches(message, True)):
+                    self.ended_offers.pop(packet)
+                    self.ack_change(old, message, status < 300)
+                    return
+        cid = _one(message, 'Call-ID')
+        if cid in self.byes and I_.matches_response(self.byes[cid].packet, message):
+            self.byes.pop(cid)
+            return
+        leg = next((leg for leg in self.legs.values() if leg.cid == cid), None)
+        tx = self.change
+        if leg and leg.ack and status in range(200, 300) and I_.matches_response(leg.invite, message):
+            if leg.matches(message, True):
+                self.send(leg.ack)
+            return
+        if leg and cid in self.refreshes and I_.matches_response(self.refreshes[cid].packet, message):
+            if not leg.matches(message, True):
+                return
+            self.refreshes.pop(cid)
+            if 200 <= status < 300:
+                leg.timer(message, True)
+                contact = _target(message, optional=True)
+                if contact:
+                    leg.target = contact
+            elif status in (408, 481):
+                self.leave(leg, 'failed-dialog', notify_peer=(status == 408))
+            return
+        if not tx or tx.leg.cid != cid:
+            return
+        leg = tx.leg
+        if status == 100 and _seq(message, 'INVITE') == leg.cseq and _via_branch(message) == _via_branch(tx.packet):
+            tx.provisional = True
+            return
+        if not leg.matches(message, True) or _via_branch(message) != _via_branch(tx.packet):
+            return
+        if _seq(message, 'INVITE') != _seq(tx.packet, 'INVITE'):
+            return
+        if status < 200:
+            tx.provisional = True
+            return
+        ok = 200 <= status < 300
+        confirmed = self.ack_change(tx, message, ok)
+        if ok:
+            self.committed(message, confirmed)
+        else:
+            self.refused(status)
+
+    def ack_change(self, tx, message, ok):
+        leg = tx.leg
+        contact_ok = False
+        if ok:
+            try:
+                leg.target = _target(message)
+                contact_ok = True
+            except ValueError:
+                pass
+        ack = leg.request(self.ims, 'ACK', ref=tx.packet, success=ok)
+        self.cache(self.acks, tx.packet, ack)
+        sent = self.send(ack)
+        return contact_ok and sent
+
+    def waiting(self, invite):
+        tag = 'a22x%x' % random.getrandbits(64)
+        if _tag(_one(invite, 'To')):
+            self.answer(invite, 481, 'Call/Transaction Does Not Exist')
+            return
+        if self.service.binding_loss or self.finished:
+            self.answer(invite, 480, 'Temporarily Unavailable', tag=tag)
+            return
+        primary = self.remaining('active') or self.remaining('held')
+        if (len(self.legs) != 1 or not primary or primary.local_stop or self.change or self.retry
+                or primary.awaiting_ack is not None or primary.pending_resume):
+            self.answer(invite, 486, 'Busy Here', tag=tag)
+            return
+        if not self.answer(invite, 100, 'Trying'):
+            return
+        try:
+            lifetime = getattr(getattr(self.ims, 'voice_policy', None), 'ringing', RING_MAX)
+            max_wait = _one(invite, 'Expires', optional=True)
+            if max_wait:
+                if not re.fullmatch(r'[0-9]{1,10}', max_wait):
+                    raise ValueError('invalid expiry')
+                lifetime = min(lifetime, int(max_wait))
+            if lifetime <= 0:
+                self.answer(invite, 480, 'Temporarily Unavailable', tag=tag)
+                return
+            required = {x.strip().lower() for h in I_.headers(invite, 'Require') for x in h.split(',')}
+            if 'precondition' in required:
+                self.answer(invite, 580, 'Precondition Failure', tag=tag)
+                return
+            unknown = required - {'100rel', 'timer', 'sec-agree'}
+            if unknown:
+                if any(not re.fullmatch(r"[a-z0-9!%*+.~_\x60'\-]{1,100}", name) for name in unknown):
+                    self.answer(invite, 400, 'Bad Request', tag=tag)
+                    return
+                self.answer(invite, 420, 'Bad Extension',
+                            'Unsupported: %s\r\n' % ', '.join(sorted(unknown)), tag=tag)
+                return
+            peer = _Audio(_sdp_body(invite))
+            if 'a=des:qos' in peer.body or peer.mode != 'sendrecv':
+                self.answer(invite, 488, 'Not Acceptable Here', tag=tag)
+                return
+            _via_branch(invite)
+            # Do not reuse the first dialog's origin version or advance its counter.
+            session = _Record(me=self.ims.me, sdp_id=random.getrandbits(62), sdp_ver=1)
+            local = vi.answer_sdp(session, peer.body, True)
+            leg = _Leg(True, invite, None, _display_number(invite), _remote_id(invite),
+                       local, peer.body, tag=tag)
+            leg.timer(invite, False)
+        except _BriefSession:
+            self.answer(invite, 422, 'Session Interval Too Small', 'Min-SE: 90\r\n', tag=tag)
+            return
+        except (ValueError, StopIteration, IndexError, AttributeError):
+            self.answer(invite, 488, 'Not Acceptable Here', tag=tag)
+            return
+        extra = ('Contact: %s\r\nAlert-Info: <urn:alert:service:call-waiting>\r\n'
+                 % self.ims.contact())
+        if '100rel' in required:
+            leg.rseq = random.randint(1, 2**31 - 1)
+            extra += f'Require: 100rel\r\nRSeq: {leg.rseq}\r\n'
+        ringing = self.answer(invite, 180, 'Ringing', extra, tag=tag)
+        if not ringing:
+            return
+        if leg.rseq:
+            leg.repeat = self.deadline(ringing, 'ring')
+        leg.expires = elapsed() + lifetime
+        leg.refresh = None
+        self.add(leg)
+        self.event(leg, 'waiting', leg.number)
+
+    def reconfirm(self, leg, request, method, seq):
+        if leg.state == 'waiting' and method == 'INVITE':
+            self.answer(request, 500, 'Server Internal Error', 'Retry-After: %d\r\n' % random.randint(0, 10))
+            return
+        if self.change and self.change.leg is leg or leg.awaiting_ack is not None:
+            self.answer(request, 491, 'Request Pending')
+            return
+        if leg.state not in ('active', 'held'):
+            self.answer(request, 488, 'Not Acceptable Here')
+            return
+        try:
+            offer = body_of(request)
+            new_target = _target(request, optional=True)
+            se = _lifetime(request)
+            response = ''
+            local = leg.sdp
+            peer = leg.peer_sdp
+            if offer:
+                peer = _Audio(_sdp_body(request))
+                if (not leg.peer_sdp.precedes(peer) or peer.codec != leg.peer_sdp.codec
+                        or peer.endpoint != leg.peer_sdp.endpoint or not peer.offered(leg.sdp)):
+                    raise ValueError('media change unsupported')
+                # Only renegotiate an unchanged duplex stream or a locally held
+                # stream. Never resume somebody else's held media implicitly.
+                if leg.state == 'held':
+                    direction = 'sendonly' if peer.mode in ('sendrecv', 'recvonly') else 'inactive'
+                elif peer.mode == 'sendrecv':
+                    direction = 'sendrecv'
+                else:
+                    raise ValueError('unsupported remote direction')
+                local = leg.new_sdp(direction)
+                response = local.body
+            elif method == 'INVITE':
+                # No delayed offer for a channel already in use.
+                raise ValueError('offerless re-INVITE')
+        except _BriefSession:
+            self.answer(request, 422, 'Session Interval Too Small', 'Min-SE: 90\r\n')
+            return
+        except (ValueError, StopIteration, IndexError):
+            self.answer(request, 488, 'Not Acceptable Here')
+            return
+        extra = 'Contact: %s\r\n' % self.ims.contact()
+        if se:
+            extra += f'Supported: timer\r\nSession-Expires: {se[0]};refresher={se[1]}\r\n'
+        reply = self.answer(request, 200, 'OK', extra, response)
+        if not reply:
+            return
+        if new_target:
+            leg.target = new_target
+        if offer:
+            leg.sdp, leg.peer_sdp, leg.negotiated = local, peer, local
+        leg.timer(reply, False)
+        if method == 'INVITE':
+            leg.awaiting_ack = seq
+            leg.repeat = self.deadline(reply, 'ok')
+
+    def request(self, message):
+        method = message.partition(' ')[0]
+        if method not in ('INVITE', 'BYE', 'CANCEL', 'ACK', 'PRACK', 'UPDATE'):
+            self.service.idle_request(message)
+            return
+        cid = _one(message, 'Call-ID')
+        seq = _seq(message, method)
+        cached = self.replies.get(self.reply_key(message))
+        if cached and elapsed() < cached[0]:
+            request, reply = cached[1]
+            if message == request:
+                self.replay(reply)
+            return
+        leg = next((leg for leg in self.legs.values() if leg.cid == cid), None)
+        if not leg:
+            if method == 'INVITE':
+                self.waiting(message)
+            elif method != 'ACK':
+                self.answer(message, 481, 'Call/Transaction Does Not Exist')
+            return
+        if method == 'CANCEL':
+            if (not leg.incoming or cancel_relation(leg.invite, message) != 'same'
+                    or _one(leg.invite, 'From') != _one(message, 'From')
+                    or _one(leg.invite, 'To') != _one(message, 'To')
+                    or message.split(' ', 2)[1] != leg.invite.split(' ', 2)[1]):
+                self.answer(message, 481, 'Call/Transaction Does Not Exist')
+                return
+            self.answer(message, 200, 'OK', tag=leg.to_tag)
+            if leg.state == 'waiting':
+                self.reject(leg, 487, 'Request Terminated', 'remote')
+            return
+        if not leg.matches(message, False):
+            if method != 'ACK':
+                self.answer(message, 481, 'Call/Transaction Does Not Exist')
+            return
+        if method == 'ACK':
+            if leg.awaiting_ack != seq:
+                return
+            leg.awaiting_ack = leg.repeat = None
+            if leg.local_stop:
+                self.leave(leg, 'local', notify_peer=True)
+            elif leg.state == 'answering':
+                leg.state = 'active'
+                self.event(leg, 'active')
+            return
+        if seq <= leg.remote_seq:
+            self.answer(message, 500, 'Server Internal Error', 'Retry-After: %d\r\n' % random.randint(0, 10))
+            return
+        if method == 'PRACK':
+            fields = _one(message, 'RAck').split()
+            if (not leg.rseq or leg.prack or leg.state != 'waiting'
+                    or fields != [str(leg.rseq), str(leg.invite_seq), 'INVITE']):
+                self.answer(message, 481, 'Call/Transaction Does Not Exist')
+                return
+            if body_of(message):
+                self.answer(message, 488, 'Not Acceptable Here')
+                return
+            if self.answer(message, 200, 'OK'):
+                leg.prack, leg.repeat, leg.remote_seq = True, None, seq
+                if self.choice and self.choice[0] is leg:
+                    action, self.choice = self.choice[1], None
+                    self.command(action + ' ' + leg.key)
+            return
+        leg.remote_seq = seq
+        if method == 'BYE':
+            self.answer(message, 200, 'OK')
+            if leg.state == 'waiting':
+                self.reject(leg, 487, 'Request Terminated', 'remote')
+            else:
+                self.leave(leg, 'remote')
+            return
+        self.reconfirm(leg, message, method, seq)
+
+    def inbound(self, message):
+        try:
+            if I_.status(message):
+                self.response(message)
+            elif message:
+                self.request(message)
+        except (ValueError, IndexError, StopIteration):
+            idle_observation('IMS additional dialog unsupported')
+            if (not message.startswith(('SIP/2.0', 'ACK ')) and I_.header(message, 'Via')
+                    and I_.header(message, 'Call-ID') and I_.header(message, 'CSeq')):
+                self.answer(message, 400, 'Bad Request')
+
+    def tick(self):
+        now = elapsed()
+        for table in (self.replies, self.acks, self.ended_offers):
+            for key, (end, _) in tuple(table.items()):
+                if now >= end:
+                    del table[key]
+        for leg in list(self.legs.values()):
+            if not self.alive(leg):
+                continue
+            if self.service.dialog_rejected(leg.identity):
+                if leg.state == 'waiting':
+                    self.reject(leg, 480, 'Temporarily Unavailable', 'failed-registration')
+                    continue
+                elif leg.awaiting_ack is not None:
+                    leg.local_stop = True
+                    if self.playing is leg:
+                        self.release()
+                else:
+                    self.leave(leg, 'failed-registration', notify_peer=True)
+                    continue
+            if leg.state == 'waiting' and self.service.binding_loss:
+                self.reject(leg, 480, 'Temporarily Unavailable', 'failed-registration')
+                continue
+            if leg.expires is not None and now >= leg.expires:
+                if leg.state == 'waiting':
+                    self.reject(leg, 480, 'Temporarily Unavailable', 'unanswered')
+                else:
+                    self.leave(leg, 'failed-expired', notify_peer=True)
+                continue
+            if leg.repeat:
+                resend = leg.repeat
+                if now - resend.start >= self.lifetime:
+                    if resend.kind == 'ring':
+                        self.reject(leg, 504, 'Server Time-out', 'failed-no-prack')
+                    else:
+                        self.leave(leg, 'failed-no-ack', notify_peer=True)
+                    continue
+                if now >= resend.next:
+                    if not self.replay(resend.packet):
+                        if resend.kind == 'ring':
+                            self.leave(leg, 'failed-transport')
+                            continue
+                        # A TCP stream may close after 200 while an ACK is
+                        # already travelling over another valid association.
+                    resend.gap = min(resend.gap * 2, 4)
+                    resend.next = now + resend.gap
+            if leg.pending_resume and leg.awaiting_ack is None and leg.cid not in self.refreshes:
+                self.recover()
+            if (not leg.local_stop and leg.refresh is not None and now >= leg.refresh
+                    and not (self.change and self.change.leg is leg) and leg.awaiting_ack is None
+                    and leg.cid not in self.refreshes):
+                if leg.state in ('active', 'held'):
+                    request = leg.request(self.ims, 'UPDATE')
+                    self.send(request)
+                    self.refreshes[leg.cid] = self.deadline(request, 'refresh')
+                    leg.refresh = None
+        for table in (self.byes, self.refreshes):
+            for cid, tx in tuple(table.items()):
+                if now - tx.start >= self.lifetime:
+                    del table[cid]
+                    if tx.kind == 'refresh':
+                        leg = next((l for l in self.legs.values() if l.cid == cid), None)
+                        if leg:
+                            self.leave(leg, 'failed-dialog', notify_peer=True)
+                elif now >= tx.next:
+                    self.send(tx.packet)
+                    tx.gap = min(tx.gap*2, 4)
+                    tx.next = now + tx.gap
+        tx = self.change
+        if tx:
+            if now - tx.start >= self.lifetime:
+                self.refused(408)
+            elif now >= tx.next and not (tx.provisional or tx.aborted):
+                self.send(tx.packet)
+                tx.gap *= 2
+                tx.next = now + tx.gap
+        retry = self.retry
+        if retry and now >= retry.next:
+            self.retry = None
+            if (self.alive(retry.leg) and not retry.leg.local_stop
+                    and (retry.kind == 'resume' or retry.target is None or self.alive(retry.target))):
+                if not self.offer(retry.leg, retry.kind, retry.target, True):
+                    if self.alive(retry.target):
+                        self.event(retry.target, 'failed', 'pending')
+                    elif self.alive(retry.leg):
+                        self.event(retry.leg, 'failed', 'pending')
+
+    def drop_all(self):
+        """Stop speech immediately. Keep reading until a crossed 2xx is resolved."""
+        self.finished = True
+        self.retry = self.choice = None
+        for leg in list(self.legs.values()):
+            if leg.state == 'waiting':
+                self.reject(leg, 480, 'Temporarily Unavailable', 'local')
+            elif leg.awaiting_ack is not None or (self.change and self.change.leg is leg):
+                leg.local_stop = True
+                if self.playing is leg:
+                    self.release()
+            else:
+                self.leave(leg, 'local', notify_peer=True, recover=False)
+
+    def shutdown(self, cause, notify_peer):
+        self.finished = True
+        for leg in list(self.legs.values()):
+            if notify_peer and leg.state == 'waiting':
+                self.answer(leg.invite, 480, 'Temporarily Unavailable', tag=leg.to_tag)
+            try:
+                self.leave(leg, cause, notify_peer=notify_peer and not leg.awaiting_ack, recover=False)
+            except _MediaUncertain:
+                self.leave(leg, 'failed-media', recover=False)
+        self.change = self.retry = self.choice = None
+
+    def run(self):
+        self.event(self.playing, 'active')
+        try:
+            while self.legs:
+                self.service.check_session()
+                self.tick()
+                if not self.legs:
+                    break
+                cmd = self.service.cmds
+                cmd.poll(0)
+                ussi = getattr(self.service, 'ussi', None)
+                if ussi:
+                    ussi.control(in_call=True)
+                c = cmd.take('quit', 'hangup', 'busy', 'multi', 'call', 'answer')
+                if self.service.stopping or c and c[0] == 'quit':
+                    self.shutdown('local', True)
+                    raise Stop()
+                if c:
+                    if c[0] == 'multi':
+                        if c[1] == 'drop-all':
+                            self.drop_all()
+                        else:
+                            self.command(c[1])
+                    elif c[0] in ('hangup', 'busy') and len(self.legs) == 1:
+                        # The legacy hangup may cross the first active event.
+                        self.command('drop ' + next(iter(self.legs)))
+                    elif c[0] == 'call':
+                        say('fallback incoming-collision')
+                if self.legs:
+                    limit = 0 if c else .1
+                    packet = ussi.read(self.ims, limit) if ussi else self.ims.receive(limit)
+                    if packet:
+                        self.inbound(packet)
+        except SessionLost:
+            self.shutdown('failed-session', False)
+            raise
+        except _MediaUncertain:
+            self.shutdown('failed-media', True)
+            idle_observation('IMS additional dialog media unavailable')
+        finally:
+            self.shutdown('failed-service', False)
+            try:
+                co.call_list('', None)
+            finally:
+                say('multi done')
+
+
+# User-initiated supplementary services, TS 24.390 §§4.5.2, 4.5.4 and 5.1.3.
+# No voice channel, independent registration, second reader or SMS command.
+import base64
+import secrets
+from xml.etree import ElementTree as USSD_XML
+from xml.sax.saxutils import escape as ussd_escape
+
+
+USSI_CONTENT = 'application/vnd.3gpp.ussd+xml'
+USSI_INFO = 'g.3gpp.ussd'
+USSI_ACCEPT = 'Accept: application/sdp, multipart/mixed, ' + USSI_CONTENT + '\r\n'
+USSI_ALLOW = 'Allow: INVITE,ACK,CANCEL,BYE,INFO,OPTIONS\r\n'
+USSI_KEEP = 32  # UDP transaction lifetime, 64 * T1
+USSI_USER = 120
+USSI_TOKEN = r'[0-9a-f]{16}'
+
+
+def ussi_encode(value):
+    return base64.b64encode(value.encode('utf-8')).decode('ascii') or '-'
+
+
+def ussi_xml(value=None, code=None):
+    if (value is None) == (code is None):
+        raise ValueError('USSI requires one field')
+    if code is None:
+        if not 0 < len(value) <= 182 or re.search('[\x00-\x08\x0b-\x1f\x7f\ufffe\uffff]', value):
+            raise ValueError('USSI input')
+        field = '<ussd-string>' + ussd_escape(value) + '</ussd-string>'
+    else:
+        if code not in (1, 2, 3, 4):
+            raise ValueError('USSI error')
+        field = '<error-code>%d</error-code>' % code
+    return '<?xml version="1.0" encoding="UTF-8"?>\r\n<ussd-data>' + field + '</ussd-data>'
+
+
+def ussi_read(value):
+    if (not value or len(value.encode('utf-8')) > 8192 or '\ufffd' in value
+            or '<!DOCTYPE' in value or '<!ENTITY' in value):
+        raise ValueError('USSI document')
+    try:
+        root = USSD_XML.fromstring(value)
+    except USSD_XML.ParseError:
+        raise ValueError('USSI format') from None
+    if root.tag != 'ussd-data':
+        raise ValueError('USSI root')
+    fields = {}
+    for item in root:
+        # Ignore extensions and unknown fields. Only direct children are data.
+        if item.tag not in ('ussd-string', 'language', 'error-code'):
+            continue
+        if len(item) or item.tag in fields:
+            raise ValueError('USSI field')
+        fields[item.tag] = item.text or ''
+    if 'language' in fields and not re.fullmatch('[a-zA-Z]{2,8}', fields['language']):
+        raise ValueError('USSI language')
+    if 'error-code' in fields:
+        code = fields['error-code'].strip()
+        if not re.fullmatch('[+-]?[0-9]{1,10}', code):
+            raise ValueError('USSI code')
+        return '', int(code) if 1 <= int(code) <= 4 else 1
+    text = fields.get('ussd-string')
+    if text is None or len(text.encode('utf-8')) > 2048:
+        raise ValueError('USSI result')
+    return text, None
+
+
+def ussi_one(message, name, optional=False):
+    items = I_.headers(message, name)
+    if not items and optional:
+        return ''
+    if len(items) != 1 or not items[0] or re.search(r'[\x00-\x08\x0a-\x1f\x7f]', items[0]):
+        raise ValueError('USSI header')
+    return items[0]
+
+
+def ussi_tag(value):
+    matches = re.findall(r'(?:^|;)\s*tag=([a-zA-Z0-9.!%*_+~' + "'" + r'-]{1,200})(?=;|\s|$)',
+                         value.rsplit('>', 1)[-1], re.I)
+    return matches[0] if len(matches) == 1 else None
+
+
+def ussi_content(message):
+    body = body_of(message)
+    size = ussi_one(message, 'Content-Length', optional=True)
+    if size and (not re.fullmatch('[0-9]{1,6}', size) or int(size) != len(body.encode('utf-8'))):
+        raise ValueError('USSI length')
+    kind = ussi_one(message, 'Content-Type', optional=True).partition(';')[0].strip().lower()
+    return kind, body
+
+
+def ussi_branch(message):
+    # Compare the transaction branch, not the rport and received parameters
+    # that a proxy can add to a response.
+    via = (I_.header(message, 'Via') or I_.header(message, 'v')).split(',', 1)[0]
+    branches = re.findall(r'(?:^|;)[ \t]*branch=([^;, \t]+)', via, re.I)
+    return branches[0] if len(branches) == 1 else None
+
+
+class UssiDialog:
+    """One user-initiated exchange on the existing MMTel registration.
+
+    The caller owns all reads and drives timeouts. Never redial or reissue a
+    user operation in another domain after an ambiguous delivery.
+    """
+    def __init__(self, owner, token, dial, deadline):
+        self.owner, self.ims, self.token = owner, owner.service.ims, token
+        if not re.fullmatch(r'[*#][0-9*#]{1,180}#', dial):
+            raise ValueError('USSI dial string')
+        self.cid = secrets.token_hex(16) + '@a22x'
+        self.local_tag = secrets.token_hex(10)
+        self.identity = self.ims.identity
+        self.branch = secrets.token_hex(10)
+        self.port = self.ims.pc
+        self.security = self.ims.server
+        self.initial_routes = ['<sip:[%s]:%d;lr>' % (self.ims.pcscf, self.ims.p_ps)] + self.ims.routes
+        dom = self.ims.dom
+        if not re.fullmatch('[a-zA-Z0-9.-]+', dom):
+            raise ValueError('USSI home domain')
+        self.target = 'sip:%s;phone-context=%s@%s;user=dialstring' % (dial.replace('#', '%23'), dom, dom)
+        self.local = '<%s>;tag=%s' % (self.identity, self.local_tag)
+        self.remote = '<' + self.target + '>'
+        self.routes = self.initial_routes
+        self.uri, self.tag = self.target, None
+        self.seq, self.remote_seq = 1, -1
+        self.deadline = deadline
+        self.provisional = self.cancelled = self.closed = self.wait_user = False
+        self.invalid_info = False
+        self.ack = self.info = None
+        self.responses = {}
+        self.forks = {}
+        sid, boundary = secrets.randbits(31), 'a22x-' + secrets.token_hex(16)
+        # One zero-port m-line, no media or QoS reservation for USSD.
+        sdp = ('v=0\r\no=- %d 1 IN IP6 %s\r\ns=-\r\nc=IN IP6 %s\r\nt=0 0\r\n'
+               'm=audio 0 RTP/AVP 96\r\na=rtpmap:96 AMR/8000/1\r\na=inactive\r\n'
+               % (sid, self.ims.me, self.ims.me))
+        body = ('--%s\r\nContent-Type: application/sdp\r\n\r\n%s\r\n'
+                '--%s\r\nContent-Type: %s\r\nContent-Disposition: render;handling=optional\r\n\r\n'
+                '%s\r\n--%s--\r\n' % (boundary, sdp, boundary, USSI_CONTENT, ussi_xml(dial), boundary))
+        # A fresh modem query for the PANI header would stop the only IMS
+        # reader for up to 250 ms. Never reuse a previous cell's location.
+        headers = ('P-Preferred-Identity: <%s>\r\n' % self.identity
+                   + 'Accept-Contact: *;+g.3gpp.icsi-ref="urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"\r\n'
+                   + USSI_ALLOW + USSI_ACCEPT + 'Recv-Info: ' + USSI_INFO + '\r\n'
+                   + 'Content-Type: multipart/mixed; boundary="' + boundary + '"\r\n')
+        self.invite = self.request('INVITE', 1, extra=headers, body=body, original=True)
+
+    def request(self, method, seq, extra='', body='', original=False, to=None, uri=None, routes=None):
+        host = self.ims.me
+        port = self.port if original else self.ims.pc
+        verify = self.security if original else self.ims.server
+        branch = self.branch if original else secrets.token_hex(10)
+        path = self.initial_routes if original else (routes or self.routes)
+        target = self.target if original else (uri or self.uri)
+        remote = to or self.remote
+        if method == 'CANCEL':
+            remote = '<' + self.target + '>'
+        secure = '' if method == 'CANCEL' or (method == 'ACK' and original) else (
+            'Require: sec-agree\r\nProxy-Require: sec-agree\r\n')
+        contact = 'Contact: %s\r\n' % self.ims.contact() if method == 'INVITE' else ''
+        return ('%s %s SIP/2.0\r\nVia: SIP/2.0/UDP [%s]:%d;branch=z9hG4bK%s;rport\r\nMax-Forwards: 70\r\n'
+                % (method, target, host, port, branch)
+                + ''.join('Route: %s\r\n' % item for item in path)
+                + 'From: %s\r\nTo: %s\r\nCall-ID: %s\r\nCSeq: %d %s\r\n'
+                % (self.local, remote, self.cid, seq, method)
+                + contact + 'Security-Verify: %s\r\n' % verify + secure + extra
+                + 'Content-Length: %d\r\n\r\n%s' % (len(body.encode('utf-8')), body))
+
+    def event(self, state, value=''):
+        say('ussi', self.token, state, ussi_encode(value))
+
+    def finish(self, state, value=''):
+        if self.closed:
+            return
+        self.closed = True
+        self.owner.retire(self)
+        self.event(state, value)
+
+    def abort(self, reason):
+        if self.closed:
+            return
+        self.finish(reason)
+        try:
+            if self.tag:
+                self.seq += 1
+                self.ims.send(self.request('BYE', self.seq))
+            elif self.provisional and not self.cancelled:
+                self.cancelled = True
+                self.ims.send(self.request('CANCEL', 1, original=True))
+        except Exception:
+            pass  # The outcome can be uncertain. Never send another user request.
+
+    def reply_info(self, value, deadline, code=None):
+        if self.closed or not self.tag or not self.wait_user:
+            raise ValueError('USSI state')
+        self.wait_user = False
+        self.deadline = deadline
+        self.seq += 1
+        self.info = self.request('INFO', self.seq,
+                                 extra='Info-Package: ' + USSI_INFO + '\r\nContent-Type: ' + USSI_CONTENT
+                                 + '\r\nContent-Disposition: Info-Package\r\n', body=ussi_xml(value, code))
+        self.ims.send(self.info)
+
+    def successful(self, message, to, tag):
+        if self.tag == tag and self.ack:
+            self.ims.send(self.ack)
+            return
+        if tag in self.forks:
+            self.ims.send(self.forks[tag])
+            return
+        rr = [item for line in I_.headers(message, 'Record-Route') for item in _unquoted_parts(line, ',')]
+        routes = list(reversed(rr)) or self.initial_routes
+        contact = re.fullmatch(r'[^<>]*<(sips?:[^<>\s]+)>[^<>]*', I_.header(message, 'Contact'), re.I)
+        uri = contact[1] if contact else self.target
+        ack = self.request('ACK', 1, to=to, uri=uri, routes=routes)
+        if self.closed or self.tag is not None:
+            # Late final after cancellation, or another fork. ACK each 2xx
+            # while ending each unused confirmed dialog at most once.
+            self.ims.send(ack)
+            if len(self.forks) < 8:
+                self.forks[tag] = ack
+                self.ims.send(self.request('BYE', 2, to=to, uri=uri, routes=routes))
+            return
+        self.remote, self.tag, self.uri, self.routes = to, tag, uri, routes
+        self.ack = ack
+        self.ims.send(ack)
+        kind, body = ussi_content(message)
+        offers = [line.split() for line in body.splitlines() if line.startswith('m=')]
+        support = {v.strip().lower() for h in I_.headers(message, 'Recv-Info') for v in h.split(',')}
+        if (not contact or kind != 'application/sdp' or len(offers) != 1 or len(offers[0]) < 4
+                or offers[0][:3] != ['m=audio', '0', 'RTP/AVP'] or USSI_INFO not in support):
+            self.abort('protocol')
+
+    def response(self, message, status):
+        cseq = ussi_one(message, 'CSeq')
+        if self.info and cseq == I_.header(self.info, 'CSeq'):
+            if (I_.matches_response(self.info, message) and ussi_tag(ussi_one(message, 'To')) == self.tag
+                    and ussi_tag(ussi_one(message, 'From')) == self.local_tag):
+                self.info = None
+                if status >= 300:
+                    self.abort('failed')
+            return
+        if cseq != '1 INVITE' or ussi_tag(ussi_one(message, 'From')) != self.local_tag:
+            return
+        if status < 200:
+            if ussi_branch(message) != 'z9hG4bK' + self.branch:
+                return
+            self.provisional = True
+            if self.closed and not self.tag and not self.cancelled and not self.forks:
+                self.cancelled = True
+                self.ims.send(self.request('CANCEL', 1, original=True))
+            return
+        if not I_.matches_response(self.invite, message):
+            return
+        to = ussi_one(message, 'To')
+        if status >= 300:
+            self.ims.send(self.request('ACK', 1, to=to, original=True))
+            if not self.tag:
+                self.cancelled = True
+                self.finish('unsupported' if status == 404 else 'failed')
+            return
+        tag = ussi_tag(to)
+        if not tag:
+            self.abort('protocol')
+            return
+        self.successful(message, to, tag)
+
+    def incoming(self, message):
+        method = message.partition(' ')[0]
+        if method == 'ACK':
+            return
+        reply = self.owner.service.reply
+        if (not self.tag or ussi_tag(ussi_one(message, 'From')) != self.tag
+                or ussi_tag(ussi_one(message, 'To')) != self.local_tag):
+            reply(message, 481, 'Call/Transaction Does Not Exist')
+            return
+        seq = re.fullmatch(r'([0-9]{1,10})[ \t]+([A-Z]+)', ussi_one(message, 'CSeq'))
+        if not seq or seq[2] != method or int(seq[1]) >= 2**31:
+            reply(message, 400, 'Bad Request')
+            return
+        key = I_.transaction_key(message)
+        if key in self.responses:
+            self.ims.answer(self.responses[key])
+            return
+        if self.closed:
+            reply(message, 481, 'Call/Transaction Does Not Exist')
+            return
+        if int(seq[1]) <= self.remote_seq:
+            reply(message, 500, 'CSeq Out of Order')
+            return
+        self.remote_seq = int(seq[1])
+
+        def respond(code, text, extra=''):
+            self.responses[key] = reply(message, code, text, extra)
+            if len(self.responses) > 16:
+                self.responses.pop(next(iter(self.responses)))
+
+        if method == 'BYE':
+            respond(200, 'OK')
+            # The peer has already ended the dialog. Even a malformed XML
+            # response must not trigger an extra BYE from us.
+            try:
+                kind, body = ussi_content(message)
+                if self.invalid_info or (body and kind != USSI_CONTENT):
+                    raise ValueError('USSI final response')
+                text, code = ussi_read(body) if body else ('', None)
+            except ValueError:
+                self.finish('protocol')
+            else:
+                self.finish(('network%d' % code) if code else 'result', text)
+            return
+        if method != 'INFO':
+            respond(405, 'Method Not Allowed', USSI_ALLOW)
+            return
+        pkg = ussi_one(message, 'Info-Package', optional=True).lower()
+        if pkg != USSI_INFO:
+            respond(469, 'Bad Info Package', 'Recv-Info: ' + USSI_INFO + '\r\n')
+            return
+        kind, body = ussi_content(message)
+        disposition = ussi_one(message, 'Content-Disposition', optional=True).split(';')[0].strip().lower()
+        if kind != USSI_CONTENT or disposition not in ('', 'info-package'):
+            respond(415, 'Unsupported Media Type', USSI_ACCEPT)
+            return
+        if self.wait_user or self.invalid_info:
+            respond(491, 'Request Pending')
+            return
+        respond(200, 'OK')
+        try:
+            text, code = ussi_read(body)
+            if code or not text:
+                self.abort('network%d' % code if code else 'protocol')
+                return
+        except ValueError:
+            self.invalid_info = True
+            self.wait_user = True
+            self.reply_info(None, elapsed() + 5, code=1)
+            return
+        self.wait_user = True
+        self.deadline = elapsed() + USSI_USER
+        self.event('need', text)
+
+
+class UssiDialogs:
+    """The existing IMS event loop is the only reader, including during calls."""
+    def __init__(self, service):
+        self.service = service
+        self.cookie = None
+        self.active = None
+        self.retired = {}
+
+    def reset(self, withdraw=False):
+        if self.active:
+            if withdraw:
+                self.active.abort('lost')
+            else:
+                self.active.finish('lost')
+        self.retired.clear()
+        self.cookie = None
+
+    def registered(self):
+        self.reset()
+        home = getattr(self.service.ims, 'home_plmn', None)
+        table = co.M.get('ussi_by_plmn')
+        mode = table.get(home) if type(table) is dict and type(home) is str else None
+        if mode in ('online', 'exempt'):
+            self.cookie = secrets.token_hex(8)
+            say('ussi', 'ready', self.cookie, mode)
+
+    def retire(self, dialog):
+        if self.active is dialog:
+            self.active = None
+        self.retired[dialog.cid] = (elapsed() + USSI_KEEP, dialog)
+        if len(self.retired) > 8:
+            self.retired.pop(next(iter(self.retired)))
+
+    def expire(self):
+        if not (self.retired or self.active):
+            return
+        now = elapsed()
+        for cid, (until, _) in tuple(self.retired.items()):
+            if now >= until:
+                self.retired.pop(cid, None)
+        if self.active and now >= self.active.deadline:
+            self.active.abort('expired')
+
+    def timeout(self, limit):
+        if self.active:
+            return min(limit, max(0, self.active.deadline - elapsed()))
+        return limit
+
+    def control(self, in_call=False):
+        self.expire()
+        queue = getattr(self.service.cmds, 'queue', None)
+        if not isinstance(queue, list) or not any(c[0] == 'ussi' for c in queue):
+            return
+        commands = [c[1].split(' ') for c in queue if c[0] == 'ussi']
+        self.service.cmds.queue = [c for c in queue if c[0] != 'ussi']
+        voice = in_call or any(w in ('call', 'quit') for w, _ in self.service.cmds.queue)
+        cancel = {t[2] for t in commands if len(t) == 3 and t[0] == 'cancel' and t[1] == self.cookie}
+        for words in commands:
+            if len(words) < 3 or not re.fullmatch(USSI_TOKEN, words[2]):
+                continue
+            action, cookie, token = words[:3]
+            current = self.active if self.active and self.active.token == token else None
+            if cookie != self.cookie or not self.cookie:
+                say('ussi', token, 'lost', '-')
+                continue
+            if token in cancel:
+                if current:
+                    current.abort('cancelled')
+                elif action != 'cancel':
+                    say('ussi', token, 'cancelled', '-')
+                continue
+            try:
+                if action not in ('start', 'reply') or len(words) != 5:
+                    raise ValueError('USSI command')
+                if not re.fullmatch('[0-9]{1,16}', words[3]) or len(words[4]) > 1024:
+                    raise ValueError('USSI envelope')
+                deadline = int(words[3]) / 1000
+                if deadline <= elapsed() or deadline > elapsed() + 31:
+                    raise ValueError('USSI expired')
+                if not self.service.usable() or self.service.binding_loss:
+                    raise ValueError('USSI registration')
+                text = base64.b64decode(words[4], validate=True).decode('utf-8')
+                if action == 'start':
+                    if current or any(d.token == token for _, d in self.retired.values()):
+                        continue
+                    if voice or self.active:
+                        say('ussi', token, 'busy', '-')
+                        continue
+                    current = UssiDialog(self, token, text, deadline)
+                    if deadline <= elapsed() or not self.service.usable():
+                        raise ValueError('USSI start')
+                    self.active = current
+                    current.ims.send(current.invite)
+                elif current and current.wait_user:
+                    current.reply_info(text, deadline)
+                else:
+                    say('ussi', token, 'failed', '-')
+            except Exception:
+                if current is not None:
+                    current.abort('failed')
+                else:
+                    say('ussi', token, 'failed', '-')
+
+    def read(self, ims, timeout):
+        message = ims.receive(timeout)
+        if not message or not (self.active or self.retired):
+            return message
+        cid = I_.header(message, 'Call-ID')
+        if self.active and self.active.cid == cid:
+            dialog = self.active
+        elif cid in self.retired:
+            dialog = self.retired[cid][1]
+        else:
+            return message
+        if dialog.ims is not ims:
+            return None
+        try:
+            if ussi_one(message, 'Call-ID') != dialog.cid:
+                return None
+            status = I_.status(message)
+            if status:
+                dialog.response(message, status)
+            else:
+                dialog.incoming(message)
+        except Exception:
+            dialog.abort('protocol')
+        return None
+
+
 class Service:
     def __init__(self, cmds=None):
         self.cmds = cmds or Commands()
+        self.multi_enabled = False
+        self.multi_serial = 0
         self.renewal_wake = None
         self.ims = None
         self.registered = False
@@ -499,6 +2061,7 @@ class Service:
         self.rang = False
         self.stopping = False
         self.marker = RegistrationMarker()
+        self.ussi = UssiDialogs(self)
         self.subscription = None
         self.binding_aor = None
         self.binding_loss = None
@@ -541,6 +2104,7 @@ class Service:
         log('1608 accepted; registered for %d s' % life)
         self.fails = 0
         say('registered')
+        self.ussi.registered()
 
     def start_reg_events(self, text):
         aor = I_.registration_aor(text)
@@ -577,6 +2141,7 @@ class Service:
         return handled
 
     def binding_removed(self, event):
+        self.ussi.reset()
         if self.renewal_wake is not None:
             self.renewal_wake.release()
             self.renewal_wake.plan(None)
@@ -720,6 +2285,7 @@ class Service:
 
     def lost(self, why):
         """The registration is gone (or unusable): the modem is told, calls go the ordinary way until it is back."""
+        self.ussi.reset()
         if self.renewal_wake is not None:
             self.renewal_wake.release()
             self.renewal_wake.plan(None)
@@ -764,6 +2330,7 @@ class Service:
         log('unregistered:', why, 'marker pending' if pending else 'clear')
 
     def deregister(self):
+        self.ussi.reset(withdraw=True)
         if self.binding_loss:
             self.finish_binding_loss()
         elif self.registered or self.ims:
@@ -829,6 +2396,7 @@ class Service:
 
     def check_session(self):
         """In a call: the IMS session still there (looked at every few seconds)."""
+        self.ussi.control(in_call=True)
         if self.binding_loss:
             if time.monotonic() - self.checked >= 5:
                 self.checked = time.monotonic()
@@ -910,7 +2478,10 @@ class Service:
                 match = re.fullmatch(r'(?:(?:"(?:\\.|[^"\\])*"|[\w .-]+)?\s*<([^<>\s,]+)>|([^<>\s,]+))', called[0])
                 if match:
                     local_identity = match[1] or match[2]
-        ack_received = False
+        ack_received = delegated = False
+        primary_final = None
+        peer_body = body_of(invite)
+        early_replies = []
         contact = 'Contact: %s\r\n' % ims.contact()
         n = re.search(r'(?:tel:|sip:)(\+?\d+)', h(invite, 'P-Asserted-Identity') or h(invite, 'From'))
         number = n.group(1) if n else ''
@@ -1068,6 +2639,7 @@ class Service:
                     reliable('ok', self.reply(invite, 200, 'OK', contact + 'Supported: 100rel,timer\r\n'
                                               'Allow: INVITE,ACK,CANCEL,BYE,UPDATE,PRACK\r\n',
                                               '' if st['sdp_sent'] else st['our'], tag=tag))
+                    primary_final = pending['ok'][0]
                     st['state'] = 'talking'
                     ack_until = time.monotonic() + 32  # RFC 3261 §§13.3.1.4, 15, 64*T1
                     co.call_list(number, 1, incoming=True)
@@ -1078,7 +2650,7 @@ class Service:
                 if st['state'] == 'ringing' and elapsed() - st['t_ring'] > getattr(getattr(ims, 'voice_policy', None), 'ringing', RING_MAX):
                     trace_end('timer ringing')
                     self.reply(invite, 480, 'Temporarily Unavailable', tag=tag); say('ended unanswered'); return
-                r = ims.receive(0.3)
+                r = self.ussi.read(ims, 0.3)
                 if not r:
                     continue
                 if h(r, 'Call-ID') != cid:
@@ -1103,6 +2675,20 @@ class Service:
                         continue
                     if pending.pop('ok', None) is not None:
                         log('MT SIP ACK observed', 'mono_ms', time.monotonic_ns() // 1000000)
+                    if self.multi_enabled and not pending and primary_final:
+                        try:
+                            first = _Leg(True, invite, primary_final, number, local_identity, st['our'],
+                                         peer_body, tag=tag, cseq=random.randint(100, 1000))
+                            group = _MultiVoice(self, first)
+                            for early, reply_text in early_replies:
+                                if first.matches(early, False):
+                                    first.remote_seq = max(first.remote_seq, _seq(early, early.partition(' ')[0]))
+                                    group.remember(early, reply_text)
+                        except (ValueError, StopIteration, IndexError):
+                            idle_observation('IMS additional dialog unsupported primary')
+                        else:
+                            delegated = True
+                            return group.run()
                 elif m in ('PRACK', 'UPDATE'):
                     body = body_of(r)
                     if m == 'PRACK':
@@ -1131,13 +2717,15 @@ class Service:
                         except (ValueError, StopIteration, IndexError, AttributeError):
                             self.reply(r, 488, 'Not Acceptable Here', tag=tag)
                             continue
-                        remote, st['our'] = new_remote, answer
+                        remote, st['our'], peer_body = new_remote, answer, body
                         qos_ready = ('a=curr:qos local sendrecv' in answer.splitlines()
                                      and 'a=curr:qos remote sendrecv' in answer.splitlines())
                     response = self.reply(r, 200, 'OK', contact if (m == 'UPDATE' or body) else '', answer)
                     if m == 'PRACK':
                         del pending[key]
                         prack_replies[txn] = response
+                    if self.multi_enabled:
+                        early_replies = (early_replies + [(r, response)])[-8:]
                     if st['state'] == 'early' and qos_ready and not pending:
                         ring()
                     elif st['state'] == 'talking' and body and not re.search(r'^a=(sendonly|inactive)', body, re.M):
@@ -1153,16 +2741,17 @@ class Service:
                 else:
                     self.reply(r, 200, 'OK')
         except Exception:
-            if st['state'] == 'talking' and self.registered:
+            if not delegated and st['state'] == 'talking' and self.registered:
                 self.bye(invite, tag)
             raise
         finally:
             report_offer(invite, offer_wall, offer_boot, st, hundred_rel, preconditions)
-            if media:
-                co.media_stop()
-            else:
-                co.modem('1612', '00')
-            co.call_list('', None)
+            if not delegated:
+                if media:
+                    co.media_stop()
+                else:
+                    co.modem('1612', '00')
+                co.call_list('', None)
 
     def bye(self, invite, tag):
         """BYE for an incoming call we answered: to the caller's Contact over the route it recorded (in order)."""
@@ -1246,7 +2835,8 @@ class Service:
             if hang():
                 say('ended local'); return
             time.sleep(0.05)
-        media = False
+        media = delegated = False
+        local_sdp = sdp
         try:
             co.call_list(number, 3); co.modem('1611', '03', 5)
             co.modem('1606', co.M['call_info'].replace('<local>', co.v6(ims.me))); co.modem('1612', '01')
@@ -1288,7 +2878,7 @@ class Service:
                     else:
                         say('fallback no-progress' if stalled and not hung else 'ended local')
                     return
-                r = ims.receive(0.3)
+                r = self.ussi.read(ims, 0.3)
                 if not r:
                     continue
                 if h(r, 'Call-ID') != cid:
@@ -1298,7 +2888,8 @@ class Service:
                 if not r.startswith('SIP/2.0'):
                     m = r.split()[0]; body = body_of(r)
                     if m == 'UPDATE' and body:
-                        reply(r, extra='Contact: %s\r\n' % ims.contact(), body=vi.answer_sdp(ims, body, True))
+                        local_sdp = vi.answer_sdp(ims, body, True)
+                        reply(r, extra='Contact: %s\r\n' % ims.contact(), body=local_sdp)
                         remote, answer = co.sdp_remote(r) or remote, body
                     elif m != 'ACK':
                         reply(r)
@@ -1349,6 +2940,16 @@ class Service:
             self.rang = True      # a 200 can arrive without a prior 180; CS must not redial
             co.media_start(ims, *remote, body=answer); co.call_list(number, 1)
             say('active'); t_talk = elapsed()
+            if self.multi_enabled:
+                try:
+                    first = _Leg(False, invite, r, number, local_identity, local_sdp, answer, cseq=cseq,
+                                 ack=ack, local_routes=first_route)
+                    group = _MultiVoice(self, first)
+                except (ValueError, StopIteration, IndexError):
+                    idle_observation('IMS additional dialog unsupported primary')
+                else:
+                    delegated = True
+                    return group.run()
             se = re.match(r'(\d+)(?:.*refresher=(\w+))?', h(r, 'Session-Expires') or '')
             refresh_at = t_talk + int(se.group(1)) / 2 if se and se.group(2) == 'uac' else None
             while True:
@@ -1364,7 +2965,7 @@ class Service:
                 if refresh_at and elapsed() > refresh_at:
                     cseq += 1; refresh_at = elapsed() + int(se.group(1)) / 2
                     ims.send(req('UPDATE', d['uri'], cseq, 'Supported: timer\r\nSession-Expires: %s;refresher=uac\r\n' % se.group(1), to_tag=d['tag'], route=d['route']))
-                r = ims.receive(0.3)
+                r = self.ussi.read(ims, 0.3)
                 if not r:
                     continue
                 if h(r, 'Call-ID') != cid:
@@ -1393,11 +2994,12 @@ class Service:
                 elif m != 'ACK':
                     reply(r)
         finally:
-            if media:
-                co.media_stop()
-            else:
-                co.modem('1612', '00')
-            co.call_list(number, None)
+            if not delegated:
+                if media:
+                    co.media_stop()
+                else:
+                    co.modem('1612', '00')
+                co.call_list(number, None)
             log('call over after %.0f s' % (elapsed() - t_start))
 
     # -- the loop
@@ -1406,8 +3008,13 @@ class Service:
         self.cmds.poll(0)
         if self.stopping or self.cmds.take('quit'):
             raise Stop()
+        extension = self.cmds.take('multi')
+        if extension == ('multi', 'enable'):
+            self.multi_enabled = True
+            say('multi ready')
         c = self.cmds.take('call', 'hangup', 'answer', 'busy')
         if c and c[0] == 'call':
+            self.ussi.control(in_call=True)
             if self.usable():
                 self.ready_since = None  # The outgoing dialog takes over the reader.
                 try:
@@ -1438,6 +3045,8 @@ class Service:
                 timeout = min(CHECK, max(0.1, self.refresh_at - elapsed())) if self.registered else CHECK / 2
         if self.subscription is not None and self.binding_loss is None and self.cs_return_until is None:
             timeout = min(timeout, max(0, self.subscription.deadline - elapsed()))
+        self.ussi.control()
+        timeout = self.ussi.timeout(timeout)
         listening = self.registered or self.binding_loss is not None
         esp = getattr(getattr(self.ims, 'esp', None), 'out', None) if listening else None
         sockets = [esp] if esp is not None else []
@@ -1501,7 +3110,7 @@ class Service:
                 self.ready_since = None
                 idle_observation('idle radio resumed ms', round(1000 * waited))
             try:
-                r = self.ims.receive(0.05)
+                r = self.ussi.read(self.ims, 0.05)
                 if r and self.binding_loss and r.startswith('INVITE '):
                     self.reply(r, 480, 'Temporarily Unavailable')
                 elif r and not r.startswith('SIP/2.0'):

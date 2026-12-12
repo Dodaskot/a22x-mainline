@@ -118,16 +118,16 @@ class MediaRefused(RuntimeError):
     pass
 
 
-def incoming_prepare(ims):
+def incoming_prepare(ims, *, strict=False):
     # Stock provides the local IMS PDN before declaring call activity, then
     # again with the negotiated media parameters when the call is answered.
-    if modem('1606', M['call_info'].replace('<local>', v6(ims.me)), quick=True) is False:
-        raise MediaRefused('1606')
-    if modem('1612', '01', quick=True) is False:
-        raise MediaRefused('1612')
+    for cmd, data in [('1606', M['call_info'].replace('<local>', v6(ims.me))), ('1612', '01')]:
+        verdict = modem(cmd, data, quick=True)
+        if verdict is False or (strict and verdict is not True):
+            raise MediaRefused(cmd)
 
 
-def media_start(ims, remote, rport, body=None, incoming=False):
+def media_start(ims, remote, rport, body=None, incoming=False, *, strict=False):
     global _channel_end
     c, d, r = negotiated(body, incoming) if body else (M['codec'], M['dtmf'], M['rtcp'])
     local_hex, remote_hex = v6(ims.me), v6(remote)
@@ -136,7 +136,7 @@ def media_start(ims, remote, rport, body=None, incoming=False):
     reset, tail, _channel_end = channel_profile(ims.home_plmn)
     def apply(cmd, data):
         verdict = modem(cmd, data)
-        if incoming and verdict is False:
+        if (strict and verdict is not True) or (incoming and verdict is False):
             raise MediaRefused(cmd)
     apply('1606', M['call_info'].replace('<local>', local_hex))
     apply('1601', reset)
@@ -148,10 +148,19 @@ def media_start(ims, remote, rport, body=None, incoming=False):
     apply('1603', '01000301')
     print('media on')
 
-def media_stop():
+def media_stop(*, strict=False):
     global _channel_end
-    modem('1603', '02000301'); modem('1601', _channel_end); modem('1612', '00')
+    verdicts = []
+    for cmd, data in [('1603', '02000301'), ('1601', _channel_end), ('1612', '00')]:
+        try:
+            verdicts.append(modem(cmd, data))
+        except (RuntimeError, ValueError, OSError):
+            if not strict:
+                raise
+            verdicts.append(False)
     _channel_end = _default_end
+    if strict and not all(item is True for item in verdicts):
+        raise MediaRefused('stop')
 
 def sdp_remote(text):
     body = text.split('\r\n\r\n', 1)[1] if '\r\n\r\n' in text else ''

@@ -17,6 +17,8 @@ from zipfile import ZipFile
 APK_HASH = '52f5f4b2bc28b624319d46b8ef59da2486b0e9a179a824b3586beaa8d87c98b7'
 CONSTANTS = 'com.sec.internal.constants.Mno'
 TRANSLATOR = 'com.sec.internal.ims.core.handler.secims.StackRequestBuilderUtil'
+POLICY = 'com.sec.internal.ims.servicemodules.ss.UtServiceModule.checkSpecificPolicy'
+POLICY_DIGEST = '138dbbfd7a4c8a1e93e577935371b7f96d599fea63531a342ce175a71b3373a4'
 MNO = 'L' + CONSTANTS.replace('.', '/') + ';'
 UTIL = 'L' + TRANSLATOR.replace('.', '/') + ';'
 QUALIFIERS = ('subset', 'gid1', 'gid2', 'spname')
@@ -28,8 +30,8 @@ def require(condition, detail):
 
 
 def read_methods(data, dexdump):
-    """Use only the two static carrier tables and the missing-mapping rule."""
-    names = {CONSTANTS + '.<clinit>', TRANSLATOR + '.<clinit>', TRANSLATOR + '.translateMno'}
+    """Read the carrier tables, missing-mapping rule and supplementary-service guard."""
+    names = {CONSTANTS + '.<clinit>', TRANSLATOR + '.<clinit>', TRANSLATOR + '.translateMno', POLICY}
     methods = {}
     selected = None
     with tempfile.TemporaryDirectory() as work:
@@ -122,7 +124,17 @@ def by_network(rows, by_name):
     return selected, dict(counts)
 
 
-def extract(data, dexdump='dexdump'):
+def runtime_policy(ops, names):
+    """Find the one profile requiring an extra live VoPS verdict in this stock release."""
+    require(len(ops) == 51 and sha256('\n'.join(ops).encode()).hexdigest() == POLICY_DIGEST,
+            'Unverified supplementary-service policy')
+    field = re.fullmatch(r'sget-object v1, ' + re.escape(MNO) + r'\.(\w+):' + re.escape(MNO), ops[27])
+    require(field and field[1] in names and '.getVopsIndication:' in ops[42]
+            and '.NOT_SUPPORTED:' in ops[44], 'Unknown supplementary-service policy')
+    return names[field[1]]
+
+
+def extract(data, dexdump='dexdump', *, with_policy=False):
     require(sha256(data).hexdigest() == APK_HASH, 'Unsupported IMS package revision')
     methods = read_methods(data, dexdump)
     names = carrier_names(methods[CONSTANTS + '.<clinit>'])
@@ -138,5 +150,8 @@ def extract(data, dexdump='dexdump'):
     result, totals = by_network([r for r in rows if r not in skipped],
                                 {names[k]: code for k, code in codes.items()})
     require(sum(totals.values()) == 859 and len(result) == 509, 'Carrier mapping count mismatch')
-    return result, dict(rows=len(rows), excluded=len(skipped), carrier_names=len(names),
-                        carrier_numbers=len(codes), **totals)
+    stats = dict(rows=len(rows), excluded=len(skipped), carrier_names=len(names),
+                 carrier_numbers=len(codes), **totals)
+    if with_policy:
+        return result, stats, runtime_policy(methods[POLICY], names)
+    return result, stats

@@ -14,8 +14,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from carrier_codes import APK_HASH, extract, require
 from media import media
 from rules import select
+from ussi import eligible, parse_settings
 
-EXPECTED = 'f03dc1859875693836a596b2d02174b17d63032735f35ecc4d3495a2733ec4a2'
+VOICE_DIGEST = 'f03dc1859875693836a596b2d02174b17d63032735f35ecc4d3495a2733ec4a2'
+EXPECTED = 'ff019c555c50edb67d4acf11715ba39aa03aea82f0d64c3f84e94095eb9a4102'
 
 
 def read_input(path):
@@ -27,14 +29,19 @@ def read_input(path):
 
 def build(path, dexdump='dexdump'):
     data = read_input(path)
-    codes, _ = extract(data, dexdump)
+    codes, _, needs_vops = extract(data, dexdump, with_policy=True)
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         def rows(resource, key):
             return json.loads(archive.read('res/raw/' + resource + '.json').decode('utf-8-sig'))[key]
-        voices, _ = select(rows('mnomap', 'mnomap'), rows('imsprofile', 'profile'))
+        networks, profiles = rows('mnomap', 'mnomap'), rows('imsprofile', 'profile')
+        settings = parse_settings(archive.read('res/raw/globalsettings.json').decode('utf-8-sig'))
+        voices, _ = select(networks, profiles)
     voices = {key: value for key, value in voices.items() if key in codes}
     result = media()
     result.update(mno_by_plmn=codes, voice_by_plmn=voices)
+    base = (json.dumps(result, indent=2, sort_keys=True) + '\n').encode()
+    require(hashlib.sha256(base).hexdigest() == VOICE_DIGEST, 'Unexpected voice profile digest')
+    result['ussi_by_plmn'], _ = eligible(voices, networks, profiles, settings, needs_vops)
     payload = (json.dumps(result, indent=2, sort_keys=True) + '\n').encode()
     require(hashlib.sha256(payload).hexdigest() == EXPECTED, 'Unexpected profile digest')
     return payload, len(codes), len(voices)
