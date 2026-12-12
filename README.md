@@ -115,6 +115,10 @@ Remaining work includes general NV persistence, a reproducible full
 installation, extended reliability testing and an overnight standby
 measurement with the modem and daily services enabled.
 
+The [passive SIM status reader](rootfs/a22x-sim/) reports the driver’s
+two sets of slot labels. Its offline tests cover changes, stale readings
+and reboots. The portable reader still needs testing on a handset.
+
 On Debian 13 arm64, the [GNOME Calls 48.2 provider fixes](rootfs/gnome-calls-mm/)
 prevent phantom calls and keep new incoming calls ringing while the previous
 call is being removed. The directory includes build, test and rollback instructions.

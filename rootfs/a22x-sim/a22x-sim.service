@@ -1,0 +1,16 @@
+[Unit]
+Description=A22x passive SIM status reader
+After=local-fs.target
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -IB /usr/local/bin/a22x-sim --collect
+Restart=on-failure
+RestartSec=1s
+RuntimeDirectory=a22x-sim
+RuntimeDirectoryMode=0755
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+[Install]
+WantedBy=multi-user.target

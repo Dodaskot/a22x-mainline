@@ -1,0 +1,432 @@
+#!/usr/bin/python3 -I
+"""Passive A22x SIM labels. Driver observations do not establish physical slot mapping."""
+import argparse
+import datetime
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import time
+import uuid
+
+DRIVER = Path('/sys/kernel/debug/a22x_ccci_runtime_probe')
+CURRENT = Path('/run/a22x-sim/current.json')
+CARD = set('NO_REPORT READY SIM_LOCK_REQUIRED INSIDE_PF_ERROR LOCK_SC PIN_REQUIRED PUK_REQUIRED CARD_BLOCKED LOCK_FD LOCK_PN LOCK_PU LOCK_PP LOCK_PC CARD_NOT_PRESENT CARD_ERROR'.split())
+LIFECYCLE = {'INIT_COMPLETE', 'PB_INIT_COMPLETE'}
+QUERY = (CARD - {'NO_REPORT'}) | LIFECYCLE | {'NOT_SENT', 'PENDING', 'RESET', 'RX_GAP', 'UNRECOGNIZED', 'GENERIC_RESPONSE'}
+IDLE_SECONDS = .25
+ACTIVE_SECONDS = .1
+FRESH_NS = 2_500_000_000
+HEARTBEAT_NS = 900_000_000
+
+def uptime():
+    return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+
+def utc():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds')
+
+def boot():
+    return str(uuid.UUID(Path('/proc/sys/kernel/random/boot_id').read_text().strip()))
+
+def read_label(fd, name):
+    # Fixed kernel diagnostic names only. Reopen for every sample.
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW
+    limit = 129 if name=='sim-atr' else 513
+    src=os.open(name,flags,dir_fd=fd)
+    try:
+        data=os.read(src,limit)
+        # A seq_file or a short ordinary read may split one record.
+        while data and len(data)<limit:
+            if name=='service-continuity' and b'\n' in data:
+                break
+            rest=os.read(src,limit-len(data))
+            if not rest:
+                break
+            data+=rest
+    finally:
+        os.close(src)
+    if name=='sim-atr' and len(data)>128:
+        raise ValueError('bad ATR endpoint length')
+    if not data or (len(data)>512 and name!='service-continuity'):
+        raise ValueError('bad endpoint length')
+    if name=='service-continuity':
+        if b'\n' not in data:
+            raise ValueError('truncated service header')
+        data=data.split(b'\n',1)[0]+b'\n'
+    return data.decode('ascii').splitlines(keepends=True)
+
+def parse_presence(lines):
+    if len(lines)!=2:
+        raise ValueError('bad slot count')
+    result=[]
+    for slot,line in enumerate(lines,1):
+        m=re.fullmatch(r'SIM([12]) card_type=(REPORTED|NO_REPORT) identifier=(READ|NO_REPORT)\n',line)
+        if not m or int(m[1])!=slot:
+            raise ValueError('bad presence')
+        result.append(dict(card_type=m[2],identifier=m[3]))
+    return tuple(result)
+
+
+def parse_status(lines):
+    if len(lines)!=2:
+        raise ValueError('bad slot count')
+    result=[]
+    for slot,line in enumerate(lines,1):
+        m=re.fullmatch(r'SIM([12]) ([A-Z_]+) events=(0|[1-9][0-9]{0,9}) latest=([A-Z_]+)(?: query=([A-Z_]+))?\n',line)
+        if not m or int(m[1])!=slot:
+            raise ValueError('bad status')
+        state,count,latest,query=m[2],int(m[3]),m[4],m[5]
+        if state not in CARD or latest not in CARD|LIFECYCLE or (query is not None and query not in QUERY):
+            raise ValueError('unknown status')
+        if count>0xffffffff or (count==0)!=(latest=='NO_REPORT') or (latest not in LIFECYCLE and latest!=state):
+            raise ValueError('inconsistent status')
+        result.append(dict(card_status=state,latest=latest,events=count,query=query))
+    return tuple(result)
+
+
+def parse_runtime(lines):
+    if not lines:
+        raise ValueError('missing runtime header')
+    fields = [field.split('=', 1) for field in lines[0].strip().split()]
+    values = dict(fields)
+    if len(fields) != len(values):
+        raise ValueError('duplicate header field')
+    if values.get('enabled')!='1' or values.get('finished') not in ('0','1') or values.get('attempted') not in ('0','1'):
+        raise ValueError('invalid lifecycle')
+    if 'result' not in values:
+        raise ValueError('missing runtime result')
+    if not re.fullmatch(r'-?[0-9]{1,10}', values['result']):
+        raise ValueError('invalid runtime result')
+    if values['finished']=='1':
+        return 'ENDED'
+    return 'RUNNING' if values['attempted'] == '1' else 'STARTING'
+
+def parse_uicc(lines):
+    if len(lines)!=1:
+        raise ValueError('bad UICC receipt length')
+    pattern=(r'SIM1 state=([A-Z_]+) apps_sent=([01]) apps_reply=([01]) file_sent=([01]) '
+             r'file_reply=([01]) sw1=([0-9]{1,3}) sw2=([0-9]{1,3}) terminal=([01]) tx_attempted=([01])\n')
+    m=re.fullmatch(pattern,lines[0])
+    if not m or m[1] not in {'NOT_SENT','APPS_PENDING','USIM_APP','FILE_PENDING','FILE_READ',
+                             'GENERIC_RESPONSE','FILE_STATUS','UNSUPPORTED','RESET','NO_APPS','RX_GAP'}:
+        raise ValueError('unexpected UICC receipt')
+    sent,reply,file_sent,file_reply,sw1,sw2,terminal,attempted=map(int,m.groups()[1:])
+    direct = sent==reply==0 and file_sent==attempted==1
+    if max(sw1,sw2)>255 or reply>sent or (file_sent>reply and not direct) or file_reply>file_sent:
+        raise ValueError('inconsistent UICC receipt')
+    if m[1]=='FILE_READ' and ((sent,reply) not in ((0,0),(1,1)) or (file_sent,file_reply,sw1,sw2,attempted)!=(1,1,144,0,1)):
+        raise ValueError('unconfirmed UICC read')
+    return dict(result=m[1],apps_sent=bool(sent),apps_reply=bool(reply),file_sent=bool(file_sent),
+                file_reply=bool(file_reply),sw1=sw1,sw2=sw2,terminal=bool(terminal),tx_attempted=bool(attempted))
+
+def parse_atr(lines):
+    if len(lines)!=1:
+        raise ValueError('invalid ATR record count')
+    m=re.fullmatch(r'SIM1 state=(NOT_SENT|PENDING|VALID|GENERIC_RESPONSE|INVALID|RESET) bytes=(0|[1-9][0-9]?) convention=(NONE|DIRECT|INVERSE) source=(NONE|LIVE|TERMINAL)\n',lines[0])
+    if not m:
+        raise ValueError('invalid ATR report')
+    state, size, convention, source = m[1], int(m[2]), m[3], m[4]
+    valid=state=='VALID'
+    if valid:
+        if not (2<=size<=33 and convention in ('DIRECT','INVERSE') and source in ('LIVE','TERMINAL')):
+            raise ValueError('unconfirmed ATR')
+    elif size or convention!='NONE':
+        raise ValueError('unexpected ATR characteristics')
+    return dict(result=state,valid=valid,bytes=size,convention=convention,source=source)
+
+def read_endpoint(fd, name, parser, parsed=None):
+    try:
+        lines=read_label(fd,name)
+        # Always read the current file, including the second slot. Only skip
+        # re-parsing a previously validated, byte-identical diagnostic label.
+        if parsed is not None:
+            previous=parsed.get(name)
+            if previous is not None and previous[0]==lines and previous[1] is parser:
+                return previous[2]
+        value=parser(lines)
+        if parsed is not None:
+            parsed[name]=(lines,parser,value)
+        return value
+    except FileNotFoundError:
+        return None
+    except PermissionError:
+        return {'unreadable':True}
+    except (OSError,ValueError,UnicodeError):
+        return {'invalid':True}
+
+
+CACHE_SCHEMA = 2
+LIVE_STATES = frozenset(('LIVE', 'LIFECYCLE_UNKNOWN', 'RUNTIME_ENDED'))
+ACTIVE_STATES = LIVE_STATES | {'NO_ENDPOINTS'}
+OTHER_STATES = frozenset(('NO_LIVE_MODEM', 'NO_ENDPOINTS', 'UNAVAILABLE'))
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+READ_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW
+
+
+def split_slots(value):
+    # A missing or malformed two-line endpoint affects that field in both slots.
+    return value if type(value) is tuple else (value, value)
+
+
+def sample(driver, boot_id, parsed=None):
+    common = dict(schema=CACHE_SCHEMA, boot_id=boot_id, boottime_ns=uptime(), utc=utc())
+    try:
+        fd = os.open(driver, DIR_FLAGS)
+    except FileNotFoundError:
+        accessible = driver != DRIVER or os.path.ismount('/sys/kernel/debug')
+        return dict(common, state='NO_LIVE_MODEM' if accessible else 'UNAVAILABLE')
+    except OSError:
+        return dict(common, state='UNAVAILABLE')
+    try:
+        try:
+            st = os.stat('sim-card-presence', dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            st = os.fstat(fd)
+        first, second = split_slots(read_endpoint(fd, 'sim-card-presence', parse_presence, parsed))
+        status, status2 = split_slots(read_endpoint(fd, 'sim-card-status', parse_status, parsed))
+        uicc = read_endpoint(fd, 'sim-uicc-file', parse_uicc, parsed)
+        atr = read_endpoint(fd, 'sim-atr', parse_atr, parsed)
+        runtime = read_endpoint(fd, 'service-continuity', parse_runtime, parsed)
+        if any((v or {}).get('unreadable') for v in (first, status)):
+            return dict(common, state='UNAVAILABLE')
+        if first is None and status is None:
+            return dict(common, state='NO_ENDPOINTS')
+        state = ('RUNTIME_ENDED' if runtime == 'ENDED' else
+                 'LIVE' if runtime in ('STARTING', 'RUNNING') else 'LIFECYCLE_UNKNOWN')
+        return dict(common, state=state, instance=f'{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}',
+                    presence=first, status=status, sim2=dict(presence=second, status=status2),
+                    uicc=uicc, atr=atr)
+    except OSError:
+        return dict(common, state='UNAVAILABLE')
+    finally:
+        os.close(fd)
+
+
+def check(test):
+    if not test:
+        raise ValueError('invalid current observation')
+
+
+def unique(items):
+    result = {}
+    for key, value in items:
+        check(key not in result)
+        result[key] = value
+    return result
+
+
+def error_field(value):
+    return value is None or (type(value) is dict and len(value) == 1
+                             and (value.get('invalid') is True or value.get('unreadable') is True))
+
+
+def verify_labels(data):
+    """Reuse the wire parsers so the tmpfs fallback cannot add arbitrary output."""
+    check(type(data['sim2']) is dict and set(data['sim2']) == {'presence', 'status'})
+    for field, parser in (('presence', parse_presence), ('status', parse_status)):
+        entries = data[field], data['sim2'][field]
+        if any(error_field(row) for row in entries):
+            check(all(error_field(row) for row in entries) and entries[0] == entries[1]
+                  and not (entries[0] or {}).get('unreadable'))
+            continue
+        lines = []
+        for slot, row in enumerate(entries, 1):
+            check(type(row) is dict)
+            if field == 'presence':
+                lines.append(f"SIM{slot} card_type={row['card_type']} identifier={row['identifier']}\n")
+            else:
+                check(type(row['events']) is int)
+                query = '' if row['query'] is None else f" query={row['query']}"
+                lines.append(f"SIM{slot} {row['card_status']} events={row['events']} latest={row['latest']}{query}\n")
+        check(parser(lines) == entries)
+    check(data['presence'] is not None or data['status'] is not None)
+    uicc = data['uicc']
+    if not error_field(uicc):
+        check(type(uicc) is dict)
+        flags = ('apps_sent', 'apps_reply', 'file_sent', 'file_reply', 'terminal', 'tx_attempted')
+        check(all(type(uicc[k]) is bool for k in flags))
+        check(type(uicc['sw1']) is int and type(uicc['sw2']) is int)
+        fields = (*flags[:4], 'sw1', 'sw2', *flags[4:])
+        line = f"SIM1 state={uicc['result']} " + ' '.join(f'{k}={int(uicc[k])}' for k in fields)
+        check(parse_uicc([line + '\n']) == uicc)
+    atr = data['atr']
+    if not error_field(atr):
+        check(type(atr) is dict and type(atr['bytes']) is int and type(atr['valid']) is bool)
+        line = (f"SIM1 state={atr['result']} bytes={atr['bytes']} "
+                f"convention={atr['convention']} source={atr['source']}\n")
+        check(parse_atr([line]) == atr)
+
+
+def validate_current(raw, boot_id, now):
+    check(0 < len(raw) <= 4096)
+    record = json.loads(raw.decode('ascii'), object_pairs_hook=unique)
+    check(type(record) is dict and type(record['schema']) is int and record['schema'] == CACHE_SCHEMA)
+    check(record['boot_id'] == boot_id and type(boot_id) is str and str(uuid.UUID(boot_id)) == boot_id)
+    stamp = record['boottime_ns']
+    check(type(stamp) is int and stamp >= 0 and 0 <= now - stamp <= FRESH_NS)
+    when = datetime.datetime.fromisoformat(record['utc'])
+    check(when.utcoffset() == datetime.timedelta(0)
+          and when.isoformat(timespec='milliseconds') == record['utc'])
+    fields = {'schema', 'boot_id', 'boottime_ns', 'utc', 'state'}
+    if record['state'] in LIVE_STATES:
+        fields.update(('instance', 'presence', 'status', 'sim2', 'uicc', 'atr'))
+        check(re.fullmatch(r'[0-9]{1,20}:[0-9]{1,20}:[0-9]{1,20}', record['instance']))
+        verify_labels(record)
+    else:
+        check(record['state'] in OTHER_STATES)
+    check(set(record) == fields)
+    return record
+
+
+def load_current(path, boot_id, *, owner=0):
+    """Accept only a fresh, complete file in the collector's own runtime directory."""
+    try:
+        directory = os.open(path.parent, DIR_FLAGS)
+        try:
+            parent = os.fstat(directory)
+            check(parent.st_uid == owner and not parent.st_mode & 0o022)
+            fd = os.open(path.name, READ_FLAGS, dir_fd=directory)
+            with os.fdopen(fd, 'rb') as f:
+                st = os.fstat(fd)
+                check(stat.S_ISREG(st.st_mode) and st.st_uid == owner and st.st_nlink == 1
+                      and not st.st_mode & 0o022 and 0 < st.st_size <= 4096)
+                raw = f.read(4097)
+                end = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+                check(os.path.samestat(st, end) and st.st_ctime_ns == end.st_ctime_ns
+                      and len(raw) == st.st_size == end.st_size)
+        finally:
+            os.close(directory)
+        return validate_current(raw, boot_id, uptime())
+    except (OSError, ValueError, UnicodeError, KeyError, TypeError, RecursionError, OverflowError):
+        return None
+
+
+def atomic(path, data):
+    raw = json.dumps(data, separators=(',', ':'), allow_nan=False).encode('ascii') + b'\n'
+    check(len(raw) <= 4096)
+    directory = os.open(path.parent, DIR_FLAGS)
+    try:
+        parent = os.fstat(directory)
+        check(parent.st_uid == os.geteuid() and not parent.st_mode & 0o022)
+        tmp = '.sample-' + uuid.uuid4().hex
+        flags = os.O_CLOEXEC | os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
+        fd = os.open(tmp, flags, 0o644, dir_fd=directory)
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                f.write(raw)
+            os.replace(tmp, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+            raise
+    finally:
+        os.close(directory)
+
+class LiveFile:
+    """Keep the original sampling rate. Limit only redundant tmpfs rewrites."""
+    def __init__(self,path):
+        self.path=path
+        self.data=self.stamp=None
+        self.written_ns=0
+
+    def version(self):
+        try:
+            st=self.path.stat(follow_symlinks=False)
+            return st.st_dev,st.st_ino,st.st_ctime_ns,st.st_size
+        except OSError:
+            return None
+
+    def update(self,s):
+        now=s['boottime_ns']
+        state={k:v for k,v in s.items() if k not in ('boottime_ns','utc')}
+        if (state==self.data and 0<=now-self.written_ns<HEARTBEAT_NS
+                and self.stamp is not None and self.version()==self.stamp):
+            return False
+        atomic(self.path,s)
+        self.stamp=self.version()
+        self.written_ns=now
+        self.data=state
+        return True
+
+
+def collect():
+    if os.geteuid() != 0:
+        raise SystemExit('Потрібні права системної служби.')
+    boot_id = boot()
+    parsed = {}
+    output = LiveFile(CURRENT)
+    while True:
+        observation = sample(DRIVER, boot_id, parsed)
+        output.update(observation)
+        time.sleep(ACTIVE_SECONDS if observation['state'] in ACTIVE_STATES else IDLE_SECONDS)
+
+
+def public(driver=DRIVER, current=CURRENT):
+    try:
+        boot_id = boot()
+    except (OSError, ValueError, UnicodeError):
+        boot_id = None
+    direct = sample(driver, boot_id) if boot_id else {'state': 'UNAVAILABLE'}
+    if direct['state'] != 'UNAVAILABLE':
+        live, source = direct, 'debugfs'
+    else:
+        latest = load_current(current, boot_id) if boot_id else None
+        live, source = (latest, 'collector') if latest is not None else (direct, 'UNAVAILABLE')
+    # Only current, validated labels. Keep compatibility fields permanently empty.
+    exported = {k:live[k] for k in ('state', 'boottime_ns', 'utc', 'presence', 'status', 'sim2',
+                                    'uicc', 'atr') if k in live}
+    return dict(live=exported, source=source, last_verified_identifier_read=None,
+                uicc_file_history=None, atr_history=None, physical_card_confirmation=None)
+
+
+def render(result):
+    live = result['live']
+    state = live['state']
+    if state == 'RUNTIME_ENDED':
+        print('RUNTIME_ENDED · Модем завершив роботу. Показано останні мітки цього запуску.')
+    elif state == 'LIFECYCLE_UNKNOWN':
+        print('LIFECYCLE_UNKNOWN · Тривалість роботи модема невідома.')
+    if state in LIVE_STATES:
+        for i, slot in enumerate((live, live['sim2']), 1):
+            presence = slot.get('presence') or {}
+            status = slot.get('status') or {}
+            print(f"SIM{i} · {status.get('card_status', 'UNAVAILABLE')} · "
+                  f"тип {presence.get('card_type', 'UNAVAILABLE')} · "
+                  f"мітка ідентифікатора {presence.get('identifier', 'UNAVAILABLE')} · "
+                  f"запит {status.get('query') or 'UNAVAILABLE'}")
+        print('Мітки драйвера не встановлюють відповідність фізичним слотам.')
+        for name, title in (('uicc', 'UICC'), ('atr', 'ATR')):
+            report = live.get(name) or {}
+            if 'result' in report:
+                print(f"SIM1 · {title} · {report['result']}")
+    elif state == 'NO_LIVE_MODEM':
+        print('NO_LIVE_MODEM · Активний модемний драйвер відсутній.')
+    elif state == 'NO_ENDPOINTS':
+        print('NO_ENDPOINTS · Файли стану карток ще недоступні.')
+    else:
+        print('UNAVAILABLE · Свіже показання недоступне.')
+    if result['source'] == 'collector':
+        print(f"Служба зчитала стан {live['utc']} (UTC).")
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Поточні мітки SIM з драйвера Samsung A22 5G')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--json', action='store_true', help='вивести показання у JSON')
+    group.add_argument('--collect', action='store_true', help=argparse.SUPPRESS)
+    options = parser.parse_args()
+    if options.collect:
+        collect()
+        return
+    result = public()
+    if options.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        render(result)
+
+
+if __name__ == '__main__':
+    main()
