@@ -2133,21 +2133,29 @@ class Modemd:
         token = getattr(self, 'bt_request', None) or getattr(self, 'bt_releasing', None)
         if not token:
             return
+        # An exiting owner may publish its final status immediately before exit.
+        exited = not self.voice or self.voice.poll() is not None
         try:
             value = Path(BT_STATUS).read_text().strip()
         except (OSError, UnicodeError):
             value = ''
-        if not self.voice or self.voice.poll() is not None:
-            value = token + ' reverted'
+        # Process exit alone does not confirm the PCM routes were removed.
+        if exited and value != token + ' reverted':
+            value = token + ' blocked'
         if value == token + ' active' and self.bt_request:
             self.update(ROOT, CA, BluetoothActive=V('b', True))
         elif (value in (token + ' reverted', token + ' blocked') or
-              time.monotonic() - self.bt_since > 11):
+              (self.bt_releasing and time.monotonic() - self.bt_since > 11)):
             if value == token + ' blocked' or (self.bt_releasing and value != token + ' reverted'):
                 self.update(ROOT, CA, BluetoothBlocked=V('b', True))
             self.bluetooth_clear()
             self.voice_ctl()
-        elif self.bt_releasing and self.bt_confirming != token:
+        else:
+            # Missing status cannot prove that the live voice owner released SCO.
+            if self.bt_request and time.monotonic() - self.bt_since > 11:
+                self.bluetooth_clear(wait=True)
+            if not self.bt_releasing or self.bt_confirming == token:
+                return
             # Both edges may occur before the voice owner's first control tick.
             # Ask that same owner for an explicit, generation-bound local ACK.
             self.bt_confirming = token
@@ -2212,8 +2220,12 @@ class Modemd:
             # Prepare speech before the waiting caller's final ACK, as on D13.
             talk = True
         if talk and not self.voice:
-            with open('/run/a22x-voice.txt', 'w') as out:
-                self.voice = subprocess.Popen([VOICE, 'run', 'earpiece'], stdout=out, stderr=subprocess.STDOUT)
+            # An unsolicited active list can arrive before the next status poll.
+            # Finish the old release before a new helper can acknowledge it.
+            self.bluetooth_poll()
+            if not PROPS[ROOT][CA]['BluetoothBlocked'].unpack():
+                with open('/run/a22x-voice.txt', 'w') as out:
+                    self.voice = subprocess.Popen([VOICE, 'run', 'earpiece'], stdout=out, stderr=subprocess.STDOUT)
         elif not talk and self.voice:
             proc, self.voice = self.voice, None
             # The Bluetooth worker also closes both PCMs and four crosspoints.

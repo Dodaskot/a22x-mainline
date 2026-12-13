@@ -13,6 +13,8 @@ python3 -IB check_offline.py
 python3 -IB test_bundle.py
 python3 -IB test_status.py
 python3 -IB test_call_owner.py
+python3 -IB test_bluetooth_release.py
+python3 -IB test_voice_restart.py
 /bin/sh -n firewall.sh
 /bin/sh -n ims-up.sh
 ```
@@ -69,3 +71,9 @@ Install the controller and the IMS service from the same revision. Stop the cont
 Each outgoing command carries a sequence number local to the current worker. Only the matching reply can request a circuit-switched call, and only before the worker sends an INVITE. If a pipe write fails after the command may have been accepted, the controller stops that worker. The attempt can fail. The user can place another call once the previous call has ended.
 
 The standalone tests exercise late replies, incoming calls that end during setup, hangup during a group transition and failed writes. They use synthetic events. Voice, network fallback and call waiting still require a handset test on this revision.
+
+## Releasing a Bluetooth call
+
+Switching calls requires confirmation from the voice process that owns the headset route. If it takes longer than 11 seconds to confirm a new route, the controller requests cancellation. A second 11-second timeout or a missing final confirmation on process exit blocks further switching for that group of calls. Audio may be unavailable until the group ends. A new process cannot supply the previous process's confirmation.
+
+The two headset tests model process exit, slow replies and a call becoming active before the next status check. Test a real headset with both circuit-switched calls and VoLTE on the target device before relying on call switching. Keep the previous controller for rollback using the inactive image procedure above.
