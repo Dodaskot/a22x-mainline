@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Starts the A22x modem and keeps it served. Run by a22x-modem.service.
+
+Order (the one every successful test run used): modem off -> saved PMIC rails -> shared memory -> CCB area -> rails and
+power on -> first handshake -> runtime module, which then serves the modem from a kernel thread.
+"""
+import ctypes
+import os
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+LIB = Path('/usr/local/lib/a22x-modem')
+OWNER = Path('/sys/bus/platform/devices/10209000.modem')
+DBG = Path('/sys/kernel/debug')
+POWER, PREP, FIRST = DBG / 'a22x_mt6315_restore', DBG / 'a22x_ccci_memory_prep', DBG / 'a22x_ccci_first_hs1'
+RUNTIME, STATE, STOP = DBG / 'a22x_ccci_runtime_probe', DBG / 'a22x_sms/state', DBG / 'a22x_sms/stop'
+KERNEL = ('7.2.0-a22x+', '#166 SMP PREEMPT Tue Dec  1 12:00:00 UTC 2026')   # the modules fit this kernel only
+ATTEMPTS = Path('/var/lib/a22x-modem/attempts')
+MODE8 = Path('/var/lib/a22x-modem/charging-mode-starts')
+# The modem cannot be started twice in one boot. When it stops after it had been working, the phone restarts by itself
+# (the modem comes back with it); not more than RECOVER_MAX times an hour, so that a fault cannot loop the phone.
+RECOVERIES = Path('/var/lib/a22x-modem/recoveries')
+RECOVER_MAX, RECOVER_DELAY = 3, 15
+STOPPING = Path('/run/a22x-modem-stopping')     # a deliberate stop (the service's ExecStop): no automatic restart
+OFF = {'held': '0', 'powered': '0', 'control': '0x8', 'isolation': '0x3'}
+ON = {'held': '1', 'powered': '1', 'control': '0xd', 'isolation': '0x0'}
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+def need(ok, why):
+    if not ok:
+        raise RuntimeError(why)
+
+
+def notify(text):
+    path = os.environ.get('NOTIFY_SOCKET')
+    if path:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect('\0' + path[1:] if path[0] == '@' else path)
+            s.send(text.encode())
+
+
+def tell_user(title, text):
+    """A desktop notification in the user's session (best effort)."""
+    try:
+        helper = Path(__file__).with_name('a22x-notify.py')
+        subprocess.run([sys.executable, '-I', str(helper), 'modem', title, text],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def shutting_down():
+    try:
+        r = subprocess.run(['systemctl', 'is-system-running'], capture_output=True, text=True, timeout=5)
+        return r.stdout.strip() == 'stopping'
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def recover(now=None):
+    """After a modem that had been working stopped: restart the phone, unless that happened too often lately."""
+    if STOPPING.exists() or shutting_down():
+        log('the modem was stopped on purpose: no automatic restart')
+        return False
+    now = time.time() if now is None else now
+    try:
+        times = [float(x) for x in RECOVERIES.read_text().split()]
+    except (OSError, ValueError):
+        times = []
+    times = [t for t in times if 0 <= now - t < 3600]
+    if len(times) >= RECOVER_MAX:
+        log('the modem stopped again: no automatic restart (%d in the last hour)' % len(times))
+        tell_user('Мобільний зв\'язок вимкнено', 'Модем зупинявся кілька разів за годину. Перезапустіть телефон вручну.')
+        return False
+    RECOVERIES.parent.mkdir(parents=True, exist_ok=True)
+    RECOVERIES.write_text(' '.join('%.0f' % t for t in times + [now]) + '\n')
+    os.sync()
+    log('restarting the phone in %d s: the modem comes back with it' % RECOVER_DELAY)
+    tell_user('Мобільний зв\'язок', 'Модем зупинився. Телефон перезапуститься за %d с і ввімкне його знову.' % RECOVER_DELAY)
+    time.sleep(RECOVER_DELAY)
+    subprocess.run(['systemctl', 'reboot', '--reboot-argument=normal', '--check-inhibitors=no'], check=False)
+    return True
+
+
+def early_retry():
+    """A start that failed early may be retried by a restart while fewer than three failed in a row."""
+    try:
+        n = int(ATTEMPTS.read_text().strip() or 0)
+    except (OSError, ValueError):
+        return False
+    if n >= 3:
+        log('three starts in a row failed: no automatic restart')
+        return False
+    return True
+
+
+def power_is(want):
+    got = dict(x.split('=', 1) for x in (OWNER / 'status').read_text().splitlines())
+    return all(got.get(k) == v for k, v in want.items())
+
+
+def park():
+    (OWNER / 'parked').write_text('1\n')
+    need(power_is(OFF), 'the modem did not power off')
+
+
+def insmod(name, *params):
+    r = subprocess.run(['insmod', str(LIB / name), *params], capture_output=True, text=True)
+    need(r.returncode == 0, 'module insertion failed (status %d)' % r.returncode)
+
+
+class Pair(ctypes.Structure):
+    _fields_ = ([(n, ctypes.c_int) for n in ('outcome', 'restore_attempted', 'unpark_attempted', 'restore_errno',
+                                             'edge_errno', 'unpark_errno')]
+                + [(n, ctypes.c_int64) for n in ('restore_count', 'unpark_count')]
+                + [(n, ctypes.c_uint64) for n in ('restore_begin', 'restore_end', 'edge_read_begin', 'edge_read_end',
+                                                  'flight0_end', 'unpark_begin', 'unpark_end', 'edge_len')]
+                + [('edge', ctypes.c_char * 8192)])
+
+
+def power_on():
+    """Restores the saved rails and powers the modem on within the same millisecond (c19_pair.so does the timing)."""
+    rows = dict(x.split('=', 1) for x in (POWER / 'status').read_text().splitlines() if '=' in x)
+    need(rows.get('phase') == 'defaults_saved_reboot_lifetime' and rows.get('epoch_count') == '0', 'saved rails')
+    saved = [int(rows['saved_' + n], 0) for n in ('buck4', 'buck1', 'vpu')]
+    need(all(0x30 <= x <= 0xbf for x in saved[:2]) and 1 <= saved[2] <= 0x7f, 'saved rail values')
+    lib = ctypes.CDLL(str(LIB / 'c19_pair.so'), use_errno=True)
+    f = lib.a22x_c19_pair
+    f.argtypes = [ctypes.c_int] * 3 + [ctypes.POINTER(ctypes.c_uint), ctypes.c_uint64, ctypes.POINTER(Pair)]
+    f.restype = ctypes.c_int
+    fds = [os.open(p, m | os.O_CLOEXEC | os.O_NOFOLLOW) for p, m in
+           ((POWER / 'control', os.O_WRONLY), (POWER / 'c18_edge', os.O_RDONLY), (OWNER / 'parked', os.O_WRONLY))]
+    cpus = os.sched_getaffinity(0)
+    try:
+        # A busy boot must not preempt this step: real-time priority on one of the fast cores.
+        try:
+            os.sched_setaffinity(0, {max(cpus)})
+            os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(60))
+        except OSError as e:
+            log('no real-time priority:', type(e).__name__)
+        r = Pair()
+        code = f(*fds, (ctypes.c_uint * 3)(*saved), time.monotonic_ns() + 5 * 10**9, ctypes.byref(r))
+    finally:
+        os.sched_setscheduler(0, os.SCHED_OTHER, os.sched_param(0))
+        os.sched_setaffinity(0, cpus)
+        for fd in fds:
+            os.close(fd)
+    if code == 5:
+        # The rails are restored, only the gap before power-on was longer than in stock Android (250 us). That gap was
+        # tested as a cause of an early modem crash and was not it: power on without it.
+        log('power-on was %d us late, going on' % ((time.monotonic_ns() - r.flight0_end) // 1000))
+        (OWNER / 'parked').write_text('0\n')
+        code = 8
+    need(code == 8, 'power-on sequence stopped at step %d' % code)
+    need(power_is(ON), 'the modem did not power on')
+    need('post_power_result=0 post_sram_mismatches=0' in (PREP / 'post_power').read_text(), 'modem memory check')
+
+
+def reader():
+    """The runtime module hands modem messages to exactly one reader, which must be there before it starts."""
+    path = RUNTIME / 'sipc-rx'
+    while True:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+            break
+        except FileNotFoundError:
+            time.sleep(0.002)
+    while True:
+        try:
+            if not os.read(fd, 4096):
+                return
+        except BlockingIOError:
+            time.sleep(0.02)
+
+
+def state():
+    try:
+        return {k: v for k, _, v in (w.partition('=') for w in STATE.read_text().split())}
+    except OSError:
+        return {}
+
+
+def start():
+    STOPPING.unlink(missing_ok=True)
+    u = os.uname()
+    need((u.release, u.version) == KERNEL, 'these modules are for another kernel')
+    mode = struct.unpack_from('<I', Path('/proc/device-tree/chosen/atag,boot').read_bytes(), 8)[0]
+    if mode == 8:
+        # Now and then the bootloader starts the phone in its charging mode, where the modem cannot be started. One
+        # ordinary restart cures it; never more than two in a row.
+        tries = int(MODE8.read_text() or 0) if MODE8.exists() else 0
+        if tries < 2:
+            MODE8.parent.mkdir(parents=True, exist_ok=True)
+            MODE8.write_text(str(tries + 1))
+            os.sync()
+            log('started in charging mode: restarting the phone')
+            subprocess.run(['systemctl', 'reboot', '--reboot-argument=normal', '--check-inhibitors=no'], check=False)
+            time.sleep(60)
+    need(mode == 0, 'the phone was not started normally (mode %d)' % mode)
+    if MODE8.exists():
+        MODE8.write_text('0')
+    loaded = {x.split()[0] for x in Path('/proc/modules').read_text().splitlines()}
+    need(not {x for x in loaded if x.startswith(('a22x_ccci', 'a22x_mt6315', 'a22x_ccb'))},
+         'the modem was already started in this boot')
+    ATTEMPTS.parent.mkdir(parents=True, exist_ok=True)
+    n = int(ATTEMPTS.read_text() or 0) if ATTEMPTS.exists() else 0
+    need(n < 3, 'three starts in a row failed; delete %s to try again' % ATTEMPTS)
+    ATTEMPTS.write_text(str(n + 1))
+    os.sync()
+    # A module whose last start did not end well is not tried again: the previous good one is.
+    runtime = 'runtime.ko' if n == 0 or not (LIB / 'runtime-good.ko').exists() else 'runtime-good.ko'
+    (LIB / runtime).read_bytes()                  # in the page cache before the modem waits for it
+    log('using', runtime)
+    log('starting the modem')
+    park()
+    insmod('power-restore.ko', 'run_test=1', 'allow_restore=1', 'c18_edge=1')
+    insmod('a22x_ccci_memory_prep.ko', 'run_test=1')
+    need('stage=prepared error=0' in (PREP / 'status').read_text(), 'shared memory')
+    insmod('cold-initializer.ko', 'run_test=1', 'allow_write=1', 'cold_first_boot=1')
+    subprocess.run(['rmmod', 'a22x_ccb_cold_init'], check=True)
+    power_on()
+    threading.Thread(target=reader, daemon=True).start()
+    insmod('a22x_ccci_first_hs1.ko', 'run_test=1', 'allow_restart=1')
+    need('stage=hs1 result=0' in (FIRST / 'status').read_text(), 'first handshake')
+    insmod(runtime, *(LIB / 'runtime.params').read_text().split())
+    end = time.monotonic() + 20
+    while 'fs' not in state() and time.monotonic() < end:
+        time.sleep(0.2)
+    need('fs' in state(), 'the modem did not boot')
+    log('the modem is running')
+
+
+def stop():
+    STOPPING.touch()
+    if STOP.exists():
+        STOP.write_text('Y')
+        end = time.monotonic() + 15
+        while state().get('finished') == '0' and time.monotonic() < end:
+            time.sleep(0.1)
+    if (OWNER / 'parked').read_text().strip() == '0':
+        park()
+    log('the modem is off')
+
+
+def main():
+    if sys.argv[1:] == ['stop']:
+        return stop()
+    try:
+        start()
+    except BaseException as e:
+        log('start failed:', type(e).__name__)
+        try:
+            park()
+        except Exception as e2:
+            log('park failed:', type(e2).__name__)
+        raise SystemExit(1)
+    notify('READY=1')
+    good = False
+    began = time.monotonic()
+    while True:
+        s = state()
+        if s.get('finished') != '0':
+            log('the modem stopped:', 'state available' if s else 'no state')
+            try:
+                park()
+            except Exception as e:
+                log('park failed:', type(e).__name__)
+            # A modem that had been working (90 s) comes back with a restart. One that stopped before that too, while
+            # fewer than three starts in a row failed: the next start takes the previous good module (runtime-good.ko),
+            # so that an early startup failure does not leave the phone without a connection.
+            # recover() limits automatic restarts to three per hour.
+            if good or early_retry():
+                recover()
+            raise SystemExit(1)
+        if not good and time.monotonic() - began > 90:
+            good = True
+            ATTEMPTS.write_text('0')
+        time.sleep(2)
+
+
+if __name__ == '__main__':
+    main()

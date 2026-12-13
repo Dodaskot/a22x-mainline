@@ -1,0 +1,55 @@
+# A22x Linux modem controller
+
+This is a development package for the SM-A226B on a matched ARM64 Linux image. It contains the controller, launcher, two interface helpers, three service definitions and an offline archive builder. The builder combines these files with the [SIM reader](../a22x-sim/), [voice and headset tools](../a22x-audio/), [messaging helpers](../a22x-messaging/) and a local [IMS build](../a22x-ims/) with a [data index](../a22x-data/). It never installs services or runs the modem.
+
+**Keep the output private.** It contains the generated local network profile. Keep the APK, data catalogues, image, subscription settings, logs, module builds and device resources outside the repository. The archive has 21 program and data files plus four service definitions. A fresh handset still needs the kernel, a qualified local module set, a compatible desktop and the local resources described below.
+
+## Check and build on a host
+
+Use Python 3.11 or later and run these commands from this directory. The supplied tests use temporary files, in-memory parser inputs and a synthetic executable header. They require no privileges, system bus, network or hardware.
+
+```sh
+python3 -IB check_offline.py
+python3 -IB test_bundle.py
+/bin/sh -n firewall.sh
+/bin/sh -n ims-up.sh
+```
+
+Choose a private working directory outside the checkout. Follow the [data build instructions](../a22x-data/README.md) to create the combined IMS directory there. Use the [audio build instructions](../a22x-audio/README.md) to build the bridge with the target sysroot. Review both builds in a clean checkout. Set `IMS_SHA` to the verified SHA-256 of the combined directory's **SHA256SUMS file** and `BRIDGE_SHA` to the verified SHA-256 of the resulting ARM64 executable. The hashes identify the reviewed inputs. They cannot establish where those inputs came from.
+
+```sh
+python3 -IB bundle.py --ims "$WORK/combined" --ims-sha256 "$IMS_SHA" \
+  --bridge ../a22x-audio/hfp/build/arm64/a22x-hfp-bridge --bridge-sha256 "$BRIDGE_SHA" \
+  "$WORK/a22x-userspace.tar"
+tar -tvf "$WORK/a22x-userspace.tar"
+sha256sum "$WORK/a22x-userspace.tar"
+```
+
+The builder compares the seven IMS modules with this checkout, validates the voice profile and data index, and checks the bridge digest, machine, file type and interpreter. It reads back every archive member and refuses to replace an existing output. Run it twice in different private directories and compare the resulting hashes. A bridge check cannot substitute for an audio test on the target.
+
+## Image requirements
+
+| Component | What the image must supply |
+| --- | --- |
+| Platform | A single matched kernel and modem owner, initial SRAM handling, platform driver, debugfs interface and boot mode. This launcher checks the exact build of kernel 166. A different kernel requires its own compatible module set and launcher qualification. |
+| Local resources | Under `/usr/local/lib/a22x-modem/` supply the matching private `power-restore.ko`, `a22x_ccci_memory_prep.ko`, `cold-initializer.ko`, `a22x_ccci_first_hs1.ko`, `runtime.ko`, `runtime.params` and `c19_pair.so`. Check any recovery module against the same kernel. Preserve device-specific calibration and persistent data. Never copy them from another phone. |
+| Services | systemd, a single system-bus owner of `org.freedesktop.ModemManager1`, a reviewed local bus policy for the approved desktop client and one session activation provider for `org.mobian_project.CallAudio`. A conflicting service or a missing policy blocks installation. |
+| Userspace | Python with PyGObject, GLib and Gio, the dependencies listed by the linked components, compatible system tools for module loading, a working resolver, iproute2, sysctl, POSIX shell and iptables with IPv6 and connection tracking. Reserve the A22X chains for this image. Review existing firewall and tethering rules. |
+| Desktop | A compatible Calls application and matching ModemManager provider, audio routing, notifications, a single SMS collector producing the expected inbox, Chatty and the existing user session. Multi-call features require a [qualified Calls pair](../gnome-calls-mm/bluetooth/). The controller checks the precise Debian provider path and digest. Verify both binaries on every other distribution. |
+| Local state | Preserve `/var/lib/a22x-modem/`, including launch counters, recovery state and registration marker, and `/var/lib/a22x-sms/`, including inbox and read messages. Review the existing `/etc/a22x/` configuration and its owner. No service counters, personal settings or bus policy ship in this tar. |
+
+## Installation and rollback on an inactive image
+
+1. Save a complete independent backup of the target image and boot pairing. Record the owner, mode, digest and prior existence of every destination, service enablement and the local policy and configuration. Verify a restore to a separate copy before changing the candidate. Keep a working recovery path. Never unpack the archive over an active phone.
+2. Check that the inactive image matches the requirements above and the application has no older `volte` subdirectory under `a22x-modem` shadowing the sibling directory. Check for alternative activation files or drop-ins, symbolic links, shared destinations and conflicting service owners. Stop on any mismatch. Use a clean staging directory and the image's package builder to import only the listed regular files. Retain the archive paths and modes. The voice worker and HFP bridge are executable, and the other programs are run through their interpreters. Parent directories belong to the image.
+3. Review the three system units under `etc/systemd/system` and the session activation file under `usr/share/dbus-1/services`. Use the matched image's existing service integration to enable the verified units. Check the systemd dependencies, runtime libraries and bus policy against the inactive image. Confirm the full installed inventory byte for byte before booting. The launcher can start hardware and request recovery reboots.
+4. Boot only a verified pair under one operator. Check the SIM and serving network, IPv4 and IPv6, the registration grant and renewal, incoming and outgoing speech, incoming calls and messages from suspend, two-way SMS and 2G fallback. Use only your own test lines. Qualify changes to the kernel modules separately, including the no-call command test. Recheck the established handset features before treating this as a daily phone.
+5. On a mismatch, keep sanitized failure evidence and return to the verified image and matching boot pair. Restore all original files and service states, remove newly introduced files only when their digests match the recorded candidate, and verify the restored inventory. Preserve current subscriber data, message history and recovery counters. Never clear a registration marker merely to allow a restart.
+
+## Configuration boundaries
+
+* The SIM home network selects data settings. Inspect any manual APN override before a SIM change. The optional `A22X_OPERATOR` label is for display only. DNS64 resolvers, when applicable, belong to the local image. IMS proxy addresses come from the network and the IMS alias.
+* The existing `/etc/a22x/volte` switch controls IMS use. Keep one IMS process. Confirm a fresh registration and a valid response to withdrawal independently of the local marker.
+* The controls `A22X_CS_MULTI=1` and `A22X_IMS_MULTI=1` require matched desktop support. `A22X_EVENT_RX=v1` and `A22X_SIM2_READONLY=v2` require the corresponding driver interfaces. SIM2 observation provides no calling or messaging service on that slot.
+* There is no built-in national channel table. Broadcast pages can be received without a new configuration request. A change to the modem's list requires `A22X_CB_PROFILE=local-v1` and a current locally approved document. A missing or ambiguous choice leaves the list untouched. No policy issuer is included. This build has no field confirmation of alert delivery or compliance with local channel rules.
+* Bluetooth call audio, supplementary services, call waiting and network-specific features still require live qualification. The archive excludes the desktop application, distribution policy, local modem resources and an MMS data transport.

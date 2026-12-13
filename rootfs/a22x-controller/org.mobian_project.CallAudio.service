@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.mobian_project.CallAudio
+Exec=/usr/bin/python3 /usr/local/lib/a22x-modem/a22x-callaudio

@@ -116,6 +116,12 @@ user-initiated supplementary services. These additions have passed offline
 tests. They need a compatible controller and an updated Calls provider.
 The older provider may reject a waiting call before it appears on screen.
 
+The [controller and archive builder](rootfs/a22x-controller/) combine the
+userspace components and services for a matched development image. The
+private archive requires local IMS and data inputs. A complete installation
+also needs the kernel, device-specific resources, a compatible desktop and
+a verified rollback. The integrated package has passed offline checks only.
+
 The [mobile data builder](rootfs/a22x-data/) combines local APN catalogues
 with the IMS profile. It leaves ambiguous networks unresolved. Keep stock
 inputs and generated profiles outside the repository. Test the chosen APN

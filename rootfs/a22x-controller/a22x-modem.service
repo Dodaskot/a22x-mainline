@@ -1,0 +1,14 @@
+[Unit]
+Description=A22x modem
+After=local-fs.target systemd-modules-load.service a22x-sram.service
+ConditionPathExists=/usr/local/lib/a22x-modem/runtime.ko
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/python3 -u /usr/local/lib/a22x-modem/a22x-modem
+ExecStop=/usr/bin/python3 -u /usr/local/lib/a22x-modem/a22x-modem stop
+TimeoutStartSec=120
+TimeoutStopSec=30
+Restart=no
+[Install]
+WantedBy=multi-user.target
