@@ -2393,10 +2393,21 @@ class Service:
             self.ims.stop_refresh()
         # TS 24.229 §5.1.1.6.1. Keep the sole reg-event dialog available
         # while withdrawing our only binding. Its final NOTIFY may arrive first.
-        if self.marker.current and self.ims:
+        since, grant = elapsed(), self.marker.current
+        outcome = 'no-current'
+        if grant and self.ims:
             removed = False
+            outcome = 'check-failed'
             try:
-                removed = on_lte() and self.same_session() and self.ims.deregister()
+                if not on_lte():
+                    outcome = 'offline'
+                elif not (self.same_session()):
+                    outcome = 'changed'
+                else:
+                    outcome = 'unconfirmed'
+                    removed = self.ims.deregister()
+                    if removed is True:
+                        outcome = 'reported'
             except Exception as e:
                 log('deregister:', type(e).__name__)
             try:
@@ -2410,8 +2421,10 @@ class Service:
                 self.ims.reg_handler = None
         self.close_ims(self.ims)
         self.ims = None
+        cp = 'unconfirmed'
         try:
-            co.modem('1608', '000000000602')
+            if co.modem('1608', '000000000602') is True:
+                cp = 'accepted'
             if why == 'stopped':
                 co.modem('1611', '02', 5)
         except Exception as e:
@@ -2420,6 +2433,15 @@ class Service:
         self.retry_at = elapsed() + RETRY[min(self.fails - 1, len(RETRY) - 1)]
         pending = self.marker.prior or self.marker.current or os.path.exists(MARK)
         log('unregistered:', why, 'marker pending' if pending else 'clear')
+        # One bounded, non-identifying observation. Local release, CP response
+        # and a successful REGISTER withdrawal are independent facts.
+        end = elapsed()
+        lease = ('none' if not grant else 'unknown' if math.isinf(grant) else
+                 'expired' if grant <= since else 'elapsed' if grant <= end else 'live')
+        reason = why if why in ('stopped', 'error', 'no-registration', 'registration-expired',
+                                'refresh-failed', 'session-lost', 'session-changed') else 'other'
+        idle_observation('IMS cleanup v1', int(since * 1000), int(end * 1000),
+                         reason, outcome, lease, cp, 'pending' if pending else 'clear')
 
     def deregister(self):
         self.ussi.reset(withdraw=True)

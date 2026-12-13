@@ -891,12 +891,25 @@ def _peer_profile(own, count, peer, grant):
     return kind, 'shorter' if seconds < grant else 'equal' if seconds == grant else 'longer'
 
 
+def _withdrawal_head(message):
+    # A missing or ambiguous field is not evidence that our binding is gone.
+    head, end, _ = message.partition('\r\n\r\n')
+    if not end:
+        raise ValueError('incomplete withdrawal response')
+    head = re.sub(r'\r\n[ \t]+', ' ', head)
+    return re.sub(r'(?im)^(Contact|m|Expires|Call-ID|i|CSeq|Via|v)[ \t]+:', r'\1:', head)
+
+
 def binding_lifetime(response, contact, requested, observe=None):
     """Read our own binding's expiry from the registrar's list of current bindings."""
     own = _contact_endpoint(contact.partition('<')[2].partition('>')[0])
     if own is None:
         raise ValueError('invalid local registration Contact')
     head = re.sub(r'\r\n[ \t]+', ' ', response.partition('\r\n\r\n')[0])
+    if requested == 0:
+        head = _withdrawal_head(response)
+        if len(headers(head, 'Expires')) > 1:
+            raise ValueError('ambiguous withdrawal expiry')
     default = header(head, 'Expires')
     durations = []
     own_params = ''
@@ -905,13 +918,23 @@ def binding_lifetime(response, contact, requested, observe=None):
     for field in headers(head, 'Contact') + headers(head, 'm'):
         # Commas and semicolons inside a quoted label or feature value are data.
         unquoted = re.sub(r'"(?:\\.|[^"\\])*"', '""', field)
-        for item in re.findall(r'(?:<[^>]*>|[^,<])+', unquoted):
+        entries = re.findall(r'(?:<[^>]*>|[^,<])+', unquoted)
+        if requested == 0 and (not entries or ','.join(entries) != unquoted):
+            raise ValueError('incomplete withdrawal Contact list')
+        for item in entries:
+            # A missing comma must not hide a second (possibly local) binding.
+            if requested == 0 and (item.count('<') > 1 or item.count('>') > 1 or
+                                   len(re.findall(r'(?:^|[< \t])sips?:', item, re.I)) > 1):
+                raise ValueError('ambiguous withdrawal Contact item')
             if '<' in item:
                 uri, _, params = item.partition('<')[2].partition('>')
             else:
                 uri, _, params = item.partition(';')
             endpoint = re.split(r'[;?]', uri.strip(), maxsplit=1)
             parsed = _contact_endpoint(endpoint[0])
+            if requested == 0 and parsed is None and not re.fullmatch(
+                    r'sips?:[^@,<>\s]+@[a-z0-9.-]+(?::[0-9]{1,5})?', endpoint[0], re.I):
+                raise ValueError('unresolved withdrawal Contact')
             if parsed != own:
                 others += 1
                 if observe and others == 1:
@@ -922,12 +945,11 @@ def binding_lifetime(response, contact, requested, observe=None):
                 # address and port is ambiguous, including during removal.
                 raise ValueError('local registration URI parameters unconfirmed')
             own_params = params
-            expires = default
-            for param in params.split(';'):
-                key, _, value = param.partition('=')
-                if key.strip().lower() == 'expires':
-                    expires = value.strip()
-                    break
+            lifetimes = [part.partition('=')[2].strip() for part in params.split(';')
+                         if part.partition('=')[0].strip().lower() == 'expires']
+            if requested == 0 and len(lifetimes) > 1:
+                raise ValueError('ambiguous local withdrawal expiry')
+            expires = lifetimes[0] if lifetimes else default
             if not re.fullmatch(r'[0-9]+', expires):
                 raise ValueError('registration Contact expiry missing or invalid')
             durations.append(int(expires))
@@ -965,6 +987,16 @@ def status(text):
 def matches_response(request_text, response):
     if status(response) < 200:
         return False
+    if request_text.startswith('REGISTER ') and header(request_text, 'Expires') == '0':
+        try:
+            response = _withdrawal_head(response)
+        except ValueError:
+            return False
+        vias = headers(response, 'Via') + headers(response, 'v')
+        if (len(headers(response, 'Call-ID') + headers(response, 'i')) != 1
+                or len(headers(response, 'CSeq')) != 1 or len(vias) != 1 or ',' in vias[0]
+                or len(re.findall(r'(?:^|;)[ \t]*branch[ \t]*=', vias[0], re.I)) != 1):
+            return False
     def branch(message):
         via = header(message, 'Via') or header(message, 'v')
         match = re.search(r'(?:^|;)[ \t]*branch=([^;, \t]+)', via.split(',', 1)[0], re.I)

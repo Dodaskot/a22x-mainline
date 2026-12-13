@@ -12,6 +12,14 @@ The driver supplies three IPv6 fields in the IMS interface alias. The link-local
 
 If a user hangs up before an outgoing INVITE completes, the service releases the local call and briefly tracks its transaction. On the same usable session a matching late 200 response gets an ACK and a BYE. A retransmission for that dialog gets the same ACK without a second BYE. These paths have only been exercised with synthetic peers. They still need a live network check with the matching controller.
 
+## Registration withdrawal
+
+When the service stops with a current registration, it checks that LTE and the selected IMS session are still available. A matching final REGISTER response must also support removal of this handset's contact. A list containing only other contacts, or an explicit zero lifetime for this one, can confirm withdrawal. A positive local lifetime, conflicting transaction headers or an ambiguous contact list leave withdrawal unconfirmed.
+
+The `IMS cleanup v1` event reports start and end times in milliseconds since boot, the reason, the registration result, the grant lifetime state, the modem response and the remaining local marker. The value `reported` describes the result of the REGISTER exchange. The separate modem field describes the local state change. A marker can remain pending after a successful response if an earlier registration has an unknown lifetime. A cleared marker alone can also mean that a known lifetime expired.
+
+The withdrawal tests use an in-memory reply queue and temporary marker files. They cover mismatched replies, other contacts on the same account, missing separators and a change of proxy. The tests establish local behavior only. Confirmation by a live registrar and independent verification of its remaining contacts are still pending.
+
 ## Reproduce the offline tests
 
 Use Linux with CPython 3.11 or newer. From this directory run
@@ -31,7 +39,7 @@ Use your own copy of Samsung's SM-A226B A226BXXSBDZC3 `imsservice.apk` and the A
 | Input APK | `52f5f4b2bc28b624319d46b8ef59da2486b0e9a179a824b3586beaa8d87c98b7` |
 | Tested dexdump | `ef273cb9e5a01ccbba046ea7c80d73203f0c908d2779b4c58e21091753c86049` |
 | Local media-stock.json without a data index | `ff019c555c50edb67d4acf11715ba39aa03aea82f0d64c3f84e94095eb9a4102` |
-| Expected SHA256SUMS file without a data index | `dfb781590aff71ac85cd2e4a90bcc2f2fe440dc813aadd0350535173803fe869` |
+| Expected SHA256SUMS file without a data index | `f4d5c54cc633e8f7c23b72ec1a824f6f33f8a4194029d67ef6e5e84d5e5ae8fc` |
 
 The expected manifest digest above was recalculated from the seven current module digests and the reference profile digest. The offline check uses a temporary synthetic profile, so its manifest differs.
 
