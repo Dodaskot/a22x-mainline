@@ -1266,6 +1266,7 @@ class Modemd:
         self.apn_written, self.apn_at = None, -1e9      # the last line given to the module's apn file, and when
         self.home, self.imsi_seq, self.imsi_at = None, None, -1e9    # the SIM's home network, from its IMSI (D5)
         self.imsi_received = False
+        self.imsi_high = 0  # Highest SEC sequence seen, even without a pending identity request
         self.ussi_cookie, self.ussi_mode = None, None
         self.ussi_probe, self.ussi_selected = None, False
         self.ussi_id, self.ussi_until = None, None
@@ -3792,17 +3793,25 @@ class Modemd:
             self.cb_seen.clear()
             self.apn_written, self.apn_at = None, -1e9
             self.update(SIM, I + '.Sim', Imsi=V('s', ''), OperatorIdentifier=V('s', ''), OperatorName=V('s', ''))
-        if self.imsi_received or self.sim_lock() != 1:
+        if self.imsi_received:
             return
-        ready = state == 'READY'
-        if not ready:
+        if state != 'READY' or self.sim_lock() != 1:
+            self.imsi_seq, self.imsi_at = None, -1e9
             return
         if self.imsi_seq is not None:
             try:
-                for r in (r.split() for r in _read_text(SEC).split('\n') if r.strip()):
-                    if (len(r) > 4 and r[0].isdigit() and int(r[0]) > self.imsi_seq and r[2] == 'ipc0'
-                            and r[3] in ('0a02/2', '0a02/3')):
-                        imsi = imsi_answer(bytes.fromhex(r[4]))
+                rows = _new_events(SEC, 0, boundary=True)
+                if (rows[-1][0] if rows else 0) < self.imsi_high:
+                    self.imsi_seq = None
+                for seq, r, data in rows:
+                    if seq <= self.imsi_high:
+                        continue
+                    if seq != self.imsi_high + 1:
+                        self.imsi_seq, self.imsi_high = None, rows[-1][0]
+                        break
+                    self.imsi_high = seq
+                    if r[2] == 'ipc0' and r[3] in ('0a02/2', '0a02/3'):
+                        imsi = imsi_answer(data)
                         if imsi:
                             self.home = home_plmn(imsi)
                             self.imsi_received = True
@@ -3813,12 +3822,14 @@ class Modemd:
                 pass
         if time.monotonic() - self.imsi_at < 30:
             return
+        self.imsi_seq = None
         try:
-            try:      # the newest message now (without moving the USSD reader's place)
-                self.imsi_seq = max([int(r.split()[0]) for r in _read_text(SEC).split('\n') if r.strip()] or [0])
-            except (OSError, ValueError, IndexError):
-                self.imsi_seq = 0
+            floor = self._sec_head()  # Read only. Do not advance the other SEC consumers.
+            if floor < self.imsi_high:
+                return
+            self.imsi_high = floor
             self.command('raw 0a0202')
+            self.imsi_seq = floor
             self.imsi_at = time.monotonic()
         except (OSError, RuntimeError):
             pass

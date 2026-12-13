@@ -15,6 +15,7 @@ python3 -IB test_status.py
 python3 -IB test_call_owner.py
 python3 -IB test_bluetooth_release.py
 python3 -IB test_voice_restart.py
+python3 -IB test_sim_history.py
 /bin/sh -n firewall.sh
 /bin/sh -n ims-up.sh
 ```
@@ -77,3 +78,9 @@ The standalone tests exercise late replies, incoming calls that end during setup
 Switching calls requires confirmation from the voice process that owns the headset route. If it takes longer than 11 seconds to confirm a new route, the controller requests cancellation. A second 11-second timeout or a missing final confirmation on process exit blocks further switching for that group of calls. Audio may be unavailable until the group ends. A new process cannot supply the previous process's confirmation.
 
 The two headset tests model process exit, slow replies and a call becoming active before the next status check. Test a real headset with both circuit-switched calls and VoLTE on the target device before relying on call switching. Keep the previous controller for rollback using the inactive image procedure above.
+
+## Reading the home network after card insertion
+
+Before requesting the card identity, the controller reads the last complete record from the shared event history. Only a successful command write opens a request. A lost event, an invalid boundary or a change in card readiness can delay discovery. A missing reply is retried after 30 seconds.
+
+This check preserves the other readers' cursors. It cannot identify a previous card's late reply that arrives during a newer request. An undetected card change and selection of the first data profile in the kernel still require a handset test.
