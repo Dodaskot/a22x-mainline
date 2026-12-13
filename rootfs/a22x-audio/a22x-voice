@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""Call audio of the A22x: turns the modem's speech engine and the sound path on and off.
+
+    a22x-voice run [earpiece|speaker]     sound on until stopped
+    a22x-voice off
+
+The speech messages follow the protocol description in Serlk's t2-speechd for the Unihertz Titan 2
+(https://github.com/Serlk/titan2-tools, GPL-2.0-or-later). Run as root.
+"""
+import os
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+D = '/sys/kernel/debug/a22x_sms/'
+CARD = 'mt6833mt6359'
+SPEECH_ON, SPEECH_OFF, DL_GAIN, UL_GAIN, UL_MUTE = 0x2F20, 0x2F21, 0x2F00, 0x2F01, 0x2F02
+DL_MUTE, SPEECH_ROUTING = 0x2F03, 0x2F2B
+ANSWERS = {0xAFA0: 0x2FA0, 0xAF78: 0x2F78, 0xAF90: 0x2F90, 0xAFB5: 0x2FB5}
+RATES = {8000: 0, 16000: 1, 32000: 2, 48000: 3}
+OUT = {
+    'earpiece': [('RCV Mux', 'Voice Playback'), ('Handset Volume', '12')],
+    'speaker': [('LOL Mux', 'Playback_L_DAC'), ('Lineout Volume', '0,0'), ('Speaker Switch', 'on')],
+    # wired headphones: the codec's headphone path, as the system's UCM profile (HiFi "Headphones") sets it
+    'headset': [('HP Mux', 'Audio Playback'), ('Headset Volume', '10,10'), ('Headphone Switch', 'on')],
+}
+# the headset's microphone instead of the phone's left one (UCM "Headset"); the right input stays on the phone
+MIC_HEADSET = [('PGA_L_Mux', 'AIN1'), ('ADC_L_Mux', 'Left Preamplifier'), ('Headset Mic Switch', 'on')]
+MIC_PHONE = [('PGA_L_Mux', 'AIN0'), ('ADC_L_Mux', 'Left Preamplifier'), ('Headset Mic Switch', 'off')]
+MIC = [('ADDA_UL_Mux', 'MTKAIF'), ('UL_SRC_MUX', 'AMIC'), ('MISO0_MUX', 'UL1_CH1'), ('MISO1_MUX', 'UL1_CH2'),
+       ('PGA_L_Mux', 'AIN0'), ('ADC_L_Mux', 'Left Preamplifier'), ('PGA_R_Mux', 'AIN3'),
+       ('ADC_R_Mux', 'Right Preamplifier'), ('PGA1 Volume', '3'), ('PGA2 Volume', '3'),
+       ('ADDA_DL_CH1 DL1_CH1', 'on'), ('ADDA_DL_CH2 DL1_CH2', 'on'), ('DAC In Mux', 'Normal Path'),
+       ('UL1_CH1 ADDA_UL_CH1', 'on'), ('UL1_CH2 ADDA_UL_CH2', 'on')]
+OUT_OFF = [('RCV Mux', 'Open'), ('Speaker Switch', 'off'), ('LOL Mux', 'Open'), ('HP Mux', 'Open')]
+OFF = [('RCV Mux', 'Open'), ('Speaker Switch', 'off'), ('LOL Mux', 'Open'), ('ADC_L_Mux', 'Idle'), ('ADC_R_Mux', 'Idle'),
+       ('PGA_L_Mux', 'None'), ('PGA_R_Mux', 'None')]
+STREAMS = {'out': ['aplay', '-q', '-D', 'hw:%s,0' % CARD, '-f', 'S16_LE', '-r', '48000', '-c', '2', '-t', 'raw',
+                   '/dev/zero'],
+           'in': ['arecord', '-q', '-D', 'hw:%s,3' % CARD, '-f', 'S16_LE', '-r', '48000', '-c', '2', '-t', 'raw',
+                  '/dev/null']}
+streams = {}
+last = 0
+# "ringback" in this file: the local ringing tone plays in the call's sound path (a VoLTE call waiting for an answer;
+# the modem's media starts only with the answer). 425 Hz, 1 s on, 4 s off, quietly.
+TONE = '/run/a22x-voice-tone'
+TONE_HZ, TONE_ON, TONE_PERIOD, TONE_LEVEL = 425.0, 1.0, 5.0, 0.12
+tone = {'proc': None, 'thread': None, 'at': -10.0, 'pcm': None}
+# The call's output and microphone as a22x-modemd wants them ("route=earpiece|speaker", "mute=0|1"); missing = earpiece,
+# microphone on. The switch follows Serlk's t2-speechd (Titan 2): DL and UL muted, output switched, the speech info sent
+# again as 0x2F2B with the mute bits, DL unmuted, UL back to the user's choice.
+CTL = '/run/a22x-voice-ctl'
+cur = {'route': None, 'mute': 0, 'rate': 48000, 'mic': 'phone'}
+jack_seen = {'at': -10.0, 'hp': False, 'mic': False}
+
+
+def jack(now=None):
+    """Wired headphones and their microphone plugged in (the codec's jack controls), read at most every 0.5 s."""
+    now = time.monotonic() if now is None else now
+    if now - jack_seen['at'] >= 0.5:
+        jack_seen['at'] = now
+        for key, name in (('hp', 'Headphone Jack'), ('mic', 'Headset Mic Jack')):
+            r = subprocess.run(['amixer', '-c', CARD, 'cget', 'iface=CARD,name=%s' % name], capture_output=True, text=True)
+            jack_seen[key] = any(l.strip() in (': values=on', ': values=1') for l in r.stdout.splitlines())
+    return jack_seen['hp'], jack_seen['mic']
+
+
+def ringback_pcm(rate=48000):
+    """One period of the ringing tone as 48 kHz stereo S16_LE: TONE_ON s of TONE_HZ, then silence."""
+    import math
+    on, total = int(rate * TONE_ON), int(rate * TONE_PERIOD)
+    a, w = int(32767 * TONE_LEVEL), 2 * math.pi * TONE_HZ / rate
+    fade = int(rate * 0.005)                                     # 5 ms edges: no clicks
+    frames = bytearray()
+    for i in range(on):
+        g = min(1.0, i / fade, (on - 1 - i) / fade)
+        v = int(a * g * math.sin(w * i))
+        frames += struct.pack('<hh', v, v)
+    return bytes(frames) + bytes(4 * (total - on))
+
+
+def tone_wanted():
+    try:
+        return open(TONE).read().strip() == 'ringback'
+    except OSError:
+        return False
+
+
+def tone_step():
+    """Follows the tone file: the silent output stream is swapped for the tone and back."""
+    import threading
+    want, proc = tone_wanted(), tone['proc']
+    if want and (proc is None or proc.poll() is not None) and time.monotonic() - tone['at'] >= 2.0:
+        tone['at'] = time.monotonic()                            # a failing player is not restarted in a loop
+        old = streams.get('out')
+        if old is not None and old is not proc and old.poll() is None:
+            old.terminate()
+            old.wait()
+        c = STREAMS['out'][:-1] + ['-']
+        proc = subprocess.Popen(c, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        data = tone['pcm'] = tone['pcm'] or ringback_pcm()
+
+        def feed():
+            try:
+                while proc.poll() is None:
+                    proc.stdin.write(data)
+            except (OSError, ValueError):
+                pass
+        tone['proc'], tone['thread'] = proc, threading.Thread(target=feed, daemon=True)
+        tone['thread'].start()
+        streams['out'] = proc
+        log('ringing tone on')
+    elif not want and proc is not None:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait()
+        tone['proc'] = tone['thread'] = None
+        keep_streams()                                           # the silent stream again at once (the tone's is over)
+        log('ringing tone off')
+
+
+def log(*a):
+    print('%.3f' % time.monotonic(), *a, flush=True)
+
+
+def put(name, value):
+    with open(D + name, 'w') as f:
+        f.write(value)
+
+
+def mixer(rows):
+    for name, value in rows:
+        r = subprocess.run(['amixer', '-q', '-c', CARD, 'cset', "name='%s'" % name, value], capture_output=True, text=True)
+        if r.returncode:
+            log('mixer:', name, r.returncode)
+
+
+def send(packet):
+    for _ in range(50):
+        # the module takes one message at a time: "try again" while the previous one is on its way
+        fd = os.open(D + 'aud', os.O_WRONLY)
+        try:
+            os.write(fd, packet)
+            return
+        except BlockingIOError:
+            time.sleep(0.01)
+        finally:
+            os.close(fd)
+    log('the modem does not take messages')
+
+
+def mailbox(ident, p16=0, p32=0):
+    send(struct.pack('<IHHII', 0xFFFFFFFF, p16 & 0xFFFF, ident, 5, p32))
+    log('-> %04x %d' % (ident, p16))
+
+
+def speech_info(rate, mute_bits=0):
+    b = bytearray(0x80)
+    b[2] = RATES[rate]
+    b[0x11] = mute_bits
+    struct.pack_into('<H', b, 0x12, 3)
+    struct.pack_into('<12H', b, 0x1C, 0, 0xDABD, 0x7918, 0x2A00, 0x8001, *[0] * 7)
+    b[0x54] = 1
+    return bytes(b)
+
+
+def send_info(ident, rate, mute_bits=0):
+    b = speech_info(rate, mute_bits)
+    n = len(b)
+    send(struct.pack('<IIIHHHHH', 0, n + 22, 5, n + 6, ident, 0xA2A2, 0x19, n) + b)
+
+
+def speech_on(rate):
+    send_info(SPEECH_ON, rate)
+    log('-> speech on, %d Hz' % rate)
+
+
+bt = None
+BT_ENTRY_NS = time.monotonic_ns()
+
+
+def ctl_wanted():
+    want = {'route': None, 'mute': 0}
+    try:
+        with open(CTL) as controls:
+            lines = controls.read(512).splitlines()
+        for line in lines:
+            k, _, v = line.strip().partition('=')
+            if k == 'route' and v in (*OUT, 'bluetooth'):
+                want['route'] = v
+            elif (k == 'bt' and v.isascii() and v.isdigit() and 0 < len(v) <= 20 and
+                  BT_ENTRY_NS <= int(v) <= time.monotonic_ns()):
+                want['bt'] = v
+            elif (k == 'bt_release' and v.isascii() and v.isdigit() and 0 < len(v) <= 20 and
+                  0 < int(v) <= time.monotonic_ns()):
+                want['bt_release'] = v
+            elif k == 'mute' and v in ('0', '1'):
+                want['mute'] = int(v)
+    except OSError:
+        pass
+    return want
+
+
+def ctl_step(device):
+    """Follows the control file and the headphone jack during a call: the speaker when asked for, else wired
+    headphones when they are plugged in, else the earpiece; output switched like t2-speechd does, microphone of the
+    headset when it has one; microphone muted or not."""
+    global bt
+    want = ctl_wanted()
+    hp, hp_mic = jack()
+    local = 'speaker' if want['route'] == 'speaker' else 'headset' if hp else 'earpiece'
+    release = want.get('bt_release') if want['route'] in OUT and not want.get('bt') else None
+    if bt is None and (release or (want.get('bt') and want['route'] == 'bluetooth')):
+        try:
+            from d16_route import Switch
+            bt = Switch(globals())
+        except ImportError:
+            log('Bluetooth route helper unavailable')
+    if bt is not None and bt.step(want, local, 'headset' if local == 'headset' and hp_mic else 'phone'):
+        return
+    if want['route'] == 'bluetooth':
+        want['route'] = local
+    route = 'speaker' if want['route'] == 'speaker' else 'headset' if hp else (want['route'] or device)
+    mic = 'headset' if route == 'headset' and hp_mic else 'phone'
+    if cur['route'] is None:
+        cur['route'] = device
+    if route != cur['route'] or mic != cur['mic']:
+        mailbox(DL_MUTE, 1)
+        wait(DL_MUTE | 0x8000, 0.5)
+        mailbox(UL_MUTE, 1)
+        wait(UL_MUTE | 0x8000, 0.5)
+        mixer(OUT_OFF + OUT[route] + (MIC_HEADSET if mic == 'headset' else MIC_PHONE))
+        send_info(SPEECH_ROUTING, cur['rate'], 0x03)
+        log('-> routing, %s' % route)
+        wait(SPEECH_ROUTING | 0x8000, 1.0)
+        mailbox(DL_MUTE, 0)
+        wait(DL_MUTE | 0x8000, 0.5)
+        mailbox(UL_MUTE, want['mute'])
+        wait(UL_MUTE | 0x8000, 0.5)
+        cur['route'], cur['mute'], cur['mic'] = route, want['mute'], mic
+    elif want['mute'] != cur['mute']:
+        mailbox(UL_MUTE, want['mute'])
+        wait(UL_MUTE | 0x8000, 0.5)
+        cur['mute'] = want['mute']
+    # step() returns above while a link is owned or teardown is blocked.
+    # A cancellation the owner never observed can now be acknowledged.
+    if release and bt is not None and not bt.exclusive and bt.generation != release:
+        bt.generation = release
+        bt.publish('reverted')
+
+
+def receive():
+    """Answers the modem's requests; returns the message numbers seen."""
+    global last
+    seen = []
+    for line in open(D + 'aud').read().splitlines()[1:]:
+        seq, _, data = line.split()
+        if int(seq) <= last:
+            continue
+        last = int(seq)
+        p = bytes.fromhex(data)
+        ident = struct.unpack_from('<H', p, 6 if p[:4] == b'\xff\xff\xff\xff' else 14)[0]
+        log('<- %04x' % ident)
+        seen.append(ident)
+        if ident in ANSWERS:
+            mailbox(ANSWERS[ident])
+    return seen
+
+
+def wait(ident, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if ident in receive():
+            return True
+        time.sleep(0.02)
+    log('no answer %04x' % ident)
+    return False
+
+
+def keep_streams():
+    """Silent streams keep the codec and its interface powered while the modem talks to it directly. While another
+    program (the ringtone) still has the sound device, they are tried again."""
+    for name, c in STREAMS.items():
+        old = streams.get(name)
+        if old is None or old.poll() is not None:
+            streams[name] = subprocess.Popen(c, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def on(device, rate=48000):
+    cur['rate'] = rate
+    put('aud-on', 'Y')
+    time.sleep(0.1)
+    receive()
+    mixer(OFF + MIC + OUT[device])
+    keep_streams()
+    time.sleep(0.3)
+    keep_streams()
+    put('aud-route', '1')
+    speech_on(rate)
+    wait(SPEECH_ON | 0x8000, 1.0)
+    mailbox(DL_GAIN, -10)
+    mailbox(UL_GAIN, 23 * 4)
+    mailbox(UL_MUTE, 0)
+    wait(UL_MUTE | 0x8000, 0.5)
+
+
+def off():
+    if bt is not None:
+        bt.shutdown()
+    mailbox(SPEECH_OFF)
+    wait(SPEECH_OFF | 0x8000, 1.0)
+    put('aud-route', '0')
+    for s in streams.values():
+        s.terminate()
+    mixer(OFF)
+
+
+def main():
+    what = sys.argv[1] if len(sys.argv) > 1 else 'run'
+    device = sys.argv[2] if len(sys.argv) > 2 else 'earpiece'
+    if what not in ('run', 'off') or device not in ('earpiece', 'speaker'):
+        raise SystemExit(2)
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    if what == 'off':
+        return off()
+    try:
+        on(device)
+        n = 0
+        while True:
+            receive()
+            if bt is None or not bt.exclusive:
+                tone_step()
+            ctl_step(device)
+            n += 1
+            if n % 10 == 0:
+                keep_streams()
+            if n in (20, 60, 120) and (bt is None or not bt.exclusive):
+                mixer(MIC + OUT[cur['route'] or device] + (MIC_HEADSET if cur['mic'] == 'headset' else []))   # the ringtone's program may have switched the outputs
+                put('aud-route', '1')
+            time.sleep(0.05)
+    finally:
+        off()
+
+
+if __name__ == '__main__':
+    main()

@@ -126,6 +126,12 @@ desktop notifications and MMS profile selection. They recognize incoming
 WAP Push messages. Sending and receiving pictures in Chatty still needs
 an independent MMS data connection and an end-to-end test.
 
+The [call audio sources](rootfs/a22x-audio/) include the handset worker,
+session adapter and an experimental Bluetooth HFP bridge. The bridge builds
+for ARM64 and has been tested with virtual audio. Handset use requires
+the PCM 2 kernel change, a compatible controller and a headset selector.
+Two-way audio with a physical Bluetooth headset remains unverified.
+
 Remaining work includes general NV persistence, a reproducible full
 installation, extended reliability testing and an overnight standby
 measurement with the modem and daily services enabled.
