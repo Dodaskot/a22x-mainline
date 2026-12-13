@@ -122,6 +122,12 @@ private archive requires local IMS and data inputs. A complete installation
 also needs the kernel, device-specific resources, a compatible desktop and
 a verified rollback. The integrated package has passed offline checks only.
 
+The [modem input kit](kernel/a22x-modem-kit/) checks local build inputs
+for three driver variants. It binds the assembler to the local table.
+Driver sources and device resources must come from an independently
+verified private set for the target handset. This repository cannot yet
+produce a complete modem module on its own.
+
 The [mobile data builder](rootfs/a22x-data/) combines local APN catalogues
 with the IMS profile. It leaves ambiguous networks unresolved. Keep stock
 inputs and generated profiles outside the repository. Test the chosen APN
