@@ -17,6 +17,7 @@ python3 -IB test_bluetooth_release.py
 python3 -IB test_voice_restart.py
 python3 -IB test_sim_history.py
 python3 -IB test_ussd_card.py
+python3 -IB test_bundle_inbox.py
 /bin/sh -n firewall.sh
 /bin/sh -n ims-up.sh
 ```
@@ -32,6 +33,8 @@ sha256sum "$WORK/a22x-userspace.tar"
 ```
 
 The builder compares the seven IMS modules with this checkout, validates the voice profile and data index, and checks the bridge digest, machine, file type and interpreter. It reads back every archive member and refuses to replace an existing output. Run it twice in different private directories and compare the resulting hashes. A bridge check cannot substitute for an audio test on the target.
+
+For a new image with no existing SMS collector, the [optional inbox build](INBOX.md) adds the collector and its service. Keep the 25-file archive when a compatible collector already owns the queue. Check owner count and rollback before changing the image.
 
 ## Image requirements
 
