@@ -132,12 +132,21 @@ def make(root, image, *, minor=13, extra=True):
     put(root,site+'gi/_gi.cpython-3'+str(minor)+'-aarch64-linux-gnu.so',binary())
     for name in ('Gio','GLib','GObject'):
         put(root,lib+'girepository-1.0/'+name+'-2.0.typelib')
-    for service in ('dbus','NetworkManager','systemd-logind','t2-powerd'):
+    for service in ('dbus','NetworkManager','systemd-logind'):
         put(root,'usr/lib/systemd/system/'+service+'.service',b'[Service]\nExecStart=/bin/false\n')
+    put(root,'usr/lib/systemd/system/t2-powerd.service',
+        b'[Service]\nExecStart=/usr/local/bin/t2-powerd -f\n')
+    put(root,'usr/local/bin/t2-powerd',exe,executable=True)
+    put(root,'etc/t2-powerd.conf',b'fixture\n')
     for name in ('serviceproviders.xml','apns-conf.xml'):
         put(root,'usr/share/mobile-broadband-provider-info/'+name,b'<fixture/>')
     put(root,'usr/share/alsa/ucm2/ucm.conf')
-    put(root,'usr/share/alsa/ucm2/MediaTek/mt6833/fixture.conf')
+    for name in ('card-init.conf','ctl-remap.conf'):
+        put(root,'usr/share/alsa/ucm2/lib/'+name)
+    for name in ('mt6833-mt6359.conf','HiFi.conf','init.conf'):
+        put(root,'usr/share/alsa/ucm2/MediaTek/mt6833/mt6359-sia8109/'+name)
+    link(root,'usr/share/alsa/ucm2/conf.d/mt6833_mt6359/mt6833-mt6359.conf',
+         '../../MediaTek/mt6833/mt6359-sia8109/mt6833-mt6359.conf')
     loader = LOADER.rsplit('/',1)[1]
     if lib != '/usr/lib/':
         link(root,'usr/lib/'+loader,lib+loader)
@@ -250,6 +259,58 @@ class Dependencies(unittest.TestCase):
             with fixture() as (root,lib):
                 (root/path).unlink()
                 self.blocked(root,'prerequisite.'+reason)
+
+    def test_sleep_broker_files(self):
+        for path,reason in (('usr/lib/systemd/system/t2-powerd.service','unit-t2-powerd'),
+                            ('usr/local/bin/t2-powerd','binary'),('etc/t2-powerd.conf','config')):
+            with self.subTest(path=path), fixture() as (root,lib):
+                (root/path).unlink()
+                self.blocked(root,'power.'+reason)
+        with fixture() as (root,lib):
+            path = root/'usr/local/bin/t2-powerd'
+            previous = path.read_bytes()
+            path.write_bytes(previous[:18]+b'\x3e\x00'+previous[20:])
+            self.blocked(root,'power.elf-architecture')
+            path.unlink()
+            put(root,'usr/local/bin/t2-powerd',previous)
+            self.blocked(root,'power.not-executable')
+            path.unlink()
+            path.symlink_to('/usr/bin/env')
+            self.blocked(root,'power.slot-link')
+
+    def test_sleep_service_override(self):
+        unit = 'etc/systemd/system/t2-powerd.service'
+        start = b'ExecStart=/usr/local/bin/t2-powerd -f\n'
+        for body in (b'[Service]\nExecStart=/bin/false\n',b'[Unit]\n'+start,
+                     b'[Service]\n'+start+start,b'[Service]\n#ignored\nExecStart=\n',
+                     b'[Service]\nExecStart=/usr/local/bin/t2-powerd -f -c other\n',
+                     b'[Service]\nExecStart=\\\n'+start):
+            with self.subTest(body=body), fixture() as (root,lib):
+                put(root,unit,body)
+                self.blocked(root,'power.launcher')
+        with fixture() as (root,lib):
+            put(root,unit,b'[Unit]\n# comment\n[Service]\nExecStart = /usr/bin/t2-powerd  -f\n')
+            self.blocked(root,'power.binary')
+            (root/'usr/local/bin/t2-powerd').rename(root/'usr/bin/t2-powerd')
+            self.assertEqual(inspect(root)['status'],'OFFLINE_PASS')
+
+    def test_ucm_includes_and_card_lookup(self):
+        paths = ('lib/card-init.conf','lib/ctl-remap.conf')
+        paths += tuple('MediaTek/mt6833/mt6359-sia8109/'+f
+                       for f in ('mt6833-mt6359.conf','HiFi.conf','init.conf'))
+        for path in paths:
+            with self.subTest(path=path), fixture() as (root,lib):
+                file = root/'usr/share/alsa/ucm2'/path
+                file.write_bytes(b'')
+                self.blocked(root,'prerequisite.alsa-'+file.name)
+                file.unlink()
+                self.blocked(root,'prerequisite.alsa-'+file.name)
+        with fixture() as (root,lib):
+            alias = root/'usr/share/alsa/ucm2/conf.d/mt6833_mt6359/mt6833-mt6359.conf'
+            alias.unlink()
+            self.blocked(root,'prerequisite.alsa-lookup')
+            alias.symlink_to('/usr/share/alsa/ucm2/ucm.conf')
+            self.blocked(root,'prerequisite.alsa-lookup')
 
     def test_no_host_link_resolution(self):
         for target,issue in (('/outside-root/fixture','slot-outside'),('../../../../file','slot-escape'),

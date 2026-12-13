@@ -50,6 +50,11 @@ IMS = '/usr/local/lib/a22x-volte/'
 BRIDGE = '/usr/local/libexec/a22x-hfp/a22x-hfp-bridge'
 PROVIDER = '/usr/lib/aarch64-linux-gnu/calls/plugins/provider/mm/libmm.so'
 SYSTEM = '/etc/systemd/system/'
+UNIT_DIRS = (SYSTEM, '/usr/local/lib/systemd/system/', '/usr/lib/systemd/system/')
+UCM = '/usr/share/alsa/ucm2/'
+CARD = UCM+'MediaTek/mt6833/mt6359-sia8109/'
+CARD_NAME = 'mt6833-mt6359.conf'
+CARD_ALIAS = UCM+'conf.d/mt6833_mt6359/'+CARD_NAME
 LOADER = '/lib/ld-linux-aarch64.so.1'
 NEEDED = frozenset({'libpipewire-0.3.so.0', 'libasound.so.2', 'libsamplerate.so.0',
                     'libm.so.6', 'libc.so.6', 'ld-linux-aarch64.so.1'})
@@ -388,6 +393,44 @@ def platform(tree, image):
         need(target == '/usr/lib/systemd/systemd', 'systemd-init')
 
 
+def power_broker(tree):
+    """Check the foreground launcher used by the A22x sleep profile."""
+    for folder in UNIT_DIRS:
+        try:
+            with tree.file(folder+'t2-powerd.service') as (read,info,_):
+                need(info.st_size <= 65536, 'unit-size')
+                unit = read(0,info.st_size)
+            break
+        except FileNotFoundError:
+            continue
+    else:
+        raise Blocked('unit-t2-powerd')
+    # This profile has a single, direct ExecStart. Do not interpret shell,
+    # specifiers, systemd continuations, environment files or drop-ins.
+    section = None
+    starts = []
+    for raw in unit.split(b'\n'):
+        line = raw.strip()
+        if not line or line.startswith((b'#',b';')):
+            continue
+        need(not line.endswith(b'\\') and b'\0' not in line, 'launcher')
+        if line.startswith(b'['):
+            section = line
+            continue
+        key, separator, value = line.partition(b'=')
+        if section == b'[Service]' and separator and key.strip() == b'ExecStart':
+            starts.append(value.split())
+    need(len(starts) == 1 and len(starts[0]) == 2 and starts[0][1] == b'-f' and
+         starts[0][0] in (b'/usr/local/bin/t2-powerd', b'/usr/bin/t2-powerd'), 'launcher')
+    executable = starts[0][0].decode('ascii')
+    try:
+        with tree.file(executable, execute=True) as (read,info,_):
+            elf(read, info.st_size, executable=True)
+    except FileNotFoundError:
+        raise Blocked('binary') from None
+    need(tree.exists('/etc/t2-powerd.conf', links=False), 'config')
+
+
 def platform_assets(tree):
     for tool in ('dbus-broker','dbus-daemon'):
         if any(tree.exists(folder+tool) for folder in PATHS):
@@ -395,8 +438,8 @@ def platform_assets(tree):
             break
     else:
         raise Blocked('bus-command')
-    for unit in ('dbus','NetworkManager','systemd-logind','t2-powerd'):
-        for folder in (SYSTEM,'/usr/local/lib/systemd/system/','/usr/lib/systemd/system/'):
+    for unit in ('dbus','NetworkManager','systemd-logind'):
+        for folder in UNIT_DIRS:
             path = folder+unit+'.service'
             try:
                 with tree.entry(path) as (_,info,canonical):
@@ -410,9 +453,16 @@ def platform_assets(tree):
             raise Blocked('unit-'+unit)
     for name in ('serviceproviders.xml','apns-conf.xml'):
         need(tree.exists('/usr/share/mobile-broadband-provider-info/'+name,links=False), 'providers-'+name)
-    need(tree.exists('/usr/share/alsa/ucm2/ucm.conf',links=False) and
-         tree.exists('/usr/share/alsa/ucm2/MediaTek/mt6833',links=False,directory=True),
-         'alsa-profile')
+    need(tree.exists(UCM+'ucm.conf',links=False), 'alsa-profile')
+    for include in ('lib/card-init.conf','lib/ctl-remap.conf'):
+        need(tree.exists(UCM+include,links=False), 'alsa-'+include.split('/')[-1])
+    for name in (CARD_NAME,'HiFi.conf','init.conf'):
+        need(tree.exists(CARD+name,links=False), 'alsa-'+name)
+    try:
+        with tree.entry(CARD_ALIAS) as (_,_,target):
+            need(target == CARD+CARD_NAME, 'alsa-lookup')
+    except FileNotFoundError:
+        raise Blocked('alsa-lookup') from None
 
 
 def command(tree, path):
@@ -520,6 +570,7 @@ def check(root, image, *, kernel, layout='standard', phase='installed', cs_multi
         directory = library_path(IMAGES[image])
         inspect('platform',platform,tree,image)
         inspect('prerequisite',platform_assets,tree)
+        inspect('power',power_broker,tree)
         tools = {}
         for path in FIXED:
             tools[path] = inspect('absolute.'+path.rsplit('/',1)[1],command,tree,path)
