@@ -11,6 +11,7 @@ Use Python 3.11 or later and run these commands from this directory. The supplie
 ```sh
 python3 -IB check_offline.py
 python3 -IB test_bundle.py
+python3 -IB test_status.py
 /bin/sh -n firewall.sh
 /bin/sh -n ims-up.sh
 ```
@@ -53,3 +54,9 @@ The builder compares the seven IMS modules with this checkout, validates the voi
 * The controls `A22X_CS_MULTI=1` and `A22X_IMS_MULTI=1` require matched desktop support. `A22X_EVENT_RX=v1` and `A22X_SIM2_READONLY=v2` require the corresponding driver interfaces. SIM2 observation provides no calling or messaging service on that slot.
 * There is no built-in national channel table. Broadcast pages can be received without a new configuration request. A change to the modem's list requires `A22X_CB_PROFILE=local-v1` and a current locally approved document. A missing or ambiguous choice leaves the list untouched. No policy issuer is included. This build has no field confirmation of alert delivery or compliance with local channel rules.
 * Bluetooth call audio, supplementary services, call waiting and network-specific features still require live qualification. The archive excludes the desktop application, distribution policy, local modem resources and an MMS data transport.
+
+## Reading a status event
+
+The controller records the IMS child PID and its exit status when it releases that process. This event is best effort. A full local journal socket can drop the event. An exit code alone says nothing about network registration. Check the matching IMS cleanup result, modem response and local state for that same process. Treat missing or mixed evidence as unknown.
+
+A broadcast configuration request requires an explicit local profile. On a dedicated first-slot queue, the controller reports the modem response only after scanning a complete new batch. Early, conflicting, late or ambiguous responses leave the result unknown. The local timing check starts after the request log has been flushed and covers one batch. The network can still send a later response. Confirm an actual broadcast separately from configuration. The second queue stays passive.

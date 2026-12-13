@@ -18,6 +18,7 @@ from functools import lru_cache
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -2389,11 +2390,26 @@ class Modemd:
         self.ims_retry_at = time.monotonic() + self.ims_backoff
         self.ims_backoff = min(600, 2 * self.ims_backoff)
 
+    def _ims_reaped(self):
+        # Called only where the existing poll/wait path releases this owner.
+        proc, self.ims_proc = self.ims_proc, None
+        pid, rc = getattr(proc, 'pid', None), getattr(proc, 'returncode', None)
+        if type(pid) is not int or type(rc) is not int or not (1 < pid < 2**22 and -64 <= rc <= 255):
+            return
+        try:
+            # One best-effort write to inherited local stdout. No retry or fd flag changes.
+            if stat.S_ISSOCK(os.fstat(1).st_mode):
+                with socket.fromfd(1, socket.AF_UNIX, socket.SOCK_STREAM) as out:
+                    if out.getsockopt(socket.SOL_SOCKET, socket.SO_DOMAIN) == socket.AF_UNIX:
+                        out.send(f'IMS reaped v1 {pid} {rc}\n'.encode('ascii'), socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
+        except OSError:
+            pass
+
     def ims_poll(self):
         if self.ims_proc is not None and self.ims_proc.stdout.closed:
             # stdout closed before the child finished exiting. Keep its ownership until it is reaped.
             if self.ims_proc.poll() is not None:
-                self.ims_proc = None
+                self._ims_reaped()
         if not self.ims_enabled():
             self.ims_stop()
             return
@@ -2464,7 +2480,7 @@ class Modemd:
             except subprocess.TimeoutExpired:
                 self._stop_proc(proc, timeout=IMS_TERM_GRACE)
             proc.stdout.close()
-            self.ims_proc = None
+            self._ims_reaped()
 
     def ims_line(self, source, condition, proc):
         if proc is not self.ims_proc:
@@ -2498,7 +2514,7 @@ class Modemd:
         self.ims_stop()
         proc.stdout.close()
         if proc.poll() is not None:
-            self.ims_proc = None
+            self._ims_reaped()
         self.ims_pending_end = False
         if planned:
             self.ims_retry_at, self.ims_backoff = 0.0, 30
@@ -2750,13 +2766,14 @@ class Modemd:
             self._cb_after = offer.issued_ns
             self._cb_last = key
             self._cb_outstanding = offer.context
-            start_ms = time.monotonic_ns() // 1_000_000
-            started = time.clock_gettime(time.CLOCK_BOOTTIME)
+            started_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
             self.command('raw 041a03' + data.hex())
-            self.cb_pending = (floor, start_ms, started)
             self.cb_done = True
-            self._radio_deadline()
             print('cell broadcast channels requested:', ', '.join('%d-%d' % r for r in ranges), flush=True)
+            # Keep the original deadline, but use the end of our flushed log as
+            # the lower bound. An earlier or same-tick answer is ambiguous.
+            self.cb_pending = (floor, time.monotonic_ns() // 1_000_000, started_ns)
+            self._radio_deadline()
         except (OSError, RuntimeError) as e:
             print('cell broadcast:', type(e).__name__, flush=True)
 
@@ -2773,7 +2790,7 @@ class Modemd:
             self.cb_pending, self.cb_seq = None, None
             self.cb_pages.clear()
         fields = head.split()
-        if (len(fields) != 3 or fields[0] != 'v1' or
+        if (not head.endswith('\n') or len(fields) != 3 or fields[0] != 'v1' or
                 not all(s.isascii() and s.isdigit() and len(s) <= 20 and int(s) < 1 << 64 for s in fields[1:])):
             raise ValueError('invalid broadcast counters')
         return int(fields[1])
@@ -2784,7 +2801,8 @@ class Modemd:
             high = self.cb_head()
             if high is None:
                 return False
-            if self.cb_seq is None or high < self.cb_seq:
+            if (self.cb_seq is None or high < self.cb_seq or
+                    self.cb_pending is not None and high < self.cb_pending[0]):
                 self.cb_seq, self.cb_pending = high, None
                 self.cb_pages.clear()
                 return True
@@ -2811,6 +2829,10 @@ class Modemd:
             if (last < high or len(rows) != min(32, last) or
                     any(int(r[0]) != last - len(rows) + i for i, r in enumerate(rows, 1))):
                 raise ValueError('inconsistent broadcast sequence')
+            if self.cb_pending is not None and last != high:
+                # A complete newer snapshot is still useful for pages.
+                self.cb_pending = None
+                print('cell broadcast verdict unavailable after head change', flush=True)
         except (OSError, ValueError):
             self._radio_fault()
             # Retry a racing snapshot on the next poll. The verdict still expires.
@@ -2826,10 +2848,13 @@ class Modemd:
             self.cb_seq = max((int(r[0]) for r in rows if r and r[0].isdigit()), default=0)
             return
         if self.cb_pending is not None:
-            elapsed = time.clock_gettime(time.CLOCK_BOOTTIME) - self.cb_pending[2]
-            if not 0 <= elapsed <= 5:
+            elapsed_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) - self.cb_pending[2]
+            if not 0 <= elapsed_ns <= 5_000_000_000:
                 self.cb_pending = None
                 print('cell broadcast verdict unavailable after deadline', flush=True)
+        # Freeze the upper time bound before handling any deferred pages.
+        seen_ms = time.monotonic_ns() // 1_000_000 if self.cb_pending is not None else None
+        code = None
         for r in rows:
             if len(r) < 4 or not r[0].isdigit() or int(r[0]) <= self.cb_seq:
                 continue
@@ -2851,26 +2876,38 @@ class Modemd:
             if r[3] == '040d/3':
                 self.cb_page(data)
                 continue
-            if self.cb_pending is None or len(data) != 5 or data[:3] != b'\x04\x1a\x03':
+            if not self.cb_dedicated or self.cb_pending is None or seq <= self.cb_pending[0]:
                 continue
-            floor, start_ms, _ = self.cb_pending
-            if seq <= floor or not r[1].isdigit():
+            # A verdict is provisional until the entire new IPC0 suffix is
+            # consumed. Do not lose later pages on ambiguity, even on refusal.
+            if code is not None or len(data) != 5 or data[:3] != b'\x04\x1a\x03' or not r[1].isdigit():
+                self.cb_pending = None
+                print('cell broadcast verdict unavailable after ambiguous response', flush=True)
                 continue
-            # The driver records the low 32 bits of monotonic milliseconds.
+            logged_ms = self.cb_pending[1]
             ms = int(r[1])
-            delta_ms = (ms - start_ms) & 0xffffffff
-            if ms > 0xffffffff or delta_ms > min(5000, time.monotonic_ns() // 1_000_000 - start_ms):
+            delta_ms = (ms - logged_ms) & 0xffffffff
+            if ms > 0xffffffff or not 0 < delta_ms <= min(5000, seen_ms - logged_ms):
+                self.cb_pending = None
+                print('cell broadcast verdict unavailable after uncertain timing', flush=True)
                 continue
-            self.cb_pending = None
             code = data[3] | data[4] << 8
-            if getattr(self, '_cb_outstanding', None) is not None:
-                if self._cb_context() != self._cb_outstanding:
-                    print('cell broadcast verdict unavailable after context change', flush=True)
-                    continue
-                self._cb_after = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
-                self._cb_outstanding = None
-            print('cell broadcast channels %s by the modem (%04x)' % ('accepted' if code == 0x8000 else 'refused', code),
-                  flush=True)
+        if code is None or self.cb_pending is None:
+            return
+        started_ns = self.cb_pending[2]
+        self.cb_pending = None
+        if getattr(self, '_cb_outstanding', None) is None or self._cb_context() != self._cb_outstanding:
+            print('cell broadcast verdict unavailable after context change', flush=True)
+            return
+        # Page handling and the context check may themselves cross the deadline.
+        now_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        if not 0 <= now_ns - started_ns <= 5_000_000_000:
+            print('cell broadcast verdict unavailable after deadline', flush=True)
+            return
+        self._cb_after = now_ns
+        self._cb_outstanding = None
+        print('cell broadcast channels %s by the modem (%04x)' % ('accepted' if code == 0x8000 else 'refused', code),
+              flush=True)
 
     def cb_page(self, data):
         p = cb_page_parse(data)
