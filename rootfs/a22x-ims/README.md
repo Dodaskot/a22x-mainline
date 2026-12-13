@@ -70,3 +70,7 @@ The output consists of seven Python files, the generated profile and a checksum 
 Keep the controller pipes private. They carry dialled and incoming numbers. Never publish live control traffic, device identifiers, modem data, subscriber information, generated profiles or runtime files. The tested registration uses integrity protection. The call tests establish no end-to-end voice encryption.
 
 No emergency call functionality has been qualified. Continue to use a supported phone for essential calls. Multi-call handling, call continuity during loss of LTE, power consumption during long standby and interoperability across distributions require separate verification.
+
+## Replies on the local control pipe
+
+Use the paired controller from this revision. An outgoing command carries a sequence number that the service removes before processing the destination. Replies to that command carry the same number. It is local to this worker and stays off the network. A late busy response to an earlier incoming call must not terminate an outgoing call. Restore the controller and worker together on rollback.

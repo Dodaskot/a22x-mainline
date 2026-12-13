@@ -12,6 +12,7 @@ Use Python 3.11 or later and run these commands from this directory. The supplie
 python3 -IB check_offline.py
 python3 -IB test_bundle.py
 python3 -IB test_status.py
+python3 -IB test_call_owner.py
 /bin/sh -n firewall.sh
 /bin/sh -n ims-up.sh
 ```
@@ -60,3 +61,11 @@ The builder compares the seven IMS modules with this checkout, validates the voi
 The controller records the IMS child PID and its exit status when it releases that process. This event is best effort. A full local journal socket can drop the event. An exit code alone says nothing about network registration. Check the matching IMS cleanup result, modem response and local state for that same process. Treat missing or mixed evidence as unknown.
 
 A broadcast configuration request requires an explicit local profile. On a dedicated first-slot queue, the controller reports the modem response only after scanning a complete new batch. Early, conflicting, late or ambiguous responses leave the result unknown. The local timing check starts after the request log has been flushed and covers one batch. The network can still send a later response. Confirm an actual broadcast separately from configuration. The second queue stays passive.
+
+## Matching outgoing calls to replies
+
+Install the controller and the IMS service from the same revision. Stop the controller and wait for its child to exit before replacing either program. Keep both original files for rollback. Mixing versions can prevent outgoing calls from completing.
+
+Each outgoing command carries a sequence number local to the current worker. Only the matching reply can request a circuit-switched call, and only before the worker sends an INVITE. If a pipe write fails after the command may have been accepted, the controller stops that worker. The attempt can fail. The user can place another call once the previous call has ended.
+
+The standalone tests exercise late replies, incoming calls that end during setup, hangup during a group transition and failed writes. They use synthetic events. Voice, network fallback and call waiting still require a handset test on this revision.

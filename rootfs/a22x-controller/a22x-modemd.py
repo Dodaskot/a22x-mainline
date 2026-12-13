@@ -1505,6 +1505,7 @@ class Modemd:
     # D14 keys are scoped to one IMS child. They are never ordinary call identifiers.
     def multi_bind(self, proc):
         self.multi_owner = proc
+        self.ims_dial_serial, self.ims_dial_key = 0, None
         self.multi_live = False
         self.multi_serial = 0
         self.multi_paths = {}
@@ -1578,6 +1579,11 @@ class Modemd:
         if not self.multi_ready:
             return
         if message == 'done':
+            # An outgoing primary hands ownership to the group only after active.
+            if self.ims_dial_key and not (self.multi_paths or self.multi_draining or
+                                          self.ims_pending_end and self.ims_dial_active):
+                return
+            self.ims_dial_key = None
             # A local hangup can cross the first multi active event before
             # any leg has been bound. Do not retain the legacy hangup latch.
             self.ims_pending_end = False
@@ -2443,6 +2449,8 @@ class Modemd:
             proc.stdin.write(command + '\n')
             proc.stdin.flush()
         except (OSError, ValueError):
+            if command.startswith('call '):
+                raise  # A failed handoff does not establish that the worker saw no call.
             return False
         return True
 
@@ -2540,6 +2548,23 @@ class Modemd:
             return
         if (self.multi_paths or self.multi_draining) and word not in ('registered', 'unregistered'):
             return
+        if word == 'out':
+            key, _, event = detail.partition(' ')
+            if key != self.ims_dial_key:
+                return
+            word, _, detail = event.partition(' ')
+            if word not in ('progress', 'ringing', 'active', 'ended', 'fallback'):
+                return
+            if word == 'active':
+                self.ims_dial_active = True  # Hangup can cross the handoff to multi.
+            if word in ('ended', 'fallback'):
+                self.ims_dial_key = None
+                if self.ims_pending_end:
+                    self.ims_pending_end = False
+                    return
+        elif word == 'fallback' or (self.ims_dial_key and word in ('progress', 'ringing', 'active', 'ended')):
+            # An incoming dialog can finish before it was ever announced.
+            return
         if word in ('registered', 'unregistered'):
             self.ussi_reset()
             self.ims_registered = word == 'registered' and not self.ims_stopping
@@ -2550,7 +2575,8 @@ class Modemd:
                 return
             if self.call_current() or self.ims_pending_end or not self.present:
                 self.ims_send('busy')
-                self.ims_pending_end = True
+                if not self.ims_dial_key:
+                    self.ims_pending_end = True
                 return
             number = detail if re.fullmatch(r'\+?[0-9]{1,32}', detail) else ''
             path = self.call_add(1, number)
@@ -2600,8 +2626,19 @@ class Modemd:
         except (OSError, ValueError):
             return False
         number = PROPS[path][I + '.Call']['Number'].unpack()
-        if not self.ims_send('call ' + number):
-            return False
+        self.ims_dial_serial += 1
+        self.ims_dial_key = str(self.ims_dial_serial)
+        self.ims_dial_active = False
+        number = '@' + self.ims_dial_key + ' ' + number
+        try:
+            if not self.ims_send('call ' + number):
+                self.ims_dial_key = None
+                return False
+        except (OSError, ValueError):
+            # Keep ownership until the worker finishes. A late fallback must not start a second call.
+            self.volte_path, self.volte_can_fallback = path, False
+            self.ims_stop()
+            return True
         self.volte_path, self.volte_can_fallback = path, True
         print('call over VoLTE', flush=True)
         return True

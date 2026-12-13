@@ -159,7 +159,7 @@ class Dispatch(unittest.TestCase):
 class Provenance(unittest.TestCase):
     def test_qualified_service_and_transport(self):
         for module, digest in [(I, '4dffe2cadb7600f65f07886772d9a4abc930d252a3979d03e335ab7b4ad5f249'),
-                               (A, '1746472bf7accb4249e97c0dd3df07a49ed31ed23cca66705d16e9c9daf7b6a3')]:
+                               (A, 'a504f5bacc7fc516d49aeb6ff3cd8ba59bad76da33eadb6e4a97dd08e1ca1200')]:
             self.assertEqual(hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest(), digest)
 
 

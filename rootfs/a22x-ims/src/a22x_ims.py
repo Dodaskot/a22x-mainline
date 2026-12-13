@@ -7,13 +7,14 @@ over IMS, and makes calls over the same registration. Without a registration (2G
 ordinary way: a22x-modemd decides that from the lines below.
 
 USSI shares the process pipes through the ussi command and event. Its data must never be logged.
-stdin, one command per line:  call NUMBER | answer | hangup | busy | quit
+stdin, one command per line:  call @ID NUMBER | answer | hangup | busy | quit
 D14 negotiated extension:    multi enable -> multi ready
                              multi hold|accept|replace|drop KEY | multi drop-all
                              multi KEY waiting|active|held|ended|failed [DETAIL] | multi done
 stdout, one event per line:   registered | unregistered WHY | incoming NUMBER |
-                              progress | ringing | active | ended WHY | fallback WHY     (the current call)
-"fallback": the outgoing call did not reach anybody over IMS; the caller dials it the ordinary way.
+                              active | ended WHY (incoming)
+                              out ID EVENT (outgoing progress, ringing, active, ended WHY or fallback WHY)
+Each outgoing ID belongs to one command on this pipe. Only a matching pre-INVITE fallback can request CS.
 SIP outline and the modem's verdicts go to /run/a22x-ims.txt (root only); SIP messages carry identities, so they are
 never written out in full. The service waits in select() between events: no polling while idle (standby current)."""
 import math, os, random, re, select, signal, sys, tempfile, time
@@ -228,6 +229,14 @@ def elapsed():
 
 def body_of(text):
     return text.split('\r\n\r\n', 1)[1] if '\r\n\r\n' in text else ''
+
+
+def outgoing_command(value):
+    """Keep the reply key local to the command, including a rejected collision."""
+    token, sep, number = value.partition(' ')
+    if sep and re.fullmatch(r'@[1-9][0-9]*', token):
+        return number, lambda event: say('out ' + token[1:] + ' ' + event)
+    return value, say
 
 
 class Commands:
@@ -1548,11 +1557,12 @@ class _MultiVoice:
                             self.drop_all()
                         else:
                             self.command(c[1])
-                    elif c[0] in ('hangup', 'busy') and len(self.legs) == 1:
+                    elif c[0] == 'hangup' and len(self.legs) == 1:
                         # The legacy hangup may cross the first active event.
                         self.command('drop ' + next(iter(self.legs)))
                     elif c[0] == 'call':
-                        say('fallback incoming-collision')
+                        _, report = outgoing_command(c[1])
+                        report('fallback incoming-collision')
                 if self.legs:
                     limit = 0 if c else .1
                     packet = ussi.read(self.ims, limit) if ussi else self.ims.receive(limit)
@@ -2715,8 +2725,9 @@ class Service:
                             continue
                         ims.answer(v[0]); v[1] = elapsed() + v[2]; v[2] *= 2
                 self.cmds.poll(0)
-                while self.cmds.take('call'):
-                    say('fallback incoming-collision')
+                while outgoing := self.cmds.take('call'):
+                    _, report = outgoing_command(outgoing[1])
+                    report('fallback incoming-collision')
                 c = self.cmds.take('answer', 'hangup', 'busy', 'quit')
                 if self.stopping:
                     c = ('quit', '')
@@ -2885,6 +2896,7 @@ class Service:
 
     # -- an outgoing call (the flow of volte_call.py 608c9d5, over the standing registration)
     def outgoing(self, number_given):
+        number_given, say = outgoing_command(number_given)
         h, hs, status = I_.header, I_.headers, I_.status
         ims = self.ims
         number = full_number(number_given, ims.imsi)
@@ -2919,8 +2931,9 @@ class Service:
 
         def hang():
             self.cmds.poll(0)
-            self.cmds.drop('call', 'answer')
-            c = self.cmds.take('hangup', 'busy', 'quit')
+            # A busy reply can arrive after the previous incoming offer has gone away.
+            self.cmds.drop('call', 'answer', 'busy')
+            c = self.cmds.take('hangup', 'quit')
             if c and c[0] == 'quit':
                 self.stopping = True
             return self.stopping or bool(c)
@@ -3146,21 +3159,22 @@ class Service:
             say('multi ready')
         c = self.cmds.take('call', 'hangup', 'answer', 'busy')
         if c and c[0] == 'call':
+            _, report = outgoing_command(c[1])
             self.ussi.control(in_call=True)
             if self.usable():
                 self.ready_since = None  # The outgoing dialog takes over the reader.
                 try:
                     self.outgoing(c[1])
                 except SessionLost:
-                    say('ended failed:session-lost')
+                    report('ended failed:session-lost')
                     if self.registered:
                         self.lost('session-lost')
                 except Exception as e:
                     log('call:', type(e).__name__)
-                    say('ended failed:%s' % type(e).__name__)
+                    report('ended failed:%s' % type(e).__name__)
                     self.lost('error')
             else:
-                say('fallback not-registered')
+                report('fallback not-registered')
             return
         try:
             self.upkeep()
