@@ -1,0 +1,105 @@
+--- a/plugins/provider/mm/calls-mm-origin.c
++++ b/plugins/provider/mm/calls-mm-origin.c
+@@ -57,6 +57,7 @@
+   char            *name;
+   GHashTable      *calls;
+   GHashTable      *pending_calls;
++  gboolean         managed_waiting;
+   char            *country_code;
+   const char      *network_country_code;
+   GStrv            emergency_numbers;
+@@ -462,6 +463,33 @@
+ }
+ 
+ 
++/* Request a hold on a specific call, never a generic swap which could
++ * unintentionally accept a waiting call while the UI was being redrawn. */
++static void
++hold_requested_cb (GSimpleAction *action,
++                   GVariant      *parameter,
++                   MMCall        *call)
++{
++  g_dbus_proxy_call (G_DBUS_PROXY (call), "A22xSetHeld",
++                     g_variant_new ("(b)", g_variant_get_boolean (parameter)),
++                     G_DBUS_CALL_FLAGS_NO_AUTO_START, 3000, NULL, NULL, NULL);
++}
++
++
++static void
++update_hold_action (MMCall        *call,
++                    GVariant      *changed,
++                    const char   **invalidated,
++                    GSimpleAction *action)
++{
++  g_autoptr (GVariant) enabled =
++    g_dbus_proxy_get_cached_property (G_DBUS_PROXY (call), "A22xCanHold");
++  g_simple_action_set_enabled (action,
++                               enabled && g_variant_is_of_type (enabled, G_VARIANT_TYPE_BOOLEAN) &&
++                               g_variant_get_boolean (enabled));
++}
++
++
+ static void
+ add_call (CallsMMOrigin *self,
+           MMCall        *mm_call)
+@@ -471,6 +499,17 @@
+ 
+   call = calls_mm_call_new (mm_call);
+ 
++  if (self->managed_waiting) {
++    GSimpleAction *action = g_simple_action_new ("set-held", G_VARIANT_TYPE_BOOLEAN);
++
++    update_hold_action (mm_call, NULL, NULL, action);
++    g_signal_connect_object (action, "activate",
++                             G_CALLBACK (hold_requested_cb), mm_call, 0);
++    g_signal_connect_object (mm_call, "g-properties-changed",
++                             G_CALLBACK (update_hold_action), action, 0);
++    g_object_set_data_full (G_OBJECT (call), "calls-set-held", action, g_object_unref);
++  }
++
+   g_signal_connect (call, "notify::state",
+                     G_CALLBACK (call_state_changed_cb),
+                     self);
+@@ -489,6 +528,11 @@
+     return;
+   }
+ 
++  /* The A22x controller admits only confirmed pairs and owns the state
++   * transitions. The two proxies can arrive in either order. */
++  if (self->managed_waiting)
++    return;
++
+   /* Secondary calls are unsupported. A disconnected call can remain here
+    * while its asynchronous DeleteCall is waiting for CallDeleted. */
+   GHashTableIter iter;
+@@ -939,6 +983,7 @@
+ constructed (GObject *object)
+ {
+   g_autoptr (MMModem) modem = NULL;
++  g_autoptr (GVariant) managed = NULL;
+   CallsMMOrigin *self = CALLS_MM_ORIGIN (object);
+ 
+   G_OBJECT_CLASS (calls_mm_origin_parent_class)->constructed (object);
+@@ -959,10 +1004,18 @@
+   self->voice = mm_object_get_modem_voice (self->mm_obj);
+   g_assert (self->voice != NULL);
+ 
+-  mm_modem_voice_call_waiting_query (self->voice,
+-                                     NULL,
+-                                     call_waiting_query_cb,
+-                                     g_object_ref (self));
++  managed = g_dbus_proxy_get_cached_property (G_DBUS_PROXY (self->voice),
++                                              "A22xCallManagement");
++  self->managed_waiting = g_strcmp0 (mm_modem_get_plugin (modem), "a22x") == 0 &&
++                          managed && g_variant_is_of_type (managed, G_VARIANT_TYPE_BOOLEAN) &&
++                          g_variant_get_boolean (managed);
++  if (self->managed_waiting)
++    g_debug ("A22x controller handles call waiting");
++  else
++    mm_modem_voice_call_waiting_query (self->voice,
++                                       NULL,
++                                       call_waiting_query_cb,
++                                       g_object_ref (self));
+ 
+   g_signal_connect (self->voice, "call-added",
+                     G_CALLBACK (call_added_cb), self);

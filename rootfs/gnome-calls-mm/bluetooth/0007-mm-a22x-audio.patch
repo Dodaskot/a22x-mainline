@@ -1,0 +1,48 @@
+--- a/plugins/provider/mm/calls-mm-origin.c
++++ b/plugins/provider/mm/calls-mm-origin.c
+@@ -57,8 +57,9 @@
+   char            *name;
+   GHashTable      *calls;
+   GHashTable      *pending_calls;
+   gboolean         managed_waiting;
++  gboolean         a22x_audio;
+   char            *country_code;
+   const char      *network_country_code;
+   GStrv            emergency_numbers;
+ };
+@@ -519,8 +520,23 @@
+   char *path;
+ 
+   call = calls_mm_call_new (mm_call);
+ 
++  /* The audio route belongs to a single live call, also in single-call
++   * mode. Forward only its owner and object paths, never the caller ID. */
++  if (self->a22x_audio) {
++    const char *owner = g_dbus_proxy_get_name (G_DBUS_PROXY (mm_call));
++
++    if (owner && g_dbus_is_unique_name (owner)) {
++      GVariant *identity = g_variant_new ("(soo)", owner,
++                                         g_dbus_proxy_get_object_path (G_DBUS_PROXY (self->voice)),
++                                         g_dbus_proxy_get_object_path (G_DBUS_PROXY (mm_call)));
++
++      g_object_set_data_full (G_OBJECT (call), "calls-a22x-audio",
++                              g_variant_ref_sink (identity), (GDestroyNotify) g_variant_unref);
++    }
++  }
++
+   if (self->managed_waiting) {
+     GSimpleAction *action = g_simple_action_new ("set-held", G_VARIANT_TYPE_BOOLEAN);
+ 
+     update_hold_action (mm_call, NULL, NULL, action);
+@@ -1035,9 +1051,10 @@
+   g_assert (self->voice != NULL);
+ 
+   managed = g_dbus_proxy_get_cached_property (G_DBUS_PROXY (self->voice),
+                                               "A22xCallManagement");
+-  self->managed_waiting = g_strcmp0 (mm_modem_get_plugin (modem), "a22x") == 0 &&
++  self->a22x_audio = g_strcmp0 (mm_modem_get_plugin (modem), "a22x") == 0;
++  self->managed_waiting = self->a22x_audio &&
+                           managed && g_variant_is_of_type (managed, G_VARIANT_TYPE_BOOLEAN) &&
+                           g_variant_get_boolean (managed);
+   if (self->managed_waiting)
+     g_debug ("A22x controller handles call waiting");

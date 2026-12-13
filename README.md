@@ -132,6 +132,11 @@ for ARM64 and has been tested with virtual audio. Handset use requires
 the PCM 2 kernel change, a compatible controller and a headset selector.
 Two-way audio with a physical Bluetooth headset remains unverified.
 
+For Debian 13 on ARM64, the [GNOME Calls patch series](rootfs/gnome-calls-mm/bluetooth/)
+adds call waiting controls, USSD and headset selection. Build and install
+the application and its ModemManager provider as a pair. The new controls
+have been tested on an emulated display with simulated calls.
+
 Remaining work includes general NV persistence, a reproducible full
 installation, extended reliability testing and an overnight standby
 measurement with the modem and daily services enabled.

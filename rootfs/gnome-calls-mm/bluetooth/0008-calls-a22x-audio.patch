@@ -1,0 +1,560 @@
+--- a/src/calls-ui-call-data.c
++++ b/src/calls-ui-call-data.c
+@@ -412,14 +412,20 @@
+ calls_ui_call_data_constructed (GObject *object)
+ {
+   CallsUiCallData *self = CALLS_UI_CALL_DATA (object);
+   GAction *hold;
++  GVariant *audio;
+ 
+   G_OBJECT_CLASS (calls_ui_call_data_parent_class)->constructed (object);
+ 
+   hold = g_object_get_data (G_OBJECT (self->call), "calls-set-held");
+   if (hold)
+     g_object_set_data_full (object, "calls-set-held", g_object_ref (hold), g_object_unref);
++
++  audio = g_object_get_data (G_OBJECT (self->call), "calls-a22x-audio");
++  if (audio)
++    g_object_set_data_full (object, "calls-a22x-audio",
++                            g_variant_ref (audio), (GDestroyNotify) g_variant_unref);
+ 
+   if (!calls_call_get_inbound (self->call) || self->state != CUI_CALL_STATE_INCOMING) {
+     set_ui_active (self, TRUE);
+     return;
+--- a/subprojects/libcall-ui/src/cui-call-display.c
++++ b/subprojects/libcall-ui/src/cui-call-display.c
+@@ -59,8 +59,21 @@
+   GtkBox                 *gsm_controls;
+   GtkBox                 *general_controls;
+   GtkToggleButton        *speaker;
+   GtkToggleButton        *mute;
++  GtkToggleButton        *audio_route;
++  GtkImage               *audio_route_icon;
++  GtkLabel               *audio_route_label;
++  GVariant               *audio_identity;
++  GDBusProxy             *audio_proxy;
++  GDBusProxy             *voice_proxy;
++  GCancellable           *audio_lifetime;
++  gboolean                audio_syncing;
++  gboolean                bt_pending;
++  gboolean                bt_wanted;
++  gboolean                bt_failed;
++  gboolean                bt_requested;
++  gboolean                audio_speaker;
+   GtkToggleButton        *hold;
+   GAction                *hold_action;
+   gboolean                updating_hold;
+   guint                   restore_controls_id;
+@@ -205,16 +218,25 @@
+     g_action_activate (self->hold_action, g_variant_new_boolean (requested));
+ }
+ 
+ 
++#include "cui-a22x-audio.inc"
++
++
+ static void
+ mute_toggled_cb (GtkToggleButton *togglebutton,
+                  CuiCallDisplay  *self)
+ {
+   gboolean want_mute;
+ 
++  if (self->audio_syncing)
++    return;
++
+   want_mute = gtk_toggle_button_get_active (togglebutton);
+-  call_audio_mute_mic_async (want_mute, on_libcallaudio_async_finished, NULL);
++  if (self->audio_identity)
++    call_audio_mute_mic_async (want_mute, route_control_finished_cb, audio_operation (self));
++  else
++    call_audio_mute_mic_async (want_mute, on_libcallaudio_async_finished, NULL);
+ }
+ 
+ 
+ static void
+@@ -222,17 +244,16 @@
+                     CuiCallDisplay  *self)
+ {
+   gboolean want_speaker;
+ 
++  if (self->audio_syncing)
++    return;
++
+   want_speaker = gtk_toggle_button_get_active (togglebutton);
+-  call_audio_enable_speaker_async (want_speaker, on_libcallaudio_async_finished, NULL);
+-}
+-
+-
+-static void
+-add_call_clicked_cb (GtkButton      *button,
+-                     CuiCallDisplay *self)
+-{
++  if (self->audio_identity)
++    call_audio_enable_speaker_async (want_speaker, route_control_finished_cb, audio_operation (self));
++  else
++    call_audio_enable_speaker_async (want_speaker, on_libcallaudio_async_finished, NULL);
+ }
+ 
+ 
+ static void
+@@ -270,8 +291,9 @@
+ 
+   state = cui_call_get_state (call);
+   g_clear_handle_id (&self->restore_controls_id, g_source_remove);
+   update_hold (self);
++  update_audio_route (self);
+ 
+   g_debug ("Call %p changed state to %s",
+            call,
+            cui_call_state_to_string (state));
+@@ -314,9 +336,9 @@
+     self->needs_cam_reset = TRUE;
+     break;
+ 
+   case CUI_CALL_STATE_DISCONNECTED:
+-    if (self->needs_cam_reset)
++    if (self->needs_cam_reset && !other_a22x_call (self))
+       call_audio_select_mode_async (CALL_AUDIO_MODE_DEFAULT,
+                                     on_libcallaudio_async_finished,
+                                     NULL);
+ 
+@@ -446,8 +468,9 @@
+   g_assert (CUI_IS_CALL_DISPLAY (self));
+ 
+   g_debug ("Dropping call %p", call);
+ 
++  clear_audio_route (self);
+   clear_hold_action (self);
+   self->call = NULL;
+   update_hold (self);
+   self->dtmf_bind = NULL;
+@@ -545,8 +568,9 @@
+   CuiCallDisplay *self = CUI_CALL_DISPLAY (object);
+ 
+   GtkWidget *overlay = GTK_WIDGET (self->overlay);
+ 
++  clear_audio_route (self);
+   clear_hold_action (self);
+   g_clear_pointer (&overlay, gtk_widget_unparent);
+ 
+   if (self->call) {
+@@ -600,10 +624,13 @@
+   gtk_widget_class_bind_template_child (widget_class, CuiCallDisplay, mute);
+   gtk_widget_class_bind_template_child (widget_class, CuiCallDisplay, primary_contact_info);
+   gtk_widget_class_bind_template_child (widget_class, CuiCallDisplay, secondary_contact_info);
+   gtk_widget_class_bind_template_child (widget_class, CuiCallDisplay, speaker);
++  gtk_widget_class_bind_template_child (widget_class, CuiCallDisplay, audio_route);
++  gtk_widget_class_bind_template_child (widget_class, CuiCallDisplay, audio_route_icon);
++  gtk_widget_class_bind_template_child (widget_class, CuiCallDisplay, audio_route_label);
+   gtk_widget_class_bind_template_child (widget_class, CuiCallDisplay, status);
+-  gtk_widget_class_bind_template_callback (widget_class, add_call_clicked_cb);
++  gtk_widget_class_bind_template_callback (widget_class, audio_route_toggled_cb);
+   gtk_widget_class_bind_template_callback (widget_class, block_delete_cb);
+   gtk_widget_class_bind_template_callback (widget_class, hide_dial_pad_clicked_cb);
+   gtk_widget_class_bind_template_callback (widget_class, hold_toggled_cb);
+   gtk_widget_class_bind_template_callback (widget_class, insert_text_cb);
+@@ -684,8 +711,9 @@
+ 
+   if (self->call == call)
+     return;
+ 
++  clear_audio_route (self);
+   clear_hold_action (self);
+   if (self->call != NULL) {
+     g_object_weak_unref (G_OBJECT (self->call), (GWeakNotify) on_call_unrefed, self);
+     g_signal_handlers_disconnect_by_data (self->call, self);
+@@ -705,8 +733,9 @@
+     reset_ui (self);
+     return;
+   }
+ 
++  watch_audio_route (self, call);
+   self->hold_action = g_object_get_data (G_OBJECT (call), "calls-set-held");
+   if (self->hold_action) {
+     g_object_ref (self->hold_action);
+     g_signal_connect_object (self->hold_action, "notify::enabled",
+--- a/subprojects/libcall-ui/src/cui-call-display.ui
++++ b/subprojects/libcall-ui/src/cui-call-display.ui
+@@ -132,17 +132,17 @@
+                         </layout>
+                       </object>
+                     </child>
+                     <child>
+-                      <object class="GtkButton" id="add_call">
++                      <object class="GtkToggleButton" id="audio_route">
+                         <property name="width-request">72</property>
+                         <property name="height-request">72</property>
+                         <property name="sensitive">False</property>
+                         <property name="halign">center</property>
+                         <property name="valign">start</property>
+-                        <signal name="clicked" handler="add_call_clicked_cb" swapped="no"/>
+-                        <child>
+-                          <object class="GtkImage">
++                        <signal name="toggled" handler="audio_route_toggled_cb" swapped="no"/>
++                        <child>
++                          <object class="GtkImage" id="audio_route_icon">
+                             <property name="vexpand">True</property>
+                             <property name="pixel-size">32</property>
+                             <property name="icon-name">list-add-symbolic</property>
+                           </object>
+@@ -186,9 +186,9 @@
+                         </layout>
+                       </object>
+                     </child>
+                     <child>
+-                      <object class="GtkLabel">
++                      <object class="GtkLabel" id="audio_route_label">
+                         <property name="valign">start</property>
+                         <property name="vexpand">True</property>
+                         <property name="label" translatable="True">Add call</property>
+                         <property name="justify">center</property>
+--- /dev/null
++++ b/subprojects/libcall-ui/src/cui-a22x-audio.inc
+@@ -0,0 +1,347 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later
++ * Private part of cui-call-display.c.  Use the otherwise inactive Add call
++ * position only for an A22x controller with the complete route interface.
++ * Both proxies are event driven and disappear with the call display. */
++#define A22X_NAME "org.freedesktop.ModemManager1"
++#define A22X_ROOT "/org/freedesktop/ModemManager1"
++#define A22X_AUDIO "org.a22x.CallAudio"
++
++typedef struct {
++  GWeakRef display;
++  GCancellable *lifetime;
++} AudioOperation;
++
++
++static AudioOperation *
++audio_operation (CuiCallDisplay *self)
++{
++  AudioOperation *op = g_new0 (AudioOperation, 1);
++
++  g_weak_ref_init (&op->display, self);
++  op->lifetime = g_object_ref (self->audio_lifetime);
++  return op;
++}
++
++
++/* Return a strong reference only for the call that issued the operation.
++ * A display can be reused before an old method or initial GetAll returns. */
++static CuiCallDisplay *
++finish_audio_operation (AudioOperation *op)
++{
++  CuiCallDisplay *self = g_weak_ref_get (&op->display);
++
++  if (self && self->audio_lifetime != op->lifetime)
++    g_clear_object (&self);
++
++  g_weak_ref_clear (&op->display);
++  g_object_unref (op->lifetime);
++  g_free (op);
++  return self;
++}
++
++
++static gboolean
++audio_owner_matches (CuiCallDisplay *self,
++                     GDBusProxy     *proxy)
++{
++  const char *owner;
++  g_autofree char *current = NULL;
++
++  if (!self->audio_identity || !proxy)
++    return FALSE;
++
++  g_variant_get_child (self->audio_identity, 0, "&s", &owner);
++  current = g_dbus_proxy_get_name_owner (proxy);
++  return g_strcmp0 (owner, current) == 0;
++}
++
++
++static gboolean
++audio_boolean (GDBusProxy *proxy,
++               const char *name,
++               gboolean   *out)
++{
++  g_autoptr (GVariant) value = g_dbus_proxy_get_cached_property (proxy, name);
++
++  if (!value || !g_variant_is_of_type (value, G_VARIANT_TYPE_BOOLEAN))
++    return FALSE;
++
++  *out = g_variant_get_boolean (value);
++  return TRUE;
++}
++
++
++static GVariant *
++audio_paths (CuiCallDisplay *self)
++{
++  g_autoptr (GVariant) paths = NULL;
++
++  if (!audio_owner_matches (self, self->voice_proxy))
++    return NULL;
++
++  paths = g_dbus_proxy_get_cached_property (self->voice_proxy, "Calls");
++  if (!paths || !g_variant_is_of_type (paths, G_VARIANT_TYPE ("ao")))
++    return NULL;
++
++  return g_steal_pointer (&paths);
++}
++
++
++static gboolean
++only_active_call (CuiCallDisplay *self)
++{
++  g_autoptr (GVariant) paths = audio_paths (self);
++  const char *ours;
++  const char *single;
++
++  if (!paths || g_variant_n_children (paths) != 1 || !self->call ||
++      cui_call_get_state (self->call) != CUI_CALL_STATE_ACTIVE)
++    return FALSE;
++
++  g_variant_get_child (self->audio_identity, 2, "&o", &ours);
++  g_variant_get_child (paths, 0, "&o", &single);
++  return g_str_equal (ours, single);
++}
++
++
++/* SelectMode(DEFAULT) clears microphone and speaker. Do not send it for
++ * the call that just ended if another page still owns the audio. */
++static gboolean
++other_a22x_call (CuiCallDisplay *self)
++{
++  g_autoptr (GVariant) paths = audio_paths (self);
++  GVariantIter iter;
++  const char *path;
++  const char *ours;
++
++  if (!self->audio_identity)
++    return FALSE;
++  if (!paths)
++    return TRUE;  /* A stale display must not reset a replacement owner. */
++
++  g_variant_get_child (self->audio_identity, 2, "&o", &ours);
++  g_variant_iter_init (&iter, paths);
++  while (g_variant_iter_next (&iter, "&o", &path)) {
++    if (!g_str_equal (path, ours))
++      return TRUE;
++  }
++
++  return FALSE;
++}
++
++
++static void
++update_audio_route (CuiCallDisplay *self)
++{
++  gboolean requested = FALSE, active = FALSE, blocked = FALSE;
++  gboolean speaker = FALSE, mute = FALSE;
++  gboolean available, single, enabled;
++  const char *label, *hint;
++  GtkWidget *button = GTK_WIDGET (self->audio_route);
++
++  if (!self->audio_identity)
++    return;
++
++  available = audio_owner_matches (self, self->audio_proxy) &&
++              audio_boolean (self->audio_proxy, "BluetoothRequested", &requested) &&
++              audio_boolean (self->audio_proxy, "BluetoothActive", &active) &&
++              audio_boolean (self->audio_proxy, "BluetoothBlocked", &blocked) &&
++              audio_boolean (self->audio_proxy, "Speaker", &speaker) &&
++              audio_boolean (self->audio_proxy, "Mute", &mute);
++  single = available && only_active_call (self);
++  enabled = single && !blocked && !self->bt_pending && (!active || requested);
++
++  /* Never send SetSpeaker in response to the controller clearing Speaker.
++   * In particular, its asynchronous session proxy can still report TRUE. */
++  self->audio_syncing = TRUE;
++  if (available) {
++    gtk_toggle_button_set_active (self->speaker, speaker);
++    gtk_toggle_button_set_active (self->mute, mute);
++  }
++
++  if (self->bt_requested && !requested && single && !speaker && !self->bt_pending)
++    self->bt_failed = TRUE;
++  if (!single || blocked || (requested && !self->bt_requested) ||
++      (speaker && !self->audio_speaker))
++    self->bt_failed = FALSE;
++  self->bt_requested = requested;
++  self->audio_speaker = speaker;
++
++  if (!available) {
++    label = _("Add call");
++    hint = label;
++  } else if (blocked) {
++    label = _("Blocked");
++    hint = _("Bluetooth audio release was not confirmed");
++  } else if (!single) {
++    label = _("Bluetooth");
++    hint = _("Bluetooth requires one active call");
++  } else if (self->bt_pending) {
++    label = self->bt_wanted ? _("Connecting") : _("Stopping");
++    hint = _("Waiting for the audio controller");
++  } else if (self->bt_failed || (active && !requested)) {
++    label = _("Failed");
++    hint = _("Bluetooth audio request failed");
++  } else if (active) {
++    label = _("Connected");
++    hint = _("Disconnect Bluetooth audio");
++  } else if (requested) {
++    label = _("Connecting");
++    hint = _("Cancel Bluetooth audio");
++  } else {
++    label = _("Bluetooth");
++    hint = _("Use Bluetooth audio");
++  }
++
++  gtk_image_set_from_icon_name (self->audio_route_icon,
++                                available ? "bluetooth-symbolic" : "list-add-symbolic");
++  gtk_label_set_text (self->audio_route_label, label);
++  gtk_widget_set_tooltip_text (button, hint);
++  gtk_accessible_update_property (GTK_ACCESSIBLE (button),
++                                  GTK_ACCESSIBLE_PROPERTY_LABEL, hint,
++                                  GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, label, -1);
++  gtk_toggle_button_set_active (self->audio_route,
++                                single && requested && active && !blocked && !speaker);
++  gtk_widget_set_sensitive (button, enabled);
++  self->audio_syncing = FALSE;
++}
++
++
++static void
++route_control_finished_cb (gboolean success,
++                           GError  *error,
++                           gpointer data)
++{
++  g_autoptr (CuiCallDisplay) self = finish_audio_operation (data);
++
++  /* The session service may refuse MuteMic or EnableSpeaker and leave the
++   * controller unchanged. In that case no PropertiesChanged will arrive. */
++  if (self && !success)
++    update_audio_route (self);
++}
++
++
++static void
++route_finished_cb (GObject      *source,
++                   GAsyncResult *result,
++                   gpointer      data)
++{
++  g_autoptr (CuiCallDisplay) self = finish_audio_operation (data);
++  g_autoptr (GVariant) reply =
++    g_dbus_connection_call_finish (G_DBUS_CONNECTION (source), result, NULL);
++  gboolean accepted = FALSE;
++
++  if (!self)
++    return;
++
++  if (reply)
++    g_variant_get (reply, "(b)", &accepted);
++  self->bt_pending = FALSE;
++  self->bt_failed = !accepted;
++  /* SetBluetooth returning true confirms the request, never the audio. */
++  update_audio_route (self);
++}
++
++
++static void
++audio_route_toggled_cb (GtkToggleButton *button,
++                        CuiCallDisplay  *self)
++{
++  const char *owner;
++
++  if (self->audio_syncing || !self->audio_identity)
++    return;
++
++  update_audio_route (self);
++  if (!gtk_widget_is_sensitive (GTK_WIDGET (button)))
++    return;
++
++  g_variant_get_child (self->audio_identity, 0, "&s", &owner);
++  self->bt_wanted = !self->bt_requested;
++  self->bt_pending = TRUE;
++  self->bt_failed = FALSE;
++  update_audio_route (self);
++  /* Address the unique owner that issued the call. A name handover can
++   * never redirect a late click to the replacement service. */
++  g_dbus_connection_call (g_dbus_proxy_get_connection (self->audio_proxy),
++                          owner, A22X_ROOT, A22X_AUDIO, "SetBluetooth",
++                          g_variant_new ("(b)", self->bt_wanted), G_VARIANT_TYPE ("(b)"),
++                          G_DBUS_CALL_FLAGS_NO_AUTO_START, 3000, self->audio_lifetime,
++                          route_finished_cb, audio_operation (self));
++}
++
++
++static void
++route_proxy_ready_cb (GObject      *source,
++                      GAsyncResult *result,
++                      gpointer      data)
++{
++  g_autoptr (CuiCallDisplay) self = finish_audio_operation (data);
++  g_autoptr (GDBusProxy) proxy = g_dbus_proxy_new_for_bus_finish (result, NULL);
++  gboolean audio;
++
++  if (!self || !proxy)
++    return;
++
++  audio = g_str_equal (g_dbus_proxy_get_interface_name (proxy), A22X_AUDIO);
++  if (audio)
++    g_set_object (&self->audio_proxy, proxy);
++  else
++    g_set_object (&self->voice_proxy, proxy);
++
++  g_signal_connect_object (proxy, "g-properties-changed", G_CALLBACK (update_audio_route),
++                           self, G_CONNECT_SWAPPED);
++  g_signal_connect_object (proxy, "notify::g-name-owner", G_CALLBACK (update_audio_route),
++                           self, G_CONNECT_SWAPPED);
++  /* CallAdded/CallDeleted follow Voice.Calls. Refresh without polling. */
++  if (!audio)
++    g_signal_connect_object (proxy, "g-signal", G_CALLBACK (update_audio_route),
++                             self, G_CONNECT_SWAPPED);
++  update_audio_route (self);
++}
++
++
++static void
++watch_audio_route (CuiCallDisplay *self,
++                   CuiCall        *call)
++{
++  GVariant *identity = g_object_get_data (G_OBJECT (call), "calls-a22x-audio");
++  const char *modem;
++  GDBusProxyFlags flags = G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START |
++                          G_DBUS_PROXY_FLAGS_GET_INVALIDATED_PROPERTIES;
++
++  if (!identity || !g_variant_is_of_type (identity, G_VARIANT_TYPE ("(soo)")))
++    return;
++
++  self->audio_identity = g_variant_ref (identity);
++  self->audio_lifetime = g_cancellable_new ();
++  g_variant_get_child (identity, 1, "&o", &modem);
++  /* GDBusProxy performs GetAll and tracks owner changes. Never route a
++   * previous display to the next owner, even if it reuses an object path. */
++  g_dbus_proxy_new_for_bus (G_BUS_TYPE_SYSTEM, flags, NULL, A22X_NAME, A22X_ROOT,
++                            A22X_AUDIO, self->audio_lifetime,
++                            route_proxy_ready_cb, audio_operation (self));
++  g_dbus_proxy_new_for_bus (G_BUS_TYPE_SYSTEM, flags, NULL, A22X_NAME, modem,
++                            A22X_NAME ".Modem.Voice", self->audio_lifetime,
++                            route_proxy_ready_cb, audio_operation (self));
++}
++
++
++static void
++clear_audio_route (CuiCallDisplay *self)
++{
++  if (!self->audio_identity)
++    return;
++
++  g_cancellable_cancel (self->audio_lifetime);
++  g_clear_object (&self->audio_lifetime);
++  if (self->audio_proxy)
++    g_signal_handlers_disconnect_by_data (self->audio_proxy, self);
++  if (self->voice_proxy)
++    g_signal_handlers_disconnect_by_data (self->voice_proxy, self);
++  g_clear_object (&self->audio_proxy);
++  g_clear_object (&self->voice_proxy);
++  self->bt_pending = self->bt_requested = self->bt_failed = FALSE;
++  update_audio_route (self);
++  g_clear_pointer (&self->audio_identity, g_variant_unref);
++}
