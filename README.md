@@ -132,6 +132,11 @@ desktop notifications and MMS profile selection. They recognize incoming
 WAP Push messages. Sending and receiving pictures in Chatty still needs
 an independent MMS data connection and an end-to-end test.
 
+The [incoming SMS collector](rootfs/a22x-inbox/) saves primary SIM
+messages before acknowledging them. It can use queue notifications on
+a compatible kernel. Keep one writer for the inbox. The staging tool
+builds a separate, inactive directory and checks its rollback.
+
 The [call audio sources](rootfs/a22x-audio/) include the handset worker,
 session adapter and an experimental Bluetooth HFP bridge. The bridge builds
 for ARM64 and has been tested with virtual audio. Handset use requires
