@@ -4,6 +4,7 @@ REGISTER → 401 with an AKA challenge → the SIM answers it through the modem 
 transport, HMAC-SHA1-96, no encryption, which the P-CSCF offers) → REGISTER over the protected ports → 200 OK.
 The kernel has no ESP, so the four security associations are done here on raw sockets.
 Prints status lines only: SIP messages carry the subscriber's identities."""
+import errno
 import ipaddress
 import json
 from pathlib import Path
@@ -1098,12 +1099,31 @@ def transaction_key(message):
     return (header(message, 'Call-ID') or header(message, 'i'), header(message, 'CSeq'), via)
 
 
+def advertised_proxies(alias):
+    """The driver places a link-local address before its two P-CSCF slots."""
+    words = alias.split()
+    if len(words) != 3:
+        return []
+    peers = []
+    for field in words[1:]:
+        try:
+            address = ipaddress.IPv6Address(field)
+        except ValueError:
+            continue
+        if (address.is_unspecified or address.is_multicast or address.is_loopback
+                or address.ipv4_mapped is not None or address.scope_id is not None):
+            continue
+        peer = str(address)
+        if peer not in peers:
+            peers.append(peer)
+    return peers
+
+
 class Ims:
     """One registration with its security associations; requests from our client port, requests to our server port."""
     def __init__(self):
         with open('/sys/class/net/a22x1/ifalias') as alias:
-            advertised = [ipaddress.IPv6Address(word) for word in alias.read().split()[1:]]
-        self.proxies = list(dict.fromkeys(str(a) for a in advertised if not a.is_unspecified and not a.is_multicast))
+            self.proxies = advertised_proxies(alias.read())
         if not self.proxies:
             raise RuntimeError('no proxy advertised')
         self.pcscf = self.proxies[0]
@@ -1184,6 +1204,10 @@ class Ims:
                     sock.connect((proxy, 5060))
                     answer = self.initial_response(sock, first)
                 except (ConnectionRefusedError, TimeoutError):
+                    answer = None
+                except OSError as error:
+                    if error.errno not in (errno.ENETUNREACH, errno.EHOSTUNREACH):
+                        raise
                     answer = None
                 if answer is not None:
                     self.pcscf = proxy

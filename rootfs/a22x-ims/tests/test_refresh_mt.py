@@ -230,7 +230,7 @@ class Fixture:
             stack.enter_context(patch.object(A.co, name, return_value=True))
         stack.enter_context(patch.object(I, 'aka', return_value=(bytes(8), bytes(16), bytes(16))))
         stack.enter_context(patch.object(I, 'Esp', self.peer.create_esp))
-        stack.enter_context(patch.object(I, 'open', mock_open(read_data='proxy 2001:db8::9'), create=True))
+        stack.enter_context(patch.object(I, 'open', mock_open(read_data='2001:db8:ff::100 2001:db8::9 ::'), create=True))
         stack.enter_context(patch.object(I.subprocess, 'run', return_value=SimpleNamespace(stdout='inet6 2001:db8::1/64')))
         stack.enter_context(patch.object(I, 'imsi', return_value='001010000000000'))
         stack.enter_context(patch.object(I, 'home_plmn', return_value='00101'))

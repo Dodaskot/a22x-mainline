@@ -27,7 +27,7 @@ class HomeNetwork(unittest.TestCase):
         dialplan.regions_by_plmn.cache_clear()
         self.addCleanup(dialplan.regions_by_plmn.cache_clear)
         self.alias = self.enterContext(patch.object(ims, 'open', mock_open(
-            read_data='proxy 2001:db8::1 2001:db8::1 2001:db8::2')))
+            read_data='2001:db8:ff::100 2001:db8::1 2001:db8::2')))
         self.ip = self.enterContext(patch.object(ims.subprocess, 'run', return_value=SimpleNamespace(
             stdout='inet6 2001:db8::3/64')))
         self.send = self.enterContext(patch.object(ims, 'command', side_effect=AssertionError))

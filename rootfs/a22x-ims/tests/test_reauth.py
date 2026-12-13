@@ -104,7 +104,7 @@ class Reauthentication(unittest.TestCase):
         udp.send.side_effect = lambda payload: setattr(udp, 'answer', self.registrar.reply(payload.decode()))
         udp.recv.side_effect = lambda size: udp.answer.encode()
         self.enterContext(patch.object(ims, 'Esp', side_effect=self.registrar.make_transport))
-        self.enterContext(patch.object(ims, 'open', mock_open(read_data='proxy 2001:db8::9'), create=True))
+        self.enterContext(patch.object(ims, 'open', mock_open(read_data='2001:db8:ff::100 2001:db8::9 ::'), create=True))
         self.enterContext(patch.object(ims.subprocess, 'run', return_value=Mock(stdout='inet6 2001:db8::1/64')))
         self.enterContext(patch.object(ims, 'imsi', return_value=TEST_USER))
         self.enterContext(patch.object(ims, 'home_plmn', return_value='00101'))

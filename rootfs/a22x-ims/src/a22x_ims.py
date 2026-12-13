@@ -34,8 +34,8 @@ CHECK = 10.0                    # seconds between looks at LTE and the IMS sessi
 READY_RADIO_RECHECK = 0.1        # only while an ESP packet is queued and the radio gate is closed
 CS_RETURN_GRACE = 45.0          # keep the bound ESP socket across a short CS excursion on the same PDN
 RING_MAX = 120                  # an unanswered incoming call is given up (the network normally cancels it first)
-# final answers after which the ordinary way is tried, unless the other phone has rung already
-FALLBACK = {380, 403, 408, 415, 420, 421, 488, 500, 501, 502, 503, 504, 580, 606}
+# Only report fallback before attempting INVITE. A SIP status alone
+# provides neither a CS retry instruction nor fresh dual-domain attachment.
 ENDED = {486: 'busy', 600: 'busy', 603: 'declined', 404: 'no-such-number', 484: 'no-such-number', 604: 'no-such-number',
          480: 'unavailable', 487: 'local'}
 from dialplan import full_number
@@ -200,17 +200,17 @@ def on_lte():
 
 
 def ims_session():
-    """(P-CSCF, our global address) of the IMS session, or None; read from files, no helper processes."""
+    """Return all advertised proxies and our global address, or None before both are available."""
     import ipaddress
     try:
         with open(ALIAS) as alias, open(IF_INET6) as ifaddrs:
-            words = alias.read().split()
+            peers = tuple(I_.advertised_proxies(alias.read()))
             lines = ifaddrs.readlines()
         for line in lines:
             f = line.split()
-            if len(f) >= 6 and f[5] == 'a22x1' and f[3] == '00' and len(words) >= 2:
+            if len(f) >= 6 and f[5] == 'a22x1' and f[3] == '00' and peers:
                 a = f[0]
-                return words[1], str(ipaddress.IPv6Address(':'.join(a[i:i + 4] for i in range(0, 32, 4))))
+                return peers, str(ipaddress.IPv6Address(':'.join(a[i:i + 4] for i in range(0, 32, 4))))
     except (OSError, ValueError):
         pass
     return None
@@ -1913,6 +1913,51 @@ class UssiDialog:
         self.event('need', text)
 
 
+class _LocallyEndedInvite:
+    """Finish an outgoing transaction after its voice path has already closed."""
+    def __init__(self, ims, cid, tag, branch, target, request, seq, cancelled):
+        self.ims, self.cid, self.tag, self.branch = ims, cid, tag, branch
+        self.target, self.request, self.seq = target, request, seq
+        self.cancelled, self.final, self.acks = cancelled, False, {}
+        self.until = elapsed() + 32
+
+    def cancel(self):
+        if not self.cancelled and not self.final:
+            self.cancelled = True
+            self.until = elapsed() + 32
+            self.ims.send(self.request('CANCEL', self.target, 1, branch=self.branch))
+
+    def receive(self, message):
+        status = I_.status(message)
+        if (not status or _one(message, 'Call-ID') != self.cid or _seq(message, 'INVITE') != 1
+                or _via_branch(message) != 'z9hG4bK' + self.branch
+                or _tag(_one(message, 'From')) != self.tag):
+            return
+        if status < 200:
+            self.cancel()  # Never send CANCEL before the first provisional reply.
+            return
+        tag = _tag(_one(message, 'To'))
+        if not tag:
+            return
+        if status >= 300:
+            self.final = True
+            self.ims.send(self.request('ACK', self.target, 1, to_tag=tag, branch=self.branch))
+            return
+        if tag in self.acks:
+            self.ims.send(self.acks[tag])
+            return
+        uri = _target(message)
+        route = _routes(message, False) or None
+        self.final = True
+        ack = self.request('ACK', uri, 1, to_tag=tag, route=route)
+        self.ims.send(ack)
+        # Match the existing per-dialog fork bound. Each repeated 2xx
+        # gets its original ACK, while each distinct leg gets one BYE.
+        if len(self.acks) < 8:
+            self.acks[tag] = ack
+            self.ims.send(self.request('BYE', uri, self.seq + 1, to_tag=tag, route=route))
+
+
 class UssiDialogs:
     """The existing IMS event loop is the only reader, including during calls."""
     def __init__(self, service):
@@ -1920,8 +1965,10 @@ class UssiDialogs:
         self.cookie = None
         self.active = None
         self.retired = {}
+        self.ended_invites = {}
 
     def reset(self, withdraw=False):
+        self.ended_invites.clear()
         if self.active:
             if withdraw:
                 self.active.abort('lost')
@@ -1947,6 +1994,11 @@ class UssiDialogs:
             self.retired.pop(next(iter(self.retired)))
 
     def expire(self):
+        if self.ended_invites:
+            now = elapsed()
+            for cid, dialog in tuple(self.ended_invites.items()):
+                if now >= dialog.until or self.service.ims is not dialog.ims:
+                    self.ended_invites.pop(cid, None)
         if not (self.retired or self.active):
             return
         now = elapsed()
@@ -2016,8 +2068,37 @@ class UssiDialogs:
                 else:
                     say('ussi', token, 'failed', '-')
 
+    def local_release(self, dialog, heard, first):
+        # The existing single reader drains late voice replies in idle,
+        # during another call and during supplementary services.
+        self.ended_invites[dialog.cid] = dialog
+        if first:
+            self.late_voice(dialog.ims, first)
+        elif heard:
+            try:
+                dialog.cancel()
+            except (OSError, RuntimeError, ValueError):
+                log('local CANCEL send failed')
+
+    def late_voice(self, ims, message):
+        if not self.ended_invites or not message or not message.startswith('SIP/2.0 '):
+            return False
+        dialog = self.ended_invites.get(I_.header(message, 'Call-ID'))
+        if dialog is None:
+            return False
+        try:
+            if (dialog.ims is ims and self.service.ims is ims and elapsed() < dialog.until
+                    and self.service.usable()):
+                dialog.receive(message)
+        except (OSError, RuntimeError, ValueError):
+            # A stale or invalid answer must not take down a newer call.
+            pass
+        return True
+
     def read(self, ims, timeout):
         message = ims.receive(timeout)
+        if self.late_voice(ims, message):
+            return None
         if not message or not (self.active or self.retired):
             return message
         cid = I_.header(message, 'Call-ID')
@@ -2232,10 +2313,21 @@ class Service:
             self.renewal_wake.plan(self.refresh_at)
         return life
 
+    def same_session(self):
+        """Changes to an unused backup do not invalidate the registered transport."""
+        current = ims_session()
+        if not current or not self.session:
+            return False
+        peer = getattr(self.ims, 'pcscf', None)
+        if not peer or not isinstance(current[0], tuple):
+            return current == self.session
+        return (current[1] == self.session[1] and peer in current[0]
+                and peer in self.session[0])
+
     def usable(self):
         deadline = self.valid_until if self.cs_return_until is None else self.cs_return_until
         return (self.registered and elapsed() < deadline
-                and on_lte() and ims_session() == self.session)
+                and on_lte() and self.same_session())
 
     def refresh(self):
         try:
@@ -2304,7 +2396,7 @@ class Service:
         if self.marker.current and self.ims:
             removed = False
             try:
-                removed = on_lte() and self.session == ims_session() and self.ims.deregister()
+                removed = on_lte() and self.same_session() and self.ims.deregister()
             except Exception as e:
                 log('deregister:', type(e).__name__)
             try:
@@ -2341,7 +2433,7 @@ class Service:
         self.marker.expire_prior()
         now = elapsed()
         if self.binding_loss:
-            if elapsed() < self.notify_until and ims_session() == self.session and on_lte():
+            if elapsed() < self.notify_until and self.same_session() and on_lte():
                 return
             self.finish_binding_loss()
         if self.hold_session is not None:
@@ -2363,7 +2455,7 @@ class Service:
             due = now >= self.refresh_at and vars(self.ims).get('refresh_exchange') is None
             if (self.cs_return_until is not None or due or time.monotonic() - self.checked >= CHECK):
                 self.checked = time.monotonic()
-                if (ims_session() != self.session
+                if (not self.same_session()
                         or (self.cs_return_until is not None and boot_now >= self.cs_return_until)):
                     self.lost('session-changed')
                     self.retry_at = 0
@@ -2400,7 +2492,7 @@ class Service:
         if self.binding_loss:
             if time.monotonic() - self.checked >= 5:
                 self.checked = time.monotonic()
-                if not on_lte() or ims_session() != self.session:
+                if not on_lte() or not self.same_session():
                     raise SessionLost('the IMS session is gone')
             return
         self._advance_refresh()
@@ -2410,7 +2502,7 @@ class Service:
         if time.monotonic() - self.checked < 5:
             return
         self.checked = time.monotonic()
-        if not on_lte() or ims_session() != self.session:
+        if not on_lte() or not self.same_session():
             raise SessionLost('the IMS session is gone')
         if elapsed() >= self.refresh_at:
             self._refresh_due()
@@ -2845,38 +2937,51 @@ class Service:
             ims.send(invite); t0 = elapsed(); sent, again = 1, 1.0
             final = None; heard = cancelled = stalled = hung = False; cseq = 1; remote = answer = None; d = {}
             t_cancel = 0.0; r = None; tt = None
+            def release(first=None):
+                dialog = _LocallyEndedInvite(ims, cid, tag, branch, target, req, cseq, cancelled)
+                self.ussi.local_release(dialog, heard, first)
+                say('ended local')
+
             invite_deadline = time.monotonic() + 32  # 64*T1 for an unanswered INVITE
             rejected = False
             while not final:
                 self.check_session()
                 now = elapsed() - t0
                 rejected = rejected or self.dialog_rejected(local_identity)
-                hung = hang() or hung or rejected
+                local = hang()
+                if local and not self.stopping and not rejected:
+                    release()
+                    return
+                hung = local or hung or rejected
                 if rejected and not heard and time.monotonic() >= invite_deadline:
                     say('ended failed:registration-rejected')
                     return
-                if not heard and now > again and (not rejected or sent < 4):          # UDP: the INVITE again until anything answers
+                # A hangup or rejection can arrive exactly on a retransmit tick.
+                if not heard and not hung and now > again:
                     if sent >= 4:
-                        say('ended local' if hung else 'fallback no-answer-from-network'); return
+                        say('ended failed:no-answer-from-network'); return
                     if not self.binding_loss and not self.usable():
                         raise SessionLost('the IMS session is gone')
                     ims.send(invite); sent += 1; again = now + 1.5
                 if now > getattr(getattr(ims, 'voice_policy', None), 'ringback', 120) and not cancelled:
                     hung = True
-                if heard and not d and now > 10 and not cancelled:     # accepted by the network, nothing comes of it
-                    ims.send(req('CANCEL', target, 1, branch=branch)); cancelled = stalled = True; t_cancel = time.monotonic(); log('no progress: CANCEL')
-                if hung and heard and not cancelled:
-                    ims.send(req('CANCEL', target, 1, branch=branch)); cancelled = True; t_cancel = time.monotonic(); log('CANCEL sent')
+                if heard and not cancelled and (hung or (not d and now > 10)):
+                    # Until INVITE has a final answer, cancellation is ambiguous.
+                    cancelled = True
+                    stalled = not hung
+                    ims.send(req('CANCEL', target, 1, branch=branch))
+                    t_cancel = time.monotonic()
+                    log('no progress: CANCEL' if stalled else 'CANCEL sent')
                 if hung and not heard and not rejected:
                     say('ended local'); return
                 # Allow the original INVITE its full transaction timeout after
                 # CANCEL (RFC 3261 §9.1). A delayed 2xx still needs ACK and BYE.
-                cancel_wait = 32 if rejected else (3 if stalled else 6)
+                cancel_wait = 32 if rejected or stalled else 6
                 if cancelled and time.monotonic() - t_cancel >= cancel_wait:
                     if rejected:
                         say('ended failed:registration-rejected')
                     else:
-                        say('fallback no-progress' if stalled and not hung else 'ended local')
+                        say('ended failed:cancel-timeout' if stalled and not hung else 'ended local')
                     return
                 r = self.ussi.read(ims, 0.3)
                 if not r:
@@ -2894,8 +2999,13 @@ class Service:
                     elif m != 'ACK':
                         reply(r)
                     continue
-                if not h(r, 'CSeq').endswith('INVITE'):
+                if not re.fullmatch(r'1[ \t]+INVITE', h(r, 'CSeq')):
                     continue
+                # A hangup may have arrived while receive() was waiting.
+                # Process it before publishing progress or starting media.
+                if not rejected and hang():
+                    release(r)
+                    return
                 heard = True; st = status(r); log('%.1f s SIP %d' % (now, st))
                 tt = re.search(r'tag=([^;>\s]+)', h(r, 'To'))
                 if tt and st < 300:
@@ -2926,12 +3036,12 @@ class Service:
                 if final == 200:                       # answered without a media description: leave the call
                     ims.send(req('ACK', d['uri'], 1, to_tag=d['tag'], route=d['route']))
                     ims.send(req('BYE', d['uri'], cseq + 1, to_tag=d['tag'], route=d['route'])); say('ended failed:no-media'); return
-                if stalled and not hung:
-                    say('fallback no-progress'); return
-                if cancelled or hung:
+                # A late busy, decline or unavailable response wins over the
+                # no-progress timer. A completed stall cancellation is distinct.
+                if stalled and not hung and not self.rang and final == 487:
+                    say('ended failed:no-progress'); return
+                if hung:
                     say('ended local'); return
-                if final in FALLBACK and not self.rang:
-                    say('fallback answer-%d' % final); return
                 say('ended ' + ENDED.get(final, 'failed:%d' % final)); return
             ack = req('ACK', d['uri'], 1, to_tag=d['tag'], route=d['route']); ims.send(ack)
             if cancelled or hung:                      # answered in the moment of hanging up
@@ -3020,7 +3130,7 @@ class Service:
                 try:
                     self.outgoing(c[1])
                 except SessionLost:
-                    say('fallback session-lost' if not self.rang else 'ended failed:session-lost')
+                    say('ended failed:session-lost')
                     if self.registered:
                         self.lost('session-lost')
                 except Exception as e:

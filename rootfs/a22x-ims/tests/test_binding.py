@@ -97,7 +97,7 @@ class ContactBinding(unittest.TestCase):
 
     def test_challenged_withdrawal_checks_old_port_after_port_rotation(self):
         ua = ims.Ims.__new__(ims.Ims)
-        ua.pc, ua.ps, ua.me, ua.pcscf, ua.impu = 5071, 5072, '::1', '::2', 'sip:test'
+        ua.pc, ua.ps, ua.me, ua.pcscf, ua.impu = 5071, 5072, '2001:db8::1', '2001:db8::2', 'sip:test'
         ua.client = 'synthetic'
         ua.contact = mock.Mock(return_value=NEW)
         ua.authorization = mock.Mock(return_value='')

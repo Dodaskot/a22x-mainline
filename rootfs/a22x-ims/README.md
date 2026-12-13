@@ -6,6 +6,12 @@ On the earlier single-call build, one outgoing and two incoming calls used the s
 
 The current build adds a second voice dialog and user-initiated supplementary services over IMS (USSI). Those paths have passed offline tests only. They share the original registration and receive loop. The service uses the primary slot and ignores replies from the other slot.
 
+## Proxy changes and call release
+
+The driver supplies three IPv6 fields in the IMS interface alias. The link-local address comes first, followed by two P-CSCF slots. The service identifies the current session by the selected proxy and the handset's global IPv6 address. Changing only the backup leaves that session usable. During initial registration, the service can try the other advertised proxy if the first is unreachable. The controller and route helper must also preserve the address and provide a working route.
+
+If a user hangs up before an outgoing INVITE completes, the service releases the local call and briefly tracks its transaction. On the same usable session a matching late 200 response gets an ACK and a BYE. A retransmission for that dialog gets the same ACK without a second BYE. These paths have only been exercised with synthetic peers. They still need a live network check with the matching controller.
+
 ## Reproduce the offline tests
 
 Use Linux with CPython 3.11 or newer. From this directory run
@@ -14,7 +20,7 @@ Use Linux with CPython 3.11 or newer. From this directory run
 python3 -IB check.py
 ```
 
-The runner assembles the service in a temporary directory, supplies synthetic profile data and tests the resulting imports. It needs no phone, APK, mobile network, root access or Python packages outside the standard library. It covers call delivery, concurrent registration renewal, contact expiry, modem verdict timing, return from circuit-switched calls and the wake deadline. Additional tests exercise holding and switching, concurrent USSI and calls, home network changes and profile validation. A skipped test fails the run.
+The runner assembles the service in a temporary directory, supplies synthetic profile data and tests the resulting imports. It needs no phone, APK, mobile network, root access or Python packages outside the standard library. It covers call delivery, concurrent registration renewal, contact expiry, modem verdict timing, return from circuit-switched calls and the wake deadline. Additional tests exercise holding and switching, concurrent USSI and calls, home network changes and profile validation. The session recovery tests cover an unreachable first proxy, changes to either slot and a late answer after local hangup. A skipped test fails the run.
 
 ## Build the service locally
 
@@ -25,7 +31,9 @@ Use your own copy of Samsung's SM-A226B A226BXXSBDZC3 `imsservice.apk` and the A
 | Input APK | `52f5f4b2bc28b624319d46b8ef59da2486b0e9a179a824b3586beaa8d87c98b7` |
 | Tested dexdump | `ef273cb9e5a01ccbba046ea7c80d73203f0c908d2779b4c58e21091753c86049` |
 | Local media-stock.json without a data index | `ff019c555c50edb67d4acf11715ba39aa03aea82f0d64c3f84e94095eb9a4102` |
-| Output SHA256SUMS file without a data index | `6d08456ea327a242972ce274a450fc3d6b70c64dcaef9ccfb3dc2051f8d72e85` |
+| Expected SHA256SUMS file without a data index | `dfb781590aff71ac85cd2e4a90bcc2f2fe440dc813aadd0350535173803fe869` |
+
+The expected manifest digest above was recalculated from the seven current module digests and the reference profile digest. The offline check uses a temporary synthetic profile, so its manifest differs.
 
 Set `APK` and `DEXDUMP` to the input file and executable paths. Set `OUTPUT` to a new directory outside the repository. Its parent must already exist and support hard links.
 
