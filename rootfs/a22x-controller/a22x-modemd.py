@@ -2999,7 +2999,7 @@ class Modemd:
                 f.write('%s channel %d serial %04x\n%s\n' % (time.strftime('%F %T'), mid, serial, body))
         except OSError:
             pass
-        self.notify_user('Екстрене сповіщення' + (' (тест)' if mid in (4380, 4393, 4398, 919) else ''), body)
+        self.notify_user('Екстрене сповіщення' + (' (тест)' if mid in (4380, 4393, 4398, 4399) else ''), body)
 
     @staticmethod
     def notify_user(title, text):

@@ -17,6 +17,7 @@ python3 -IB test_bluetooth_release.py
 python3 -IB test_voice_restart.py
 python3 -IB test_sim_history.py
 python3 -IB test_ussd_card.py
+python3 -IB test_broadcast_title.py
 python3 -IB test_bundle_inbox.py
 /bin/sh -n firewall.sh
 /bin/sh -n ims-up.sh
@@ -94,3 +95,9 @@ This check preserves the other readers' cursors. It cannot identify a previous c
 When the controller observes the card leaving the ready state, it closes any pending USSD interaction and clears the old menu. A pending modem request or an interactive menu can delay a new request for 30 seconds of awake time. While an answer is pending, the controller can still read a previous card discovery response but defers new discovery commands.
 
 Keep the card in place until the network finishes the interaction. The modem event format cannot distinguish every late response from a previous card. The tests use simulated events and do not send service requests.
+
+## Cell Broadcast labels
+
+A message on identifier 919 can carry a public warning. The controller keeps its urgent title. Identifiers 4398 and 4399 are the two state and local test identifiers. The monthly test pair also retains its test label. The page text never controls this classification.
+
+These tests use generated GSM and Unicode pages with a local notification sink. They do not establish channel selection, radio delivery, display on a locked handset or audible warning. Keep a working independent warning receiver available.
