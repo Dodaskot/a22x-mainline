@@ -3027,6 +3027,13 @@ class Modemd:
             self.ussi_end(error='IMS registration ended')
         self.ussi_cookie, self.ussi_mode = None, None
         self.ussi_probe, self.ussi_selected = None, False
+        if getattr(self, 'sim_prev', 'READY') != 'READY':
+            # A local 0c08 reply has no SIM-generation or operation key.
+            # Forget the old menu and bound late traffic to one response window.
+            state = PROPS[MODEM][I + '.Modem.Modem3gpp.Ussd']['State'].unpack()
+            if self.ussd_inv is not None or state == 3:
+                self.ussd_hold = time.monotonic() + USSD_WAIT
+            self.ussi_finish_probe('SIM changed')
 
     def ussi_available(self):
         if not (self.ussi_cookie and self.ims_registered and self.present and self.ims_enabled()
@@ -3197,6 +3204,10 @@ class Modemd:
                 self.update(MODEM, I + '.Modem.Modem3gpp.Ussd', State=V('u', 1), NetworkRequest=V('s', ''))
                 inv.return_value(None)
                 return
+            if (getattr(self, 'sim_prev', 'READY') != 'READY' or
+                    time.monotonic() < getattr(self, 'ussd_hold', 0)):
+                inv.return_dbus_error(I + '.Error.Core.Failed', 'USSD waiting for a stable SIM')
+                return
             if self.ussd_inv:
                 inv.return_dbus_error(I + '.Error.Core.Failed', 'a USSD request is waiting for the network')
                 return
@@ -3225,6 +3236,7 @@ class Modemd:
         if not cursor:
             inv.return_dbus_error(I + '.Error.Core.Failed', 'USSD modem status unavailable')
             return
+        self.ussd_hold = 0  # sec_seen() fenced off older indications
         if method == 'Initiate' and self.ussi_available():
             now = self.ussi_now()
             self.ussi_probe = dict(sent=now, end=now + USSD_WAIT * 1000, generation=self.ussi_cookie,
@@ -3312,6 +3324,13 @@ class Modemd:
             self.sec_seq = seq
             if r[2] != 'ipc0':
                 continue
+            if getattr(self, 'sim_prev', 'READY') != 'READY':
+                continue
+            hold = getattr(self, 'ussd_hold', 0)
+            # A fresh unsolicited indication after expiry is still valid.
+            if hold and (time.monotonic() < hold or
+                         ((int(r[1]) - int(hold * 1000)) & 0xffffffff) >= 0x80000000):
+                continue
             if self.ussi_id or self.ussi_evidence(r[2], r[3], data, seq, r[1]):
                 continue
             if r[3] == '0c08/3' and len(data) >= 3:
@@ -3333,6 +3352,9 @@ class Modemd:
                     print('USSD refused by the modem: %04x' % code, flush=True)
                     self.update(MODEM, I + '.Modem.Modem3gpp.Ussd', State=V('u', 1))
                     self.ussd_done(error='refused by the modem (%04x)' % code)
+        # Drain queued traffic even if the first poll came after a sleep.
+        if getattr(self, 'ussd_hold', 0) and time.monotonic() >= self.ussd_hold:
+            self.ussd_hold = 0
         self.ussd_timeout()
 
     def _radio_deadline(self):
@@ -3820,6 +3842,10 @@ class Modemd:
                             return
             except (OSError, ValueError):
                 pass
+        # Keep draining an earlier answer, but never let a new identity
+        # command block the main loop while a USSD/USSI method is waiting.
+        if getattr(self, 'ussd_inv', None) is not None:
+            return
         if time.monotonic() - self.imsi_at < 30:
             return
         self.imsi_seq = None

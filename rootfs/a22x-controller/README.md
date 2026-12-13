@@ -16,6 +16,7 @@ python3 -IB test_call_owner.py
 python3 -IB test_bluetooth_release.py
 python3 -IB test_voice_restart.py
 python3 -IB test_sim_history.py
+python3 -IB test_ussd_card.py
 /bin/sh -n firewall.sh
 /bin/sh -n ims-up.sh
 ```
@@ -84,3 +85,9 @@ The two headset tests model process exit, slow replies and a call becoming activ
 Before requesting the card identity, the controller reads the last complete record from the shared event history. Only a successful command write opens a request. A lost event, an invalid boundary or a change in card readiness can delay discovery. A missing reply is retried after 30 seconds.
 
 This check preserves the other readers' cursors. It cannot identify a previous card's late reply that arrives during a newer request. An undetected card change and selection of the first data profile in the kernel still require a handset test.
+
+## USSD during card changes
+
+When the controller observes the card leaving the ready state, it closes any pending USSD interaction and clears the old menu. A pending modem request or an interactive menu can delay a new request for 30 seconds of awake time. While an answer is pending, the controller can still read a previous card discovery response but defers new discovery commands.
+
+Keep the card in place until the network finishes the interaction. The modem event format cannot distinguish every late response from a previous card. The tests use simulated events and do not send service requests.
