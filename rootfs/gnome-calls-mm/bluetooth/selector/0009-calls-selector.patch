@@ -1,0 +1,24 @@
+--- a/src/calls-call-selector-item.c
++++ b/src/calls-call-selector-item.c
+@@ -54,9 +54,10 @@
+ 
+ static void
+ call_state_changed_cb (CallsCallSelectorItem *self,
+-                       CuiCallState           state)
++                       GParamSpec            *pspec G_GNUC_UNUSED,
++                       CuiCall               *call)
+ {
+-  const char * state_str = cui_call_state_to_string (state);
++  const char *state_str = cui_call_state_to_string (cui_call_get_state (call));
+ 
+   gtk_label_set_text (self->status, state_str);
+ }
+@@ -94,7 +95,7 @@
+                            self,
+                            G_CONNECT_SWAPPED);
+ 
+-  call_state_changed_cb (self, cui_call_get_state (call));
++  call_state_changed_cb (self, NULL, call);
+ 
+   g_set_object (&self->display, display);
+   set_party (self);

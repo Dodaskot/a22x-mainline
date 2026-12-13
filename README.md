@@ -162,6 +162,11 @@ adds call waiting controls, USSD and headset selection. Build and install
 the application and its ModemManager provider as a pair. The new controls
 have been tested on an emulated display with simulated calls.
 
+The optional [call list fix](rootfs/gnome-calls-mm/bluetooth/selector/)
+keeps the labels in sync when a waiting call is accepted or a held call
+resumes. Tests used two simulated calls with the ARM64 widgets. This
+update requires the installed D16 application and provider pair.
+
 Remaining work includes general NV persistence, a reproducible full
 installation, extended reliability testing and an overnight standby
 measurement with the modem and daily services enabled.
