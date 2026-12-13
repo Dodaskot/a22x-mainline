@@ -140,11 +140,57 @@ def corroborate(pair, provider_rows, previous_rows):
     require(all(r.protocol == protocol or r.inferred for r in matching))
 
 
-def build_index(providers, current, *, selection=None, previous=None):
+def provider_internet(providers, services):
+    """Verify the Android projection before using service roles lost in the export."""
+    require(type(services) is bytes and 0 < len(services) <= LIMIT)
+    text = services.decode('utf-8-sig').replace('<!DOCTYPE serviceproviders SYSTEM "serviceproviders.2.dtd">', '', 1)
+    require('\x00' not in text and not re.search(r'<!DOCTYPE|<!ENTITY', text, re.I))
+    root = ET.fromstring(text)
+    require(root.tag == 'serviceproviders' and root.get('format') == '2.0')
+    types = {None: 'default', 'wap': 'default', 'internet': 'default,supl', 'mms': 'default,mms',
+             'mms-internet-hipri': 'default,mms,supl,hipri',
+             'mms-internet-hipri-fota': 'default,mms,supl,hipri,fota'}
+    projection = Counter()
+    supported = defaultdict(set)
+    all_plans = frozenset(('prepaid', 'postpaid'))
+    groups = ((provider, group) for provider in root.findall('country/provider')
+              for group in provider.findall('gsm'))
+    for provider, gsm in groups:
+        primary = provider.get('primary', 'true')
+        require(primary in ('true', 'false'))
+        general = primary == 'true' and gsm.find('gid1') is None
+        # The Android export uses only the first network ID of each GSM group.
+        network = gsm.find('network-id')
+        mcc, mnc = (network.get('mcc', ''), network.get('mnc', '')) if network is not None else ('', '')
+        for node in gsm.findall('apn'):
+            usages = node.findall('usage')
+            usage = usages[0].get('type') if usages else None
+            require(len(usages) <= 1 and usage in types and (not usages or usage))
+            name = node.get('value', '')
+            projection[mcc, mnc, name, types[usage], bool(node.findtext('username')),
+                       bool(node.findtext('password'))] += 1
+            plans = {entry.get('type') for entry in node.findall('plan')}
+            require(plans <= all_plans)
+            # The automatic selector only knows the home network. Neither the
+            # subscription plan nor a group identifier is an input to it.
+            if (general and usage and 'internet' in usage.split('-')
+                    and node.find('authentication') is None
+                    and not node.findtext('username') and not node.findtext('password')):
+                supported[mcc, mnc, name.lower()].update(plans or all_plans)
+    exported = Counter((a.get('mcc', ''), a.get('mnc', ''), a.get('apn', ''), a.get('type', ''),
+                        bool(a.get('user')), bool(a.get('password')))
+                       for a in ET.fromstring(providers.decode('utf-8-sig')))
+    require(projection and projection == exported)
+    return {key for key, plans in supported.items() if plans == all_plans}
+
+
+def build_index(providers, current, *, selection=None, previous=None, provider_services=None):
     require((selection is None) == (previous is None))
     require(providers != current)
     first, ignored_first = catalogue(providers)
     second, ignored_second = catalogue(current)
+    supported = provider_internet(providers, provider_services) if provider_services is not None else None
+    withheld = {}
     counts = Counter(automatic=0, automatic_both=0, automatic_providers=0, automatic_current=0,
                      inferred_automatic=0, resolved_by_owner=0, owner_differs_from_current=0,
                      ignored_invalid_network_rows=ignored_first + ignored_second)
@@ -153,6 +199,11 @@ def build_index(providers, current, *, selection=None, previous=None):
         left = first.get(home, set())
         right = second.get(home, set())
         pair = automatic(left | right)
+        if pair and supported is not None and not right and (home[:3], home[3:], pair[1]) not in supported:
+            # Keep the key blocked. Dropping it would reactivate the controller's local XML fallback.
+            withheld[home] = pair
+            counts['provider_usage_withheld'] += 1
+            pair = None
         index[home] = list(pair) if pair else None
         if pair:
             counts['automatic'] += 1
@@ -166,6 +217,7 @@ def build_index(providers, current, *, selection=None, previous=None):
         counts['ignored_invalid_network_rows'] += ignored_previous
         for home, pair in owner_choices(selection):
             require(home in index and index[home] in (None, list(pair)))
+            require(home not in withheld or withheld[home] == pair)
             corroborate(pair, first.get(home, set()), older.get(home, set()))
             counts['resolved_by_owner'] += int(index[home] is None)
             counts['owner_differs_from_current'] += int(automatic(second.get(home, set())) != pair)
@@ -177,12 +229,13 @@ def build_index(providers, current, *, selection=None, previous=None):
     return index, dict(counts)
 
 
-def enrich(base, providers, current, *, selection=None, previous=None):
+def enrich(base, providers, current, *, selection=None, previous=None, provider_services=None):
     profile = parse_object(base)
     require({'mno_by_plmn', 'voice_by_plmn'} <= profile.keys() <= (MEDIA | MAPS))
     require(all(type(profile[k]) is dict for k in profile.keys() & MAPS))
     require(all(type(profile[k]) is str for k in profile.keys() & MEDIA))
-    profile[FIELD], report = build_index(providers, current, selection=selection, previous=previous)
+    profile[FIELD], report = build_index(providers, current, selection=selection, previous=previous,
+                                         provider_services=provider_services)
     payload = (json.dumps(profile, ensure_ascii=False, sort_keys=True, separators=(',', ':'),
                           allow_nan=False) + '\n').encode('utf-8')
     require(len(payload) <= LIMIT)
@@ -220,6 +273,8 @@ def main():
         parser.add_argument(role, type=Path)
     parser.add_argument('--selection', type=Path, help='Explicit owner decisions in a local JSON file')
     parser.add_argument('--previous', type=Path, help='Independent previous catalogue for those decisions')
+    parser.add_argument('--provider-services', type=Path,
+                        help='Check provider-only automatic choices against the matching serviceproviders.xml')
     args = parser.parse_args()
     if (args.selection is None) != (args.previous is None):
         parser.error('Supply both --selection and --previous or omit both.')
@@ -228,7 +283,8 @@ def main():
         data, report = enrich(read_limited(args.base), read_limited(args.providers),
                               read_limited(args.current),
                               selection=read_limited(args.selection) if args.selection else None,
-                              previous=read_limited(args.previous) if args.previous else None)
+                              previous=read_limited(args.previous) if args.previous else None,
+                              provider_services=read_limited(args.provider_services) if args.provider_services else None)
         publish_new(args.output, data)
     except (OSError, ValueError, TypeError, RecursionError, OverflowError, LookupError, ET.ParseError):
         print('Build refused. Check the local inputs and choose an unused output path.', file=sys.stderr)

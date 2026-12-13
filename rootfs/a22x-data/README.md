@@ -8,6 +8,7 @@ Use Linux with CPython 3.11 or newer. From a writable copy of this directory run
 
 ```sh
 python3 -IB test_build_data.py
+python3 -IB test_provider_services.py
 ```
 
 The tests use generated labels and temporary files. They need no catalogue, stock package or handset.
@@ -24,6 +25,20 @@ python3 -IB "$IMS/build/assemble.py" --dexdump "$DEXDUMP" --data-profile "$WORK/
 ```
 
 Use a new output name for every build. The generator rejects a base which already has a data index. The assembler checks every other field against its independently built profile. It also accepts a compatible older voice-only base. Keep all generated profiles, XML inputs and owner decisions private.
+
+## Checking the original service roles
+
+The Android export from mobile-broadband-provider-info can label a messaging profile as a default data choice. It can also omit information about which subscriptions qualify for that choice. If your provider export comes from this package, set `SERVICES` to its matching `serviceproviders.xml` and use the following build command.
+
+```sh
+python3 -IB build_data.py "$WORK/voice/media-stock.json" "$PROVIDERS" "$CURRENT" "$WORK/checked.json" --provider-services "$SERVICES"
+```
+
+The tool checks that the two exports agree on the first network ID, APN name, role mapping and presence of user and password fields. It compares all rows including duplicates. Mixing different exports can fail this check. Use the same package version for both files.
+
+The extra check applies to automatic choices supported solely by the provider export. It requires an Internet role for the same network and name, usable without a group identifier, a secondary-provider match or explicit authentication. A choice must cover prepaid and postpaid plans. An entry without a plan restriction covers both. This tool cannot tell which plan a subscriber has.
+
+A choice that lacks support remains in the index as `null` to prevent a local fallback from selecting it again. The report counts those cases under `provider_usage_withheld` when present. Existing conflicts stay unresolved. The check never adds a new home network. Current stock data and independently corroborated local choices retain their existing rules. Omitting `--provider-services` preserves the previous build.
 
 ## How selection works
 
