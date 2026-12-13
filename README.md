@@ -131,6 +131,8 @@ session adapter and an experimental Bluetooth HFP bridge. The bridge builds
 for ARM64 and has been tested with virtual audio. Handset use requires
 the PCM 2 kernel change, a compatible controller and a headset selector.
 Two-way audio with a physical Bluetooth headset remains unverified.
+The optional [PCM 2 patch](kernel/a22x-pcm2/) includes a source check,
+build instructions and a rollback procedure for the BOOT kernel.
 
 For Debian 13 on ARM64, the [GNOME Calls patch series](rootfs/gnome-calls-mm/bluetooth/)
 adds call waiting controls, USSD and headset selection. Build and install

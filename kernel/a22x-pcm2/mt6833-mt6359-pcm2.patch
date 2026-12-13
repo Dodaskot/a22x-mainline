@@ -1,0 +1,30 @@
+--- a/sound/soc/mediatek/mt8192/mt6833-mt6359.c
++++ b/sound/soc/mediatek/mt8192/mt6833-mt6359.c
+@@ -310,6 +310,12 @@
+ 		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+ 		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+ 
++/* The internal MD1 interface uses the AFE PCM 2 DAI in both directions. */
++SND_SOC_DAILINK_DEFS(pcm2,
++		     DAILINK_COMP_ARRAY(COMP_CPU("PCM 2")),
++		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
++		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
+ static struct snd_soc_dai_link mt6833_mt6359_dai_links[] = {
+ 	/* Front End DAI links */
+ 	{
+@@ -391,6 +397,14 @@
+ 		.ignore_suspend = 1,
+ 		.be_hw_params_fixup = mt6833_i2s_hw_params_fixup,
+ 		SND_SOC_DAILINK_REG(i2s0),
++	},
++	{
++		.name = "PCM 2",
++		.no_pcm = 1,
++		.ignore_suspend = 1,
++		/* Release the digital modem path before handset audio resumes. */
++		.ignore_pmdown_time = 1,
++		SND_SOC_DAILINK_REG(pcm2),
+ 	},
+ };
+ 
