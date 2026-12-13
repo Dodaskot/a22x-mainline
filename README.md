@@ -122,6 +122,12 @@ private archive requires local IMS and data inputs. A complete installation
 also needs the kernel, device-specific resources, a compatible desktop and
 a verified rollback. The integrated package has passed offline checks only.
 
+Before booting a new image, run the [offline dependency check](rootfs/a22x-check/)
+on an inactive copy. It checks paths, the kernel build declared for the
+launcher, the public files and ARM64 library requirements for the audio
+bridge. Tests cover ten synthetic layouts and the Debian bridge with six
+ARM64 libraries. The modem still needs testing on each distribution.
+
 The [modem input kit](kernel/a22x-modem-kit/) checks local build inputs
 for three driver variants. It binds the assembler to the local table.
 Driver sources and device resources must come from an independently
