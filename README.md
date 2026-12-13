@@ -121,6 +121,11 @@ with the IMS profile. It leaves ambiguous networks unresolved. Keep stock
 inputs and generated profiles outside the repository. Test the chosen APN
 on each subscription, including while roaming.
 
+The [messaging helpers](rootfs/a22x-messaging/) handle SMS parts,
+desktop notifications and MMS profile selection. They recognize incoming
+WAP Push messages. Sending and receiving pictures in Chatty still needs
+an independent MMS data connection and an end-to-end test.
+
 Remaining work includes general NV persistence, a reproducible full
 installation, extended reliability testing and an overnight standby
 measurement with the modem and daily services enabled.
