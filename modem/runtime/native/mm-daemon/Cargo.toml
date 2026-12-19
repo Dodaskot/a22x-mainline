@@ -1,0 +1,19 @@
+[package]
+name = "a22x-modemd"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Single-owner A22x ModemManager service"
+
+[dependencies]
+a22x-telephony = { path = "..", default-features = false }
+dbus = "0.9.12"
+libc = "0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true

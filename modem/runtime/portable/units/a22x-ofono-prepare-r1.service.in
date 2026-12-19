@@ -1,0 +1,33 @@
+[Unit]
+Description=Bind the A22x oFono adapter to the active ModemManager generation
+BindsTo=a22x-modemd.service
+Requisite=dbus.service
+PartOf=a22x-ofono.service
+After=dbus.service a22x-modemd.service
+Before=a22x-ofono.service
+AssertPathExists=/run/a22x-selected/ofono.enabled
+AssertPathExists=/run/a22x-selected/ofono.native
+AssertPathExists=!/run/a22x-ofono-native/prepared.v1
+AssertPathExists=!/var/lib/a22x-ofono-native/active.v1
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+Group=root
+Environment=A22X_RUNTIME=/run/a22x-selected
+ExecStart=/run/a22x/libexec/a22x-runtime ofono-prepare
+ExecStop=/run/a22x/libexec/a22x-runtime ofono-retire
+TimeoutStartSec=35s
+TimeoutStopSec=25s
+Restart=no
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+LimitCORE=0

@@ -1,0 +1,21 @@
+[package]
+name = "a22x-audio-io"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "MM adapter for atomic call controls and asynchronous helper lifecycle"
+
+[dependencies]
+a22x-audio-core = { path = "../audio-core" }
+libc = "=0.2.191"
+
+[dev-dependencies]
+a22x-telephony = { path = "../native", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true

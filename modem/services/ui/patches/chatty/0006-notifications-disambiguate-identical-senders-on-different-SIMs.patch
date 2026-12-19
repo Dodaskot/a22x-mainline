@@ -1,0 +1,305 @@
+Description: Show the original line in the SMS footer, preview and notifications
+ Preserve the exact message while waiting for contacts. Use separate
+ notification replacement IDs for different subscriptions sharing a chat.
+ Keep the original open-chat action and withdraw all notices on read.
+Forwarded: no
+Last-Update: 2026-12-15
+
+diff --git a/src/chatty-chat.c b/src/chatty-chat.c
+index 87f3091..adcd66e 100644
+--- a/src/chatty-chat.c
++++ b/src/chatty-chat.c
+@@ -380,33 +380,21 @@ chatty_chat_real_withdraw_notification (ChattyChat *self)
+     chatty_notification_withdraw_notification (priv->notification);
+ }
+
+-static void
+-chatty_chat_real_show_notification (ChattyChat *self,
+-                                    const char *name)
++void
++chatty_chat_notify_message (ChattyChat    *self,
++                            ChattyMessage *message,
++                            const char    *name)
+ {
+   ChattyChatPrivate *priv = chatty_chat_get_instance_private (self);
+-  g_autoptr(ChattyMessage) message = NULL;
+-  GListModel *messages;
+-  guint n_items;
+   guint unread_count;
+
+-  g_assert (CHATTY_IS_CHAT (self));
+-
+-  if (chatty_item_get_state (CHATTY_ITEM (self)) == CHATTY_ITEM_BLOCKED)
+-    return;
+-
+-  messages = chatty_chat_get_messages (self);
+-  n_items = g_list_model_get_n_items (messages);
+-
+-  if (!n_items)
+-    return;
+-
+-  message = g_list_model_get_item (messages, n_items - 1);
++  g_return_if_fail (CHATTY_IS_CHAT (self));
++  g_return_if_fail (CHATTY_IS_MESSAGE (message));
+
+-  if (message == priv->last_message)
++  if (chatty_item_get_state (CHATTY_ITEM (self)) == CHATTY_ITEM_BLOCKED ||
++      message == priv->last_message)
+     return;
+
+-  priv->last_message = message;
+   g_set_weak_pointer (&priv->last_message, message);
+
+   if (!priv->notification)
+@@ -421,6 +409,21 @@ chatty_chat_real_show_notification (ChattyChat *self,
+                                     CHATTY_IS_MM_CHAT (self));
+ }
+
++static void
++chatty_chat_real_show_notification (ChattyChat *self,
++                                    const char *name)
++{
++  g_autoptr(ChattyMessage) message = NULL;
++  GListModel *messages = chatty_chat_get_messages (self);
++  guint n_items = g_list_model_get_n_items (messages);
++
++  if (!n_items)
++    return;
++
++  message = g_list_model_get_item (messages, n_items - 1);
++  chatty_chat_notify_message (self, message, name);
++}
++
+ static const char *
+ chatty_chat_real_get_name (ChattyItem *item)
+ {
+@@ -516,7 +519,7 @@ chatty_chat_finalize (GObject *object)
+   g_clear_object (&priv->account);
+   g_clear_object (&priv->history);
+
+-  priv->last_message = NULL;
++  g_clear_weak_pointer (&priv->last_message);
+   g_clear_object (&priv->notification);
+
+   G_OBJECT_CLASS (chatty_chat_parent_class)->finalize (object);
+diff --git a/src/chatty-chat.h b/src/chatty-chat.h
+index 1e28a98..1301fce 100644
+--- a/src/chatty-chat.h
++++ b/src/chatty-chat.h
+@@ -183,6 +183,9 @@ gboolean           chatty_chat_invite_finish       (ChattyChat    *self,
+                                                     GError       **error);
+ void               chatty_chat_show_notification   (ChattyChat    *self,
+                                                     const char    *name);
++void               chatty_chat_notify_message      (ChattyChat    *self,
++                                                    ChattyMessage *message,
++                                                    const char    *name);
+ void               chatty_chat_withdraw_notification   (ChattyChat    *self);
+
+ G_END_DECLS
+diff --git a/src/chatty-list-row.c b/src/chatty-list-row.c
+index 032f93d..9575fa2 100644
+--- a/src/chatty-list-row.c
++++ b/src/chatty-list-row.c
+@@ -160,6 +160,25 @@ long_pressed (GtkGestureLongPress *gesture,
+   gtk_popover_popup (GTK_POPOVER (self->popover));
+ }
+
++static void
++list_row_set_preview (ChattyListRow *self, ChattyChat *chat, const char *text)
++{
++  g_autoptr(ChattyMessage) last = NULL;
++  g_autofree char *label = NULL;
++  GListModel *model = chatty_chat_get_messages (chat);
++  guint n_items = model ? g_list_model_get_n_items (model) : 0;
++  const char *origin = NULL;
++
++  if (n_items)
++    last = g_list_model_get_item (model, n_items - 1);
++  if (last)
++    origin = chatty_message_get_sms_line_label (last);
++  if (origin && text)
++    label = g_strdup_printf ("%s · %s", origin, text);
++
++  gtk_label_set_text (GTK_LABEL (self->subtitle), label ? label : text);
++}
++
+ static void
+ chatty_list_row_update (ChattyListRow *self)
+ {
+@@ -242,9 +261,9 @@ chatty_list_row_update (ChattyListRow *self)
+         g_autofree char *utm_stripped_message = NULL;
+
+         utm_stripped_message = chatty_utils_strip_utm_from_message (message_stripped);
+-        gtk_label_set_label (GTK_LABEL (self->subtitle), utm_stripped_message);
++        list_row_set_preview (self, item, utm_stripped_message);
+       } else
+-        gtk_label_set_label (GTK_LABEL (self->subtitle), message_stripped);
++        list_row_set_preview (self, item, message_stripped);
+
+     } else {
+       GListModel *model;
+diff --git a/src/chatty-message-row.c b/src/chatty-message-row.c
+index 8dc8136..090bfc2 100644
+--- a/src/chatty-message-row.c
++++ b/src/chatty-message-row.c
+@@ -234,7 +234,12 @@ chatty_message_row_update_footer (ChattyMessageRow *self)
+   time_str = chatty_clock_get_human_time (chatty_clock_get_default (),
+                                           time_stamp, TRUE);
+
+-  footer = g_strconcat (time_str, status_str, NULL);
++  if (chatty_message_get_sms_line_label (self->message)) {
++    g_autofree char *label = g_markup_escape_text (chatty_message_get_sms_line_label (self->message), -1);
++
++    footer = g_strconcat (label, " · ", time_str, status_str, NULL);
++  } else
++    footer = g_strconcat (time_str, status_str, NULL);
+   gtk_label_set_markup (GTK_LABEL (self->footer_label), footer);
+   gtk_widget_set_visible (self->footer_label, footer && *footer);
+
+@@ -542,6 +547,8 @@ chatty_message_row_hide_footer (ChattyMessageRow *self)
+ {
+   g_return_if_fail (CHATTY_IS_MESSAGE_ROW (self));
+
++  if (self->message && chatty_message_get_sms_line_label (self->message))
++    return;
+   self->force_hide_footer = TRUE;
+   gtk_widget_set_visible (self->footer_label, FALSE);
+ }
+diff --git a/src/chatty-notification.c b/src/chatty-notification.c
+index 4cd413b..4d39ab7 100644
+--- a/src/chatty-notification.c
++++ b/src/chatty-notification.c
+@@ -32,6 +32,7 @@ struct _ChattyNotification
+   char           *chat_name;
+
+   GNotification  *notification;
++  GHashTable     *sms_notices;
+   int             timeout_id;
+ };
+
+@@ -60,7 +61,7 @@ chatty_notification_withdraw_notification (ChattyNotification *self)
+
+   g_assert (CHATTY_IS_NOTIFICATION (self));
+
+-  if (chatty_chat_get_unread_count (self->chat) > 0)
++  if (self->chat && chatty_chat_get_unread_count (self->chat) > 0)
+     return;
+
+   g_clear_handle_id (&self->timeout_id, g_source_remove);
+@@ -68,6 +69,15 @@ chatty_notification_withdraw_notification (ChattyNotification *self)
+
+   if (app)
+     g_application_withdraw_notification (app, self->chat_name);
++  if (self->sms_notices) {
++    GHashTableIter iter;
++    gpointer value;
++
++    g_hash_table_iter_init (&iter, self->sms_notices);
++    while (g_hash_table_iter_next (&iter, NULL, &value))
++      chatty_notification_withdraw_notification (value);
++    g_hash_table_remove_all (self->sms_notices);
++  }
+ }
+
+ static void
+@@ -85,6 +95,8 @@ chatty_notification_finalize (GObject *object)
+
+   g_clear_handle_id (&self->timeout_id, g_source_remove);
+   g_clear_object (&self->notification);
++  g_clear_weak_pointer (&self->chat);
++  g_clear_pointer (&self->sms_notices, g_hash_table_unref);
+
+   g_free (self->chat_name);
+
+@@ -105,30 +117,42 @@ chatty_notification_init (ChattyNotification *self)
+   self->notification = g_notification_new ("chatty");
+ }
+
+-ChattyNotification *
+-chatty_notification_new (ChattyChat *chat)
++static ChattyNotification *
++notification_new (ChattyChat *chat, const char *line_id)
+ {
+   ChattyNotification *self;
+
+   g_return_val_if_fail (CHATTY_IS_CHAT (chat), NULL);
+
+   self = g_object_new (CHATTY_TYPE_NOTIFICATION, NULL);
+-  self->chat = chat;
+-  self->chat_name = g_strdup (chatty_chat_get_chat_name (chat));
+   g_set_weak_pointer (&self->chat, chat);
+
+-  g_signal_connect_object (self->chat, "changed",
+-                           G_CALLBACK (notification_chat_changed_cb),
+-                           self, G_CONNECT_SWAPPED);
++  if (line_id) {
++    /* Use separate replacement IDs for identical senders on different lines.
++     * Opening the notification still navigates to the original conversation. */
++    g_autofree char *key = g_strconcat (line_id, ":", chatty_chat_get_chat_name (chat), NULL);
++
++    self->chat_name = g_compute_checksum_for_string (G_CHECKSUM_SHA256, key, -1);
++  } else {
++    self->chat_name = g_strdup (chatty_chat_get_chat_name (chat));
++    g_signal_connect_object (chat, "changed", G_CALLBACK (notification_chat_changed_cb),
++                             self, G_CONNECT_SWAPPED);
++  }
+
+   g_notification_set_default_action_and_target (self->notification, "app.open-chat",
+-                                                "(ssi)", self->chat_name,
++                                                "(ssi)", chatty_chat_get_chat_name (chat),
+                                                 chatty_item_get_username (CHATTY_ITEM (chat)),
+                                                 chatty_item_get_protocols (CHATTY_ITEM (chat)));
+
+   return self;
+ }
+
++ChattyNotification *
++chatty_notification_new (ChattyChat *chat)
++{
++  return notification_new (chat, NULL);
++}
++
+ void
+ chatty_notification_show_message (ChattyNotification *self,
+                                   ChattyMessage      *message,
+@@ -138,15 +162,40 @@ chatty_notification_show_message (ChattyNotification *self,
+ {
+   g_autofree char *title = NULL;
+   ChattyMsgType type;
++  const char *line_id;
++  const char *line_label;
+
+   g_return_if_fail (CHATTY_IS_NOTIFICATION (self));
+   g_return_if_fail (CHATTY_IS_MESSAGE (message));
+
++  line_id = is_sms ? chatty_message_get_sms_line_id (message) : NULL;
++  line_label = is_sms ? chatty_message_get_sms_line_label (message) : NULL;
++  if (line_id && self->chat) {
++    ChattyNotification *notice;
++
++    if (!self->sms_notices)
++      self->sms_notices = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_object_unref);
++    notice = g_hash_table_lookup (self->sms_notices, line_id);
++    if (!notice) {
++      notice = notification_new (self->chat, line_id);
++      g_hash_table_insert (self->sms_notices, g_strdup (line_id), notice);
++    }
++    self = notice;
++    /* The chat-wide count includes other lines. */
++    unread_count = 1;
++  }
++
+   if (name)
+     title = g_strdup_printf (_("New message from %s"), name);
+   else
+     title = g_strdup (_("Message Received"));
+
++  if (line_label) {
++    g_autofree char *original = g_steal_pointer (&title);
++
++    title = g_strdup_printf ("%s · %s", line_label, original);
++  }
++
+   type = chatty_message_get_msg_type (message);
+
+   switch (type) {

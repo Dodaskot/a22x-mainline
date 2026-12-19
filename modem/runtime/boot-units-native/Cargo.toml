@@ -1,0 +1,20 @@
+[package]
+name = "a22x-boot-units-native"
+version = "0.1.0"
+license = "GPL-2.0-or-later"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "In-memory, exact .12 to native R1 systemd unit transition"
+
+[dependencies]
+a22x-bootformat-native = { path = "../bootformat-native" }
+a22x-admission-native = { path = "../admission-native" }
+a22x-layout-native = { path = "../layout-native" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

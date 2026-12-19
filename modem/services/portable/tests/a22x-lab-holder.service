@@ -1,0 +1,14 @@
+[Unit]
+Description=Read-only holder for a selected, synthetic A22x Debian payload
+Wants=dbus.service
+After=dbus.service
+[Service]
+Type=notify
+TimeoutStartSec=90
+TimeoutStopSec=15
+Restart=no
+NoNewPrivileges=yes
+ExecStart=/usr/bin/python3 -IB /lab/portable/tests/debian_vm.py holder
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/ttyAMA0

@@ -1,0 +1,81 @@
+From 45f4a0e08c2334a3fb29d95df9fe6e4df4813c9a Mon Sep 17 00:00:00 2001
+From: Dodaskot <Dodaskot@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 09:00:00 +0100
+Subject: [PATCH 2/4] notify: Wake the screen once for a replaced Chatty SMS
+ notification
+
+Description: Chatty replaces its per-conversation SMS notification
+ (category x-phosh.sms.received, desktop entry sm.puri.Chatty) instead of
+ adding a new one. A replacement does not add a list item, so the
+ items-changed based screen wakeup never runs and a second SMS does not
+ wake a blanked screen. Run the configured wakeup check once per such
+ delivery (not on notify::category, which does not change between two
+ SMS) when the screen is blanked and there is no active call. Also honor
+ the existing "any" wakeup flag in
+ phosh_notify_feedback_check_screen_wakeup ().
+ .
+ Hardware independent, but app specific: an upstream version would need
+ a generic opt-in (e.g. a hint) instead of the Chatty desktop id.
+ Split out of a22x-0002-notify-sms-replace-wakeup.patch
+ (0.46.0-3+deb13u1+a22x1); behavior unchanged.
+Author: Dodaskot <Dodaskot@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-15
+---
+ src/notifications/notify-feedback.c |  4 ++++
+ src/notifications/notify-manager.c  | 20 ++++++++++++++++++++
+ 2 files changed, 24 insertions(+)
+
+diff --git a/src/notifications/notify-feedback.c b/src/notifications/notify-feedback.c
+index 7a17de1..ee4cc5e 100644
+--- a/src/notifications/notify-feedback.c
++++ b/src/notifications/notify-feedback.c
+@@ -482,6 +482,10 @@ phosh_notify_feedback_check_screen_wakeup (PhoshNotifyFeedback *self,
+ 
+   g_return_val_if_fail (PHOSH_IS_NOTIFICATION (notification), FALSE);
+ 
++  /* Also apply the existing "any" setting for a single replacement. */
++  if (self->wakeup_flags & PHOSH_NOTIFY_SCREEN_WAKEUP_FLAG_ANY)
++    return TRUE;
++
+   urgency = phosh_notification_get_urgency (notification);
+   if (self->wakeup_flags & PHOSH_NOTIFY_SCREEN_WAKEUP_FLAG_URGENCY &&
+         urgency >= self->wakeup_min_urgency) {
+diff --git a/src/notifications/notify-manager.c b/src/notifications/notify-manager.c
+index 2e8dfba..c423ee1 100644
+--- a/src/notifications/notify-manager.c
++++ b/src/notifications/notify-manager.c
+@@ -527,6 +527,13 @@ handle_notify (PhoshDBusNotifications *skeleton,
+   escaped_body = phosh_util_escape_markup (body, TRUE);
+ 
+   if (notification) {
++    g_autoptr (PhoshNotification) current = g_object_ref (notification);
++    GAppInfo *prior = phosh_notification_get_app_info (current);
++    gboolean chatty_sms = g_strcmp0 (category, "x-phosh.sms.received") == 0 &&
++                          g_strcmp0 (desktop_id, "sm.puri.Chatty") == 0 &&
++                          prior && info && g_app_info_equal (prior, info) &&
++                          g_strcmp0 (g_app_info_get_id (info), "sm.puri.Chatty.desktop") == 0;
++
+     id = replaces_id;
+ 
+     g_object_set (notification,
+@@ -542,6 +549,19 @@ handle_notify (PhoshDBusNotifications *skeleton,
+                   "sound-file", sound_file,
+                   "category", category,
+                   NULL);
++
++    /* Replacements do not add a list item. Two consecutive SMS can also
++     * have the same category, so handle this delivery once, not notify::category. */
++    if (chatty_sms && phosh_notification_list_get_by_id (self->list, id) == current &&
++        phosh_notify_manager_is_notification_enabled (current) &&
++        phosh_notify_feedback_check_screen_wakeup (self->feedback, current)) {
++      PhoshShell *shell = phosh_shell_get_default ();
++      PhoshCallsManager *calls = phosh_shell_get_calls_manager (shell);
++
++      if (phosh_shell_get_blanked (shell) && calls &&
++          !phosh_calls_manager_get_active_call_handle (calls))
++        phosh_shell_activate_action (shell, "screensaver.wakeup-screen", NULL);
++    }
+   } else {
+     g_autoptr (PhoshDBusNotification) dbus_notification = NULL;
+ 

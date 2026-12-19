@@ -1,0 +1,28 @@
+[package]
+name = "a22x-sim-watchdog"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "GPL-2.0-or-later"
+description = "Bounded one-shot SIM2 startup check for A22x"
+
+[[bin]]
+name = "a22x-sim2-kick"
+path = "src/main.rs"
+
+[[test]]
+name = "differential"
+path = "tests/differential.rs"
+harness = false
+
+[dependencies]
+dbus = "0.9.12"
+a22x-mode-control = { path = "../mode-control" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true

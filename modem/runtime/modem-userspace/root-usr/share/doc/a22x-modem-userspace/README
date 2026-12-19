@@ -1,0 +1,18 @@
+A22x (SM-A226B, MT6833) modem userspace
+
+This passive package supplies a ModemManager-compatible provider, an optional
+oFono adapter, a BTCVSD HFP bridge, SMS storage and IMS helpers. The matching
+private BOOT must qualify the target device and own all radio operations.
+No system service, policy, account or stock-provider mask is installed here.
+
+The candidate is in /usr/lib/a22x. Installing it alone leaves the BOOT choice
+unchanged. A verified installation may explicitly select this package by
+pinning its runtime.json SHA-256 in /etc/a22x/runtime.json. The selector copies
+a complete validated snapshot to /run/a22x-selected on the next boot. It keeps
+local profiles in the device domain. Invalid or competing providers are
+refused. Consult the matching BOOT installation guide before changing a pin.
+
+Inspect /run/a22x-selected/selection.json and the runtime status command.
+The selected version, loaded module and active daemon have separate checks.
+The package includes no per-device NV, kernel modules, runtime parameters,
+Bluetooth address, SIM identifiers, subscriber records or stock media captures.

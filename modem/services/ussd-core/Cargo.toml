@@ -1,0 +1,18 @@
+[package]
+name = "a22x-ussd-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Subscription-bound ModemManager USSD and USSI control state"
+
+[dependencies]
+a22x-gsm-codec = { path = "../gsm-codec" }
+a22x-telephony = { path = "../native", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

@@ -1,0 +1,433 @@
+Description: Use line-aware missed calls, history rows and optional D-Bus hints.
+ Add versioned history columns without replaying older GOM ALTERs.
+Forwarded: no
+Last-Update: 2026-12-15
+
+--- a/src/calls-call-record-row.c
++++ b/src/calls-call-record-row.c
+@@ -45,6 +45,7 @@
+   GtkWidget       *avatar;
+   GtkImage        *type;
+   GtkLabel        *target;
++  GtkLabel        *line_label;
+   GtkLabel        *time;
+   GtkButton       *button;
+   GtkPopover      *popover;
+@@ -433,6 +434,8 @@
+   g_autoptr (GDateTime) answered = NULL;
+   g_autoptr (GDateTime) end = NULL;
+   g_autofree char *protocol = NULL;
++  g_autofree char *line_id = NULL;
++  g_autofree char *line_label = NULL;
+   g_autofree char *action_name = NULL;
+   g_autofree char *target = NULL;
+
+@@ -443,6 +446,8 @@
+                 "answered", &answered,
+                 "end", &end,
+                 "protocol", &protocol,
++                "line-id", &line_id,
++                "line-label", &line_label,
+                 "target", &target,
+                 NULL);
+
+@@ -457,9 +462,11 @@
+   if (STR_IS_NULL_OR_EMPTY (target))
+     gtk_actionable_set_action_name (GTK_ACTIONABLE (self->button), NULL);
+   else
+-    /* TODO add origin ID to action target */
+     gtk_actionable_set_action_target (GTK_ACTIONABLE (self->button),
+-                                      "(ss)", target, "");
++                                      "(ss)", target, line_id ?: "");
++
++  gtk_label_set_text (self->line_label, line_label ?: "");
++  gtk_widget_set_visible (GTK_WIDGET (self->line_label), !STR_IS_NULL_OR_EMPTY (line_label));
+
+   setup_time (self, inbound, answered, end);
+
+@@ -533,6 +540,7 @@
+   gtk_widget_class_bind_template_child (widget_class, CallsCallRecordRow, avatar);
+   gtk_widget_class_bind_template_child (widget_class, CallsCallRecordRow, type);
+   gtk_widget_class_bind_template_child (widget_class, CallsCallRecordRow, target);
++  gtk_widget_class_bind_template_child (widget_class, CallsCallRecordRow, line_label);
+   gtk_widget_class_bind_template_child (widget_class, CallsCallRecordRow, time);
+   gtk_widget_class_bind_template_child (widget_class, CallsCallRecordRow, button);
+
+--- a/src/calls-call-record.c
++++ b/src/calls-call-record.c
+@@ -36,6 +36,8 @@
+   GDateTime  *answered;
+   GDateTime  *end;
+   char       *protocol;
++  char       *line_id;
++  char       *line_label;
+   gboolean    complete;
+ };
+
+@@ -51,6 +53,8 @@
+   PROP_ANSWERED,
+   PROP_END,
+   PROP_PROTOCOL,
++  PROP_LINE_ID,
++  PROP_LINE_LABEL,
+   PROP_LAST_PROP,
+ };
+ static GParamSpec *props[PROP_LAST_PROP];
+@@ -96,6 +100,14 @@
+     g_value_set_boxed (value, self->end);
+     break;
+
++  case PROP_LINE_ID:
++    g_value_set_string (value, self->line_id);
++    break;
++
++  case PROP_LINE_LABEL:
++    g_value_set_string (value, self->line_label);
++    break;
++
+   case PROP_PROTOCOL:
+     g_value_set_string (value, self->protocol);
+     break;
+@@ -152,6 +164,16 @@
+
+   case PROP_END:
+     set_date_time (&self->end, value);
++    break;
++
++  case PROP_LINE_ID:
++    g_free (self->line_id);
++    self->line_id = g_value_dup_string (value);
++    break;
++
++  case PROP_LINE_LABEL:
++    g_free (self->line_label);
++    self->line_label = g_value_dup_string (value);
+     break;
+
+   case PROP_PROTOCOL:
+@@ -176,6 +198,8 @@
+   g_clear_pointer (&self->start, g_date_time_unref);
+   g_free (self->target);
+   g_free (self->protocol);
++  g_free (self->line_id);
++  g_free (self->line_label);
+
+   G_OBJECT_CLASS (calls_call_record_parent_class)->finalize (object);
+ }
+@@ -277,6 +301,18 @@
+
+   gom_resource_class_set_property_new_in_version (resource_class, "protocol", 2);
+
++  props[PROP_LINE_ID] =
++    g_param_spec_string ("line-id", "Line id", "Session-scoped callback token",
++                         NULL, G_PARAM_READWRITE | G_PARAM_CONSTRUCT);
++  g_object_class_install_property (object_class, PROP_LINE_ID, props[PROP_LINE_ID]);
++  gom_resource_class_set_property_new_in_version (resource_class, "line-id", 3);
++
++  props[PROP_LINE_LABEL] =
++    g_param_spec_string ("line-label", "Line label", "Line when the call was created",
++                         NULL, G_PARAM_READWRITE | G_PARAM_CONSTRUCT);
++  g_object_class_install_property (object_class, PROP_LINE_LABEL, props[PROP_LINE_LABEL]);
++  gom_resource_class_set_property_new_in_version (resource_class, "line-label", 3);
++
+
+   /*
+    * NB: ANY ADDITIONS TO THIS LIST REQUIRE AN INCREASE IN
+@@ -295,3 +331,57 @@
+ calls_call_record_init (CallsCallRecord *self)
+ {
+ }
++
++
++static gboolean
++ensure_column (GomAdapter  *adapter,
++               const char  *name,
++               const char  *sql,
++               GError     **error)
++{
++  {
++    g_autoptr (GomCommand) command = g_object_new (GOM_TYPE_COMMAND, "adapter", adapter, NULL);
++    g_autoptr (GomCursor) cursor = NULL;
++
++    gom_command_set_sql (command, "PRAGMA table_info(calls)");
++    if (!gom_command_execute (command, &cursor, error))
++      return FALSE;
++
++    while (gom_cursor_next (cursor)) {
++      if (g_strcmp0 (gom_cursor_get_column_string (cursor, 1), name) == 0)
++        return TRUE;
++    }
++  }
++  return gom_adapter_execute_sql (adapter, sql, error);
++}
++
++
++/* Gom 0.5.6's automatic version 3 migration also replays the version 2
++ * protocol column. Use GOM's transaction and explicit, additive steps so
++ * old records survive, including on an upgrade from version 1. */
++gboolean
++calls_call_record_migrate (GomRepository *repository,
++                           GomAdapter    *adapter,
++                           guint          version,
++                           gpointer       user_data,
++                           GError       **error)
++{
++  switch (version) {
++  case 1:
++    return gom_adapter_execute_sql (adapter,
++      "CREATE TABLE IF NOT EXISTS calls (id INTEGER PRIMARY KEY AUTOINCREMENT,"
++      "target TEXT, inbound INTEGER, start BLOB, answered BLOB, end BLOB)", error);
++  case 2:
++    return ensure_column (adapter, "protocol",
++                          "ALTER TABLE calls ADD COLUMN protocol TEXT", error);
++  case 3:
++    return ensure_column (adapter, "line-id",
++                          "ALTER TABLE calls ADD COLUMN 'line-id' TEXT", error) &&
++           ensure_column (adapter, "line-label",
++                          "ALTER TABLE calls ADD COLUMN 'line-label' TEXT", error);
++  default:
++    g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
++                 "Unsupported call history migration %u", version);
++    return FALSE;
++  }
++}
+--- a/src/calls-call-record.h
++++ b/src/calls-call-record.h
+@@ -33,6 +33,12 @@
+
+ G_DECLARE_FINAL_TYPE (CallsCallRecord, calls_call_record, CALLS, CALL_RECORD, GomResource);
+
++gboolean calls_call_record_migrate (GomRepository *repository,
++                                     GomAdapter    *adapter,
++                                     guint          version,
++                                     gpointer       user_data,
++                                     GError       **error);
++
+ G_END_DECLS
+
+ #endif /* CALLS_CALL_RECORD_H__ */
+--- a/src/calls-dbus-manager.c
++++ b/src/calls-dbus-manager.c
+@@ -216,6 +216,13 @@
+
+   g_variant_dict_insert (&dict, "ui-active", "b",
+                          calls_ui_call_data_get_ui_active (call));
++  if (calls_ui_call_data_get_origin_id (call) &&
++      g_uuid_string_is_valid (calls_ui_call_data_get_origin_id (call))) {
++    g_autofree char *name = calls_ui_call_data_dup_origin_name (call);
++
++    if (!STR_IS_NULL_OR_EMPTY (name))
++      g_variant_dict_insert (&dict, "origin-label", "s", name);
++  }
+
+   return g_variant_dict_end (&dict);
+ }
+--- a/src/calls-notifier.c
++++ b/src/calls-notifier.c
+@@ -53,12 +53,22 @@
+   g_autoptr (GNotification) notification = g_notification_new (_("Missed call"));
+   g_autofree gchar *msg = NULL;
+   g_autofree gchar *ref = NULL;
+-  g_autofree gchar *label_callback = NULL;
++  g_autofree char *line = NULL;
++  const char *origin = calls_ui_call_data_get_origin_id (CALLS_UI_CALL_DATA (call));
+   const char *name;
+   const char *id;
+   gboolean got_id;
+   gboolean got_contact;
+
++  if (origin && g_uuid_string_is_valid (origin)) {
++    line = calls_ui_call_data_dup_origin_name (CALLS_UI_CALL_DATA (call));
++    if (!STR_IS_NULL_OR_EMPTY (line)) {
++      g_autofree char *title = g_strdup_printf (_("Missed call · %s"), line);
++      g_notification_set_title (notification, title);
++    }
++  } else {
++    origin = NULL;
++  }
+   g_notification_set_category (notification, "call.unanswered");
+   /* TODO: We need to update the notification when the contact name changes
+      We would need to resend the notification in this case, as changing the properties
+@@ -81,12 +91,13 @@
+
+   g_notification_set_body (notification, msg);
+
+-  if (got_id) {
+-    label_callback = g_strdup_printf ("app.dial::%s", id);
+-    g_notification_add_button (notification, _("Call back"), label_callback);
+-  }
++  if (got_id && origin)
++    g_notification_add_button_with_target (notification, _("Call back"), "app.dial-tel",
++                                           "(ss)", id, origin);
++  else if (got_id)
++    g_notification_add_button_with_target (notification, _("Call back"), "app.dial", "s", id);
+
+-  ref = g_strdup_printf ("missed-call-%s", id ?: "unknown");
++  ref = g_strdup_printf ("missed-call-%s-%s", origin ?: "", id ?: "unknown");
+   g_application_send_notification (app, ref, notification);
+ }
+
+--- a/src/calls-record-store.c
++++ b/src/calls-record-store.c
+@@ -39,7 +39,7 @@
+
+
+ #define RECORD_STORE_FILENAME "records.db"
+-#define RECORD_STORE_VERSION  2
++#define RECORD_STORE_VERSION  3
+
+ enum {
+   SIGNAL_DB_DONE,
+@@ -284,7 +284,7 @@
+   g_autoptr (GError) error = NULL;
+   gboolean ok;
+
+-  ok = gom_repository_automatic_migrate_finish (repo, res, &error);
++  ok = gom_repository_migrate_finish (repo, res, &error);
+   if (!ok) {
+     if (error)
+       g_warning ("Error migrating call record database `%s': %s",
+@@ -311,7 +311,6 @@
+ set_up_repo (CallsRecordStore *self)
+ {
+   GomRepository *repo;
+-  GList *types = NULL;
+
+   if (self->repository) {
+     g_warning ("Opened call record database `%s'"
+@@ -325,14 +324,11 @@
+   g_debug ("Attempting migration of call"
+            " record database `%s'",
+            self->filename);
+-  types = g_list_append (types, (gpointer) CALLS_TYPE_CALL_RECORD);
+   self->busy++;
+-  gom_repository_automatic_migrate_async
+-    (repo,
+-    RECORD_STORE_VERSION,
+-    types,
+-    (GAsyncReadyCallback) set_up_repo_migrate_cb,
+-    g_object_ref (self));
++  gom_repository_migrate_async (repo, RECORD_STORE_VERSION,
++                                calls_call_record_migrate, NULL,
++                                (GAsyncReadyCallback) set_up_repo_migrate_cb,
++                                g_object_ref (self));
+
+   self->repository = repo;
+ }
+@@ -477,6 +473,14 @@
+   gboolean inbound;
+   g_autofree char *protocol = NULL;
+
++  const char *line_id = calls_ui_call_data_get_origin_id (call);
++  g_autofree char *line_label = NULL;
++
++  if (line_id && g_uuid_string_is_valid (line_id))
++    line_label = calls_ui_call_data_dup_origin_name (call);
++  else
++    line_id = NULL;
++
+   g_assert (g_object_get_data (call_obj, "calls-call-record") == NULL);
+
+   start = g_object_get_data (call_obj, "calls-call-start");
+@@ -489,6 +493,8 @@
+                          "target", cui_call_get_id (CUI_CALL (call)),
+                          "inbound", inbound,
+                          "protocol", protocol,
++                         "line-id", line_id,
++                         "line-label", line_label,
+                          "start", start,
+                          NULL);
+
+--- a/src/calls-ui-call-data.c
++++ b/src/calls-ui-call-data.c
+@@ -70,6 +70,7 @@
+   CuiCallType     call_type;
+
+   char           *origin_id;
++  char           *origin_name;
+   gboolean        silenced;
+
+   gboolean        ui_active; /* whether a UI should be shown (or the ringer should ring) */
+@@ -554,6 +555,7 @@
+   g_clear_object (&self->best_match);
+
+   g_clear_pointer (&self->origin_id, g_free);
++  g_clear_pointer (&self->origin_name, g_free);
+
+   g_clear_handle_id (&self->timer_id, g_source_remove);
+   g_clear_pointer (&self->timer, g_timer_destroy);
+@@ -679,10 +681,19 @@
+ calls_ui_call_data_new (CallsCall  *call,
+                         const char *origin_id)
+ {
+-  return g_object_new (CALLS_TYPE_UI_CALL_DATA,
+-                       "call", call,
+-                       "origin-id", origin_id,
+-                       NULL);
++  CallsUiCallData *self = g_object_new (CALLS_TYPE_UI_CALL_DATA,
++                                       "call", call,
++                                       "origin-id", origin_id,
++                                       NULL);
++
++  /* Capture the line before a later SIM or provider change can relabel it. */
++  if (origin_id && g_uuid_string_is_valid (origin_id)) {
++    CallsOrigin *origin = calls_manager_get_origin_by_id (calls_manager_get_default (), origin_id);
++
++    if (origin)
++      self->origin_name = calls_origin_get_name (origin);
++  }
++  return self;
+ }
+
+ /**
+@@ -776,6 +787,8 @@
+
+   g_return_val_if_fail (CALLS_IS_UI_CALL_DATA (self), NULL);
+
++  if (self->origin_name)
++    return g_strdup (self->origin_name);
+   origin = calls_manager_get_origin_by_id (calls_manager_get_default (),
+                                            self->origin_id);
+
+--- a/src/dbus/org.gnome.Calls.Call.xml
++++ b/src/dbus/org.gnome.Calls.Call.xml
+@@ -153,6 +153,8 @@
+
+         Additional property dictionary with hints.
+         "ui-active" hints whether the UI should be shown or not.
++        Optional "origin-label" is a user-visible line label, never a
++        persistent identifier or a routing instruction.
+     -->
+     <property name="Hints" type="a{sv}" access="read">
+       <doc:doc>
+--- a/src/ui/call-record-row.ui
++++ b/src/ui/call-record-row.ui
+@@ -21,9 +21,26 @@
+           </object>
+         </child>
+         <child>
+-          <object class="GtkLabel" id="target">
++          <object class="GtkBox">
+             <property name="margin-start">10</property>
+-            <property name="ellipsize">middle</property>
++            <property name="orientation">vertical</property>
++            <property name="valign">center</property>
++            <child>
++              <object class="GtkLabel" id="target">
++                <property name="xalign">0</property>
++                <property name="ellipsize">middle</property>
++              </object>
++            </child>
++            <child>
++              <object class="GtkLabel" id="line_label">
++                <property name="xalign">0</property>
++                <property name="ellipsize">end</property>
++                <style>
++                  <class name="dim-label"/>
++                  <class name="caption"/>
++                </style>
++              </object>
++            </child>
+           </object>
+         </child>
+         <child>

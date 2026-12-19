@@ -1,0 +1,404 @@
+From 5e9fde05807b64945a92064b02a398927c996377 Mon Sep 17 00:00:00 2001
+From: Dodaskot <Dodaskot@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 09:00:00 +0100
+Subject: [PATCH 4/4] proximity: Keep the screen on when A22x call audio is on
+ speaker or Bluetooth (a22x-only)
+
+Description: Do not blank the screen via the proximity sensor while the
+ active telephone call's audio is confirmed on the loudspeaker or on a
+ Bluetooth headset. The route is read from the A22x CallAudio D-Bus
+ interface (org.a22x.CallAudio on org.freedesktop.ModemManager1,
+ /org/freedesktop/ModemManager1). A route change is re-confirmed with a
+ GetAll on the owner's connection before it is trusted. Missing,
+ inconsistent, blocked or unconfirmed properties, an owner change during
+ a call, or a non-"tel" / non-active selected call keep the normal ear
+ protection.
+ .
+ Ported from the 0.46.0-3+deb13u1+a22x1 patch
+ a22x-0001-proximity-call-audio-route.patch. Adapted to phosh 0.59:
+ the gnome-calls D-Bus proxy type is now PhoshDBusCallsCall
+ (phosh_dbus_calls_call_get_*), and the CallAudio proxy creation and
+ route confirmation use the PhoshProximity cancellable that 0.59 added.
+Author: Dodaskot <Dodaskot@users.noreply.github.com>
+Forwarded: not-needed (a22x-only: depends on the A22x org.a22x.CallAudio service)
+Last-Update: 2026-12-15
+---
+ src/proximity.c | 316 +++++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 301 insertions(+), 15 deletions(-)
+
+diff --git a/src/proximity.c b/src/proximity.c
+index 0baf2f3..340ac1e 100644
+--- a/src/proximity.c
++++ b/src/proximity.c
+@@ -35,6 +35,16 @@ enum {
+ static GParamSpec *props[LAST_PROP];
+ 
+ 
++/* A22x CallAudio reports the selected speaker and, in newer versions, the
++ * requested and confirmed Bluetooth routes. A request alone is insufficient.
++ * Missing, inconsistent or unconfirmed properties keep normal ear protection. */
++typedef enum {
++  ROUTE_UNKNOWN,
++  ROUTE_LOCAL,
++  ROUTE_SPEAKER,
++  ROUTE_BLUETOOTH
++} AudioRoute;
++
+ typedef struct _PhoshProximity {
+   GObject parent;
+ 
+@@ -44,6 +54,15 @@ typedef struct _PhoshProximity {
+   PhoshFader *fader;
+ 
+   GCancellable *cancel;
++
++  GDBusProxy *audio;
++  PhoshDBusCallsCall *route_call;
++  AudioRoute audio_route;
++  char *audio_owner;
++  gboolean has_bt_route;
++  gboolean changed_owner;
++  AudioRoute pending_route;
++  guint64 route_serial;
+ } PhoshProximity;
+ 
+ G_DEFINE_TYPE (PhoshProximity, phosh_proximity, G_TYPE_OBJECT);
+@@ -76,6 +95,272 @@ hide_fader (PhoshProximity *self)
+ }
+ 
+ 
++typedef struct {
++  GWeakRef view;
++  guint64 serial;
++  AudioRoute route;
++} AudioQuery;
++
++
++static AudioRoute
++read_audio_route (PhoshProximity *self, GVariant *reply)
++{
++  enum { SPEAKER, MUTE, REQUESTED, ACTIVE, BLOCKED, LAST_FIELD };
++  const char *names[LAST_FIELD] = { "Speaker", "Mute", "BluetoothRequested",
++                                   "BluetoothActive", "BluetoothBlocked" };
++  gboolean state[LAST_FIELD] = { FALSE };
++  guint present = 0;
++
++  for (guint i = 0; i < LAST_FIELD; i++) {
++    g_autoptr (GVariant) value = NULL;
++
++    value = reply ? g_variant_lookup_value (reply, names[i], NULL) :
++                    g_dbus_proxy_get_cached_property (self->audio, names[i]);
++    if (!value)
++      continue;
++
++    if (i >= REQUESTED)
++      self->has_bt_route = TRUE;
++    if (!g_variant_is_of_type (value, G_VARIANT_TYPE_BOOLEAN))
++      return ROUTE_UNKNOWN;
++
++    state[i] = g_variant_get_boolean (value);
++    present |= 1U << i;
++  }
++
++  if (present != (1U << (self->has_bt_route ? LAST_FIELD : REQUESTED)) - 1 ||
++      state[BLOCKED] || (state[SPEAKER] && (state[REQUESTED] || state[ACTIVE])))
++    return ROUTE_UNKNOWN;
++
++  if (state[SPEAKER])
++    return ROUTE_SPEAKER;
++  if (state[REQUESTED] && state[ACTIVE])
++    return ROUTE_BLUETOOTH;
++
++  return ROUTE_LOCAL;
++}
++
++
++static void
++sync_fader (PhoshProximity *self)
++{
++  PhoshDBusSensorProxy *sensor;
++  PhoshMonitor *monitor = NULL;
++
++  if (!self->sensor_proxy_manager || !self->calls_manager)
++    return;
++
++  sensor = PHOSH_DBUS_SENSOR_PROXY (self->sensor_proxy_manager);
++  if (self->claimed && phosh_calls_manager_get_active_call_handle (self->calls_manager) &&
++      self->audio_route <= ROUTE_LOCAL && phosh_dbus_sensor_proxy_get_has_proximity (sensor) &&
++      phosh_dbus_sensor_proxy_get_proximity_near (sensor))
++    monitor = phosh_shell_get_builtin_monitor (phosh_shell_get_default ());
++
++  if (monitor)
++    show_fader (self, monitor);
++  else
++    hide_fader (self);
++}
++
++
++/* A mobile audio selection cannot exempt a ringing, held or unrelated
++ * account. Only the currently selected telephone call may use it. */
++static gboolean
++mobile_call_active (PhoshProximity *self)
++{
++  return self->route_call &&
++         phosh_dbus_calls_call_get_state (self->route_call) == PHOSH_CALL_STATE_ACTIVE &&
++         g_strcmp0 (phosh_dbus_calls_call_get_protocol (self->route_call), "tel") == 0;
++}
++
++
++/* Recheck each route on the owner's connection. A failed transfer
++ * can be reverted immediately by CallAudio. A later route, owner change or
++ * call end supersedes this reply. No polling or timeout in the UI thread. */
++static void
++on_route_confirmed (GObject *object, GAsyncResult *res, gpointer data)
++{
++  AudioQuery *query = data;
++  g_autoptr (PhoshProximity) self = g_weak_ref_get (&query->view);
++  g_autoptr (GVariant) result = NULL;
++  g_autoptr (GVariant) values = NULL;
++  g_autofree char *owner = NULL;
++  guint64 serial = query->serial;
++  AudioRoute route = query->route;
++
++  g_weak_ref_clear (&query->view);
++  g_free (query);
++  result = g_dbus_connection_call_finish (G_DBUS_CONNECTION (object), res, NULL);
++  if (!self || !self->audio || serial != self->route_serial)
++    return;
++
++  self->pending_route = ROUTE_UNKNOWN;
++  owner = g_dbus_proxy_get_name_owner (self->audio);
++  if (result && owner && !self->changed_owner &&
++      g_strcmp0 (owner, self->audio_owner) == 0 &&
++      mobile_call_active (self)) {
++    values = g_variant_get_child_value (result, 0);
++    if (read_audio_route (self, values) == route && read_audio_route (self, NULL) == route) {
++      self->audio_route = route;
++      sync_fader (self);
++      return;
++    }
++  }
++
++  self->audio_route = ROUTE_UNKNOWN;
++  sync_fader (self);
++}
++
++
++static void
++sync_audio_route (PhoshProximity *self)
++{
++  g_autofree char *owner = NULL;
++  AudioRoute route = ROUTE_UNKNOWN;
++  AudioQuery *query;
++  gboolean active;
++
++  if (!self->audio || !self->calls_manager)
++    return;
++
++  active = !!phosh_calls_manager_get_active_call_handle (self->calls_manager);
++  owner = g_dbus_proxy_get_name_owner (self->audio);
++  if (!active)
++    self->changed_owner = FALSE;
++
++  if (g_strcmp0 (owner, self->audio_owner) != 0) {
++    if (active && self->audio_owner)
++      self->changed_owner = TRUE;
++    g_free (self->audio_owner);
++    self->audio_owner = g_strdup (owner);
++    self->has_bt_route = FALSE;
++  }
++
++  if (active && owner && !self->changed_owner && mobile_call_active (self))
++    route = read_audio_route (self, NULL);
++
++  if (route == self->pending_route && route != ROUTE_UNKNOWN)
++    return;
++
++  self->route_serial++;
++  self->pending_route = ROUTE_UNKNOWN;
++  if (route == ROUTE_UNKNOWN || self->audio_route == route ||
++      (route == ROUTE_LOCAL && self->audio_route == ROUTE_UNKNOWN)) {
++    self->audio_route = route;
++    sync_fader (self);
++    return;
++  }
++
++  /* Keep the last confirmed choice while the two updates of one hand-off
++   * are in flight. Unknown routes above restore the usual behaviour now. */
++  self->pending_route = route;
++  query = g_new (AudioQuery, 1);
++  g_weak_ref_init (&query->view, self);
++  query->serial = self->route_serial;
++  query->route = route;
++  g_dbus_connection_call (g_dbus_proxy_get_connection (self->audio), owner,
++                          g_dbus_proxy_get_object_path (self->audio),
++                          "org.freedesktop.DBus.Properties", "GetAll",
++                          g_variant_new ("(s)", g_dbus_proxy_get_interface_name (self->audio)),
++                          G_VARIANT_TYPE ("(a{sv})"), G_DBUS_CALL_FLAGS_NO_AUTO_START,
++                          250, self->cancel, on_route_confirmed, query);
++}
++
++
++static void
++on_selected_call_changed (GObject *object, GParamSpec *pspec, PhoshProximity *self)
++{
++  sync_audio_route (self);
++}
++
++
++static void
++select_route_call (PhoshProximity *self)
++{
++  const char *handle = phosh_calls_manager_get_active_call_handle (self->calls_manager);
++  PhoshCall *call = handle ? phosh_calls_manager_get_call (self->calls_manager, handle) : NULL;
++
++  /* Two calls can alternate without a gap. Do not carry a pending reply or
++   * an established speaker selection to the next call without checking it. */
++  self->route_serial++;
++  self->pending_route = ROUTE_UNKNOWN;
++  self->audio_route = ROUTE_UNKNOWN;
++  if (self->route_call) {
++    g_signal_handlers_disconnect_by_data (self->route_call, self);
++    g_clear_object (&self->route_call);
++  }
++  if (call) {
++    g_object_get (call, "dbus-proxy", &self->route_call, NULL);
++    if (self->route_call) {
++      g_signal_connect_object (self->route_call, "notify::state",
++                               G_CALLBACK (on_selected_call_changed), self, 0);
++      g_signal_connect_object (self->route_call, "notify::protocol",
++                               G_CALLBACK (on_selected_call_changed), self, 0);
++    }
++  }
++
++  sync_fader (self);
++  sync_audio_route (self);
++}
++
++
++static void
++on_audio_properties_changed (GDBusProxy         *audio,
++                             GVariant           *changed,
++                             const char * const *invalidated,
++                             PhoshProximity     *self)
++{
++  sync_audio_route (self);
++}
++
++
++static void
++on_audio_owner_changed (GDBusProxy     *audio,
++                        GParamSpec     *pspec,
++                        PhoshProximity *self)
++{
++  sync_audio_route (self);
++}
++
++
++static void
++on_audio_proxy_ready (GObject      *source,
++                      GAsyncResult *res,
++                      gpointer      user_data)
++{
++  GWeakRef *ref = user_data;
++  g_autoptr (PhoshProximity) self = g_weak_ref_get (ref);
++  g_autoptr (GDBusProxy) proxy = g_dbus_proxy_new_finish (res, NULL);
++
++  g_weak_ref_clear (ref);
++  g_free (ref);
++
++  if (!self || !self->sensor_proxy_manager || !proxy)
++    return;
++
++  self->audio = g_steal_pointer (&proxy);
++  g_signal_connect_object (self->audio, "g-properties-changed",
++                           G_CALLBACK (on_audio_properties_changed), self, 0);
++  g_signal_connect_object (self->audio, "notify::g-name-owner",
++                           G_CALLBACK (on_audio_owner_changed), self, 0);
++  sync_audio_route (self);
++}
++
++
++static void
++watch_audio_route (PhoshProximity *self)
++{
++  GDBusConnection *bus;
++  GWeakRef *ref = g_new (GWeakRef, 1);
++
++  g_weak_ref_init (ref, self);
++  bus = g_dbus_proxy_get_connection (G_DBUS_PROXY (self->sensor_proxy_manager));
++  g_dbus_proxy_new (bus, G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START, NULL,
++                    "org.freedesktop.ModemManager1", "/org/freedesktop/ModemManager1",
++                    "org.a22x.CallAudio", self->cancel, on_audio_proxy_ready, ref);
++}
++
++
+ static void
+ on_proximity_claimed (PhoshSensorProxyManager *sensor_proxy_manager,
+                       GAsyncResult            *res,
+@@ -100,6 +385,7 @@ on_proximity_claimed (PhoshSensorProxyManager *sensor_proxy_manager,
+ 
+   g_debug ("Claimed proximity sensor");
+   self->claimed = TRUE;
++  sync_fader (self);
+ }
+ 
+ 
+@@ -185,6 +471,7 @@ on_calls_manager_active_call_changed (PhoshProximity    *self,
+   g_return_if_fail (PHOSH_IS_CALLS_MANAGER (calls_manager));
+ 
+   active = !!phosh_calls_manager_get_active_call_handle (self->calls_manager);
++  select_route_call (self);
+   phosh_proximity_claim_proximity (self, active);
+   /* TODO: if call is over wait until we hit the threshold */
+ }
+@@ -195,21 +482,7 @@ on_proximity_near_changed (PhoshProximity          *self,
+                            GParamSpec              *pspec,
+                            PhoshSensorProxyManager *sensor)
+ {
+-  gboolean near;
+-  PhoshShell *shell = phosh_shell_get_default ();
+-  PhoshMonitor *monitor = phosh_shell_get_builtin_monitor (shell);
+-
+-  if (!self->claimed)
+-    return;
+-
+-  near = phosh_dbus_sensor_proxy_get_proximity_near (
+-    PHOSH_DBUS_SENSOR_PROXY (self->sensor_proxy_manager));
+-
+-  g_debug ("Proximity near changed: %d", near);
+-  if (near && monitor)
+-    show_fader (self, monitor);
+-  else
+-    hide_fader (self);
++  sync_fader (self);
+ }
+ 
+ static void
+@@ -280,6 +553,8 @@ phosh_proximity_constructed (GObject *object)
+                             "notify::has-proximity",
+                             (GCallback) on_has_proximity_changed,
+                             self);
++  select_route_call (self);
++  watch_audio_route (self);
+   on_has_proximity_changed (self, NULL, self->sensor_proxy_manager);
+ 
+   G_OBJECT_CLASS (phosh_proximity_parent_class)->constructed (object);
+@@ -294,6 +569,17 @@ phosh_proximity_dispose (GObject *object)
+   g_cancellable_cancel (self->cancel);
+   g_clear_object (&self->cancel);
+ 
++  if (self->route_call) {
++    g_signal_handlers_disconnect_by_data (self->route_call, self);
++    g_clear_object (&self->route_call);
++  }
++
++  if (self->audio) {
++    g_signal_handlers_disconnect_by_data (self->audio, self);
++    g_clear_object (&self->audio);
++    g_clear_pointer (&self->audio_owner, g_free);
++  }
++
+   if (self->sensor_proxy_manager) {
+     g_signal_handlers_disconnect_by_data (self->sensor_proxy_manager,
+                                           self);

@@ -1,0 +1,20 @@
+<node>
+  <interface name="org.mobian_project.CallAudio">
+    <method name="SelectMode"><arg name="mode" type="u" direction="in"/><arg name="success" type="b" direction="out"/></method>
+    <method name="EnableSpeaker"><arg name="enable" type="b" direction="in"/><arg name="success" type="b" direction="out"/></method>
+    <method name="MuteMic"><arg name="mute" type="b" direction="in"/><arg name="success" type="b" direction="out"/></method>
+    <property name="AudioMode" type="u" access="read"/>
+    <property name="SpeakerState" type="u" access="read"/>
+    <property name="MicState" type="u" access="read"/>
+  </interface>
+  <interface name="org.freedesktop.DBus.Properties">
+    <method name="Get"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/></method>
+    <method name="GetAll"><arg type="s" direction="in"/><arg type="a{sv}" direction="out"/></method>
+    <method name="Set"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="in"/></method>
+    <signal name="PropertiesChanged"><arg type="s"/><arg type="a{sv}"/><arg type="as"/></signal>
+  </interface>
+  <interface name="org.freedesktop.DBus.Introspectable">
+    <method name="Introspect"><arg type="s" direction="out"/></method>
+  </interface>
+  <interface name="org.freedesktop.DBus.Peer"><method name="Ping"/></interface>
+</node>

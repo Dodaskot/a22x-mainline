@@ -1,0 +1,20 @@
+[package]
+name = "a22x-data-files"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Descriptor-relative data SIM observations and durable selection for A22x"
+include = ["src/**", "README.md", "Cargo.toml", "Cargo.lock"]
+
+[dependencies]
+a22x-network-core = { path = "../network-core" }
+a22x-bearer-core = { path = "../bearer-core" }
+libc = "0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

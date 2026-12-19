@@ -1,0 +1,1032 @@
+From 884500478abe2ee58f73acc8dad9c0f86bf3579b Mon Sep 17 00:00:00 2001
+From: Dodaskot <Dodaskot@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 08:44:44 +0100
+Subject: [PATCH 3/4] mm: Let the user choose the SIM card when several modems
+ are present
+
+Description: With several ModemManager modems (e.g. a dual-SIM phone that
+ exposes one MM modem per SIM) upstream always sends through the first
+ device in its list. This patch makes the sending SIM an explicit
+ per-message choice. It is device independent: no object paths or modem
+ numbers are assumed.
+ .
+  * ChattyMmDevice keeps its own MMModem/MMModemMessaging/MMSim refs, a
+    per-device pending_sms table (delivery reports are matched per modem)
+    and a generation counter (bumped on Sim/SimSlots/PrimarySimSlot change,
+    state < ENABLED or D-Bus name-owner change).
+  * "Several modems" means several Modem objects present at the same time
+    (counted on the MM object manager, also before Messaging appears), so a
+    single modem re-probed under a new path does not trigger the dialog.
+  * A transient ChattyMmRoute (device, topology, generation, SIM path, slot,
+    bus owner) is offered per usable modem. Its label comes from what MM
+    publishes: "SIM <n>" for the primary slot of a multi-slot modem, the SIM
+    operator name (or registered network), and the own number; equal
+    labels get the ICCID tail or an ordinal. Nothing is stored in history.
+  * The message bar shows an AdwAlertDialog with one response per route
+    whenever more than one modem was seen; with one modem it sends
+    directly. The route is re-validated before Create, after Create and
+    before Send; any change fails the message and keeps the draft instead
+    of silently switching modems. The queue stops at the first failure.
+  * MMS is only allowed with a single modem (mmsd-tng binds one modem), and
+    the mmsd SendMessage result is now propagated instead of returning TRUE
+    before the D-Bus reply.
+  * The SIM object fetched when a modem is added is kept on the device
+    (fixes an upstream MMSim reference leak) and refreshed when Sim changes.
+ .
+ Port to 0.8.9: touched files are byte-identical between v0.8.7 and v0.8.9.
+ API re-checked against 0.8.9 build flags: AdwAlertDialog/adw_dialog_present
+ are libadwaita 1.5 API (ADW_VERSION_MAX_ALLOWED=1_5), g_rc_box (GLib 2.58),
+ mm_modem_get_primary_sim_slot/get_sim_slot_paths (libmm-glib 1.16, so
+ src/mm/meson.build now requires mm-glib >= 1.16.0 instead of 1.12.0). The
+ only callers of chatty_chat_send_message_async for MM chats in 0.8.9 are
+ in chatty-message-bar.c, so the mandatory route covers every send path.
+Author: Dodaskot <Dodaskot@users.noreply.github.com>
+Origin: vendor, derived from a22x D17 (choice.patch sha256 1c9c7fb7...)
+Forwarded: no
+Last-Update: 2026-12-15
+---
+ src/chatty-message-bar.c           | 138 +++++++++++
+ src/mm/chatty-mm-account-private.h |  19 ++
+ src/mm/chatty-mm-account.c         | 381 +++++++++++++++++++++++++++--
+ src/mm/chatty-mm-chat.c            |  46 ++--
+ src/mm/chatty-mm-chat.h            |   4 +
+ src/mm/chatty-mmsd.c               |  24 +-
+ src/mm/meson.build                 |   2 +-
+ 7 files changed, 559 insertions(+), 55 deletions(-)
+
+diff --git a/src/chatty-message-bar.c b/src/chatty-message-bar.c
+index 4d4c454..fff5084 100644
+--- a/src/chatty-message-bar.c
++++ b/src/chatty-message-bar.c
+@@ -34,6 +34,7 @@
+ #include "chatty-ma-chat.h"
+ #include "chatty-message.h"
+ #include "chatty-mm-chat.h"
++#include "chatty-mm-account-private.h"
+ #include "chatty-purple.h"
+ #include "chatty-settings.h"
+ 
+@@ -55,6 +56,7 @@ struct _ChattyMessageBar
+   guint          save_timeout_id;
+   gboolean       draft_is_loading;
+   gboolean       is_self_change;
++  guint64        revision;
+ #ifdef LIBSPELL_ENABLED
+   SpellingChecker *checker;
+ #endif
+@@ -280,6 +282,7 @@ message_bar_input_changed_cb (ChattyMessageBar *self)
+ 
+   g_assert (CHATTY_IS_MESSAGE_BAR (self));
+ 
++  self->revision++;
+   if (self->is_self_change)
+     return;
+ 
+@@ -340,6 +343,128 @@ view_send_message_async_cb (GObject      *object,
+   chatty_chat_withdraw_notification (self->chat);
+ }
+ 
++typedef struct {
++  ChattyMessageBar *bar;
++  ChattyChat *chat;
++  ChattyMessage *message;
++  GPtrArray *routes;
++  guint64 revision;
++} MmComposition;
++
++static void
++mm_composition_done (MmComposition *pending, const char *explanation)
++{
++  ChattyMessageBar *self = pending->bar;
++
++  if (explanation && self->chat == pending->chat && gtk_widget_get_root (GTK_WIDGET (self))) {
++    AdwDialog *dialog = adw_alert_dialog_new (_("Message"), explanation);
++
++    adw_alert_dialog_add_response (ADW_ALERT_DIALOG (dialog), "close", _("_Close"));
++    adw_dialog_present (dialog, GTK_WIDGET (self));
++  }
++  g_object_set_data (G_OBJECT (pending->chat), "mm-composing", NULL);
++  g_ptr_array_unref (pending->routes);
++  g_object_unref (pending->message);
++  g_object_unref (pending->chat);
++  g_object_unref (pending->bar);
++  g_free (pending);
++}
++
++static void
++mm_sent_cb (GObject *object, GAsyncResult *result, gpointer user_data)
++{
++  MmComposition *pending = user_data;
++  ChattyMessageBar *self = pending->bar;
++  g_autoptr(GError) error = NULL;
++
++  if (!chatty_chat_send_message_finish (pending->chat, result, &error)) {
++    mm_composition_done (pending, _("Your draft was kept. Check delivery before trying again."));
++    return;
++  }
++  if (self->chat == pending->chat && self->revision == pending->revision) {
++    GtkTextIter start, end;
++
++    chatty_attachments_bar_reset (CHATTY_ATTACHMENTS_BAR (self->attachment_bar));
++    gtk_text_buffer_get_bounds (GTK_TEXT_BUFFER (self->message_buffer), &start, &end);
++    gtk_text_buffer_delete (GTK_TEXT_BUFFER (self->message_buffer), &start, &end);
++    gtk_widget_set_visible (self->send_message_button, FALSE);
++    chat_page_save_message_to_db (self);
++    view_send_message_async_cb (object, result, self);
++  }
++  mm_composition_done (pending, NULL);
++}
++
++static void
++mm_submit (MmComposition *pending, ChattyMmRoute *route)
++{
++  ChattyMessageBar *self = pending->bar;
++
++  if (self->chat != pending->chat || self->revision != pending->revision ||
++      !gtk_widget_get_root (GTK_WIDGET (self)) ||
++      !chatty_mm_route_bind (CHATTY_MM_ACCOUNT (chatty_chat_get_account (pending->chat)),
++                             pending->message, route)) {
++    mm_composition_done (pending, _("The message or SIM card changed. Please choose again."));
++    return;
++  }
++
++  chatty_chat_send_message_async (pending->chat, pending->message, mm_sent_cb, pending);
++}
++
++static void
++mm_choice_cb (GObject *object, GAsyncResult *result, gpointer user_data)
++{
++  MmComposition *pending = user_data;
++  const char *answer = adw_alert_dialog_choose_finish (ADW_ALERT_DIALOG (object), result);
++  guint64 index;
++
++  if (!answer || !g_ascii_string_to_unsigned (answer, 10, 0,
++                                               pending->routes->len - 1, &index, NULL)) {
++    mm_composition_done (pending, NULL);
++    return;
++  }
++  mm_submit (pending, g_ptr_array_index (pending->routes, index));
++}
++
++static void
++mm_choose (ChattyMessageBar *self, ChattyMessage *message)
++{
++  ChattyMmAccount *account = CHATTY_MM_ACCOUNT (chatty_chat_get_account (self->chat));
++  gboolean mms = chatty_mm_chat_is_mms (CHATTY_MM_CHAT (self->chat), message);
++  gboolean ask;
++  MmComposition *pending = g_new0 (MmComposition, 1);
++  AdwAlertDialog *dialog;
++
++  pending->bar = g_object_ref (self);
++  pending->chat = g_object_ref (self->chat);
++  pending->message = g_object_ref (message);
++  pending->revision = self->revision;
++  pending->routes = chatty_mm_account_routes (account, mms, &ask);
++  g_object_set_data (G_OBJECT (self->chat), "mm-composing", pending);
++
++  if (!pending->routes->len) {
++    mm_composition_done (pending, mms ? _("MMS requires a single available modem.") :
++                                       _("No unambiguous SIM card is available for SMS."));
++    return;
++  }
++  if (!ask && pending->routes->len == 1) {
++    mm_submit (pending, g_ptr_array_index (pending->routes, 0));
++    return;
++  }
++
++  dialog = ADW_ALERT_DIALOG (adw_alert_dialog_new (mms ? _("MMS") : _("SMS"),
++      _("Choose the SIM card to send from.")));
++  adw_alert_dialog_add_response (dialog, "cancel", _("_Cancel"));
++  adw_alert_dialog_set_close_response (dialog, "cancel");
++  adw_alert_dialog_set_default_response (dialog, "cancel");
++  for (guint i = 0; i < pending->routes->len; i++) {
++    g_autofree char *key = g_strdup_printf ("%u", i);
++    ChattyMmRoute *route = g_ptr_array_index (pending->routes, i);
++
++    adw_alert_dialog_add_response (dialog, key, chatty_mm_route_label (route));
++  }
++  adw_alert_dialog_choose (dialog, GTK_WIDGET (self), NULL, mm_choice_cb, pending);
++}
++
+ static void
+ message_bar_send_message_button_clicked_cb (ChattyMessageBar *self)
+ {
+@@ -352,6 +477,12 @@ message_bar_send_message_button_clicked_cb (ChattyMessageBar *self)
+ 
+   g_assert (CHATTY_IS_MESSAGE_BAR (self));
+ 
++  if (!self->chat || g_object_get_data (G_OBJECT (self->chat), "mm-composing"))
++    return;
++  if (CHATTY_IS_MM_CHAT (self->chat) &&
++      chatty_account_get_status (chatty_chat_get_account (self->chat)) != CHATTY_CONNECTED)
++    return;
++
+   files = chatty_attachments_bar_get_files (CHATTY_ATTACHMENTS_BAR (self->attachment_bar));
+ 
+   gtk_text_buffer_get_bounds (GTK_TEXT_BUFFER (self->message_buffer), &start, &end);
+@@ -393,6 +524,10 @@ message_bar_send_message_button_clicked_cb (ChattyMessageBar *self)
+     if (files) {
+       chatty_message_set_files (msg, files);
+     }
++    if (CHATTY_IS_MM_CHAT (self->chat)) {
++      mm_choose (self, msg);
++      return;
++    }
+     chatty_chat_send_message_async (self->chat, msg,
+                                     view_send_message_async_cb,
+                                     g_object_ref (self));
+@@ -625,6 +760,7 @@ attachment_files_changed_cb (ChattyMessageBar *self)
+   if (gtk_widget_in_destruction (GTK_WIDGET (self)))
+     return;
+ 
++  self->revision++;
+   files = chatty_attachments_bar_get_files_list (CHATTY_ATTACHMENTS_BAR (self->attachment_bar));
+   n_items = g_list_model_get_n_items (files);
+   gtk_revealer_set_reveal_child (GTK_REVEALER (self->attachment_revealer), n_items);
+@@ -693,6 +829,8 @@ chatty_message_bar_set_chat (ChattyMessageBar *self,
+   g_return_if_fail (CHATTY_IS_MESSAGE_BAR (self));
+   g_return_if_fail (!chat || CHATTY_IS_CHAT (chat));
+ 
++  if (chat != self->chat)
++    self->revision++;
+   if (self->chat && chat != self->chat) {
+     gtk_button_set_icon_name (GTK_BUTTON (self->send_message_button), "send-symbolic");
+     g_signal_handlers_disconnect_by_func (chatty_chat_get_account (self->chat),
+diff --git a/src/mm/chatty-mm-account-private.h b/src/mm/chatty-mm-account-private.h
+index ea02369..e800374 100644
+--- a/src/mm/chatty-mm-account-private.h
++++ b/src/mm/chatty-mm-account-private.h
+@@ -20,3 +20,22 @@ G_DECLARE_FINAL_TYPE (ChattyMmDevice, chatty_mm_device, CHATTY, MM_DEVICE, GObje
+ 
+ GListModel *chatty_mm_account_get_devices (ChattyMmAccount *self);
+ char       *chatty_mm_device_get_number   (ChattyMmDevice  *device);
++
++/* Transient, per-composition choices. Nothing is serialized in history. */
++typedef struct _ChattyMmRoute ChattyMmRoute;
++G_GNUC_INTERNAL
++GPtrArray  *chatty_mm_account_routes       (ChattyMmAccount *self,
++                                            gboolean         mms,
++                                            gboolean        *ask);
++G_GNUC_INTERNAL
++const char *chatty_mm_route_label         (ChattyMmRoute   *route);
++G_GNUC_INTERNAL
++gboolean    chatty_mm_route_bind          (ChattyMmAccount *self,
++                                            ChattyMessage   *message,
++                                            ChattyMmRoute   *route);
++G_GNUC_INTERNAL
++gboolean    chatty_mm_route_current       (ChattyMmAccount *self,
++                                            ChattyMessage   *message,
++                                            gboolean         mms);
++G_GNUC_INTERNAL
++void        chatty_mm_route_finish        (ChattyMessage   *message);
+diff --git a/src/mm/chatty-mm-account.c b/src/mm/chatty-mm-account.c
+index 68163a4..6e6a67a 100644
+--- a/src/mm/chatty-mm-account.c
++++ b/src/mm/chatty-mm-account.c
+@@ -42,6 +42,11 @@ struct _ChattyMmDevice
+   GObject    parent_instance;
+ 
+   MMObject  *mm_object;
++  MMModem   *modem;
++  MMModemMessaging *messaging;
++  MMSim     *sim;
++  GHashTable *pending_sms;
++  guint64 generation;
+   gulong     modem_state_id;
+ };
+ 
+@@ -52,8 +57,11 @@ chatty_mm_device_finalize (GObject *object)
+ {
+   ChattyMmDevice *self = (ChattyMmDevice *)object;
+ 
+-  g_clear_signal_handler (&self->modem_state_id,
+-                          mm_object_peek_modem (self->mm_object));
++  g_clear_signal_handler (&self->modem_state_id, self->modem);
++  g_clear_object (&self->modem);
++  g_clear_object (&self->messaging);
++  g_clear_object (&self->sim);
++  g_hash_table_unref (self->pending_sms);
+   g_clear_object (&self->mm_object);
+ 
+   G_OBJECT_CLASS (chatty_mm_device_parent_class)->finalize (object);
+@@ -67,6 +75,7 @@ chatty_mm_device_class_init (ChattyMmDeviceClass *klass)
+ static void
+ chatty_mm_device_init (ChattyMmDevice *self)
+ {
++  self->pending_sms = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, g_object_unref);
+ }
+ 
+ static ChattyMmDevice *
+@@ -112,7 +121,8 @@ struct _ChattyMmAccount
+   GListStore       *device_list;
+   GListStore       *chat_list;
+   GListStore       *blocked_chat_list;
+-  GHashTable       *pending_sms;
++  guint64           topology;
++  gboolean          several_seen;
+   GHashTable       *stuck_sms;
+   GCancellable     *cancellable;
+ 
+@@ -125,6 +135,265 @@ struct _ChattyMmAccount
+   ChattyMmsd       *mmsd;
+ };
+ 
++/* A route lives only through the confirmation and the queued send. */
++struct _ChattyMmRoute {
++  ChattyMmDevice *device;
++  guint64 topology, generation;
++  char *sim, *owner, *label;
++  guint slot;
++  gboolean mms;
++};
++
++static void
++mm_route_clear (gpointer data)
++{
++  ChattyMmRoute *route = data;
++
++  g_object_unref (route->device);
++  g_free (route->sim);
++  g_free (route->owner);
++  g_free (route->label);
++}
++
++static void
++mm_route_unref (gpointer route)
++{
++  g_rc_box_release_full (route, mm_route_clear);
++}
++
++static void
++mm_topology_changed (GListModel      *devices,
++                     guint            first,
++                     guint            removed,
++                     guint            added,
++                     ChattyMmAccount *self)
++{
++  self->topology++;
++  self->several_seen |= g_list_model_get_n_items (devices) > 1;
++}
++
++static void
++mm_device_sim_cb (GObject *object, GAsyncResult *result, gpointer user_data)
++{
++  g_autoptr(ChattyMmDevice) device = user_data;
++  g_autoptr(MMSim) sim = mm_modem_get_sim_finish (MM_MODEM (object), result, NULL);
++
++  /* Only the SIM the modem still points to is used for labels. */
++  if (sim && !g_strcmp0 (mm_sim_get_path (sim), mm_modem_get_sim_path (device->modem)))
++    g_set_object (&device->sim, sim);
++}
++
++static void
++mm_device_changed (GDBusProxy          *proxy,
++                   GVariant            *changed,
++                   const char * const  *invalidated,
++                   ChattyMmDevice      *device)
++{
++  const char *keys[] = {"Sim", "SimSlots", "PrimarySimSlot", NULL};
++
++  for (guint i = 0; keys[i]; i++) {
++    g_autoptr(GVariant) value = g_variant_lookup_value (changed, keys[i], NULL);
++
++    if (value || (invalidated && g_strv_contains (invalidated, keys[i]))) {
++      device->generation++;
++      g_hash_table_remove_all (device->pending_sms);
++      g_clear_object (&device->sim);
++      mm_modem_get_sim (device->modem, NULL, mm_device_sim_cb, g_object_ref (device));
++      return;
++    }
++  }
++  if (mm_modem_get_state (device->modem) < MM_MODEM_STATE_ENABLED)
++    device->generation++;
++}
++
++static void
++mm_device_owner_changed (GDBusProxy *proxy, GParamSpec *pspec, ChattyMmDevice *device)
++{
++  device->generation++;
++  g_hash_table_remove_all (device->pending_sms);
++}
++
++static gboolean
++mm_same_owner (GDBusProxy *proxy, const char *owner)
++{
++  g_autofree char *current = g_dbus_proxy_get_name_owner (proxy);
++
++  return current && owner && g_str_equal (current, owner);
++}
++
++static gboolean
++mm_route_live (ChattyMmAccount *self, ChattyMmRoute *route)
++{
++  ChattyMmDevice *device = route->device;
++  GListModel *devices = G_LIST_MODEL (self->device_list);
++  guint count = g_list_model_get_n_items (devices);
++
++  if (self->topology != route->topology || device->generation != route->generation ||
++      !g_list_store_find (self->device_list, device, NULL) ||
++      device->modem != mm_object_peek_modem (device->mm_object) ||
++      device->messaging != mm_object_peek_modem_messaging (device->mm_object) ||
++      !mm_same_owner (G_DBUS_PROXY (device->modem), route->owner) ||
++      !mm_same_owner (G_DBUS_PROXY (device->messaging), route->owner) ||
++      mm_modem_get_state (device->modem) < MM_MODEM_STATE_ENABLED ||
++      route->slot != mm_modem_get_primary_sim_slot (device->modem) ||
++      g_strcmp0 (route->sim, mm_modem_get_sim_path (device->modem)))
++    return FALSE;
++
++  if (route->mms)
++    return count == 1 && !self->several_seen && chatty_mm_account_has_mms_feature (self);
++
++  for (guint i = 0; i < count; i++) {
++    g_autoptr(ChattyMmDevice) other = g_list_model_get_item (devices, i);
++    if (device != other &&
++        (!mm_same_owner (G_DBUS_PROXY (other->messaging), route->owner) ||
++         other->messaging == device->messaging || other->modem == device->modem ||
++         g_strcmp0 (mm_modem_get_sim_path (other->modem), route->sim) == 0))
++      return FALSE;
++  }
++
++  return TRUE;
++}
++
++/* Human readable SIM label from what ModemManager publishes: SIM slot (if
++ * the modem has several slots), operator and own number. Never derived
++ * from the D-Bus object path. Equal labels get the ICCID tail or an
++ * ordinal appended so every choice stays distinguishable. */
++static char *
++mm_device_base_label (ChattyMmDevice *device)
++{
++  g_autoptr(GPtrArray) parts = g_ptr_array_new_with_free_func (g_free);
++  const char * const *slots = mm_modem_get_sim_slot_paths (device->modem);
++  const char * const *numbers = mm_modem_get_own_numbers (device->modem);
++  MMModem3gpp *modem_3gpp = mm_object_peek_modem_3gpp (device->mm_object);
++  guint slot = mm_modem_get_primary_sim_slot (device->modem);
++  const char *op_name = NULL;
++
++  if (slot && slots && slots[0] && slots[1])
++    g_ptr_array_add (parts, g_strdup_printf (_("SIM %u"), slot));
++  if (device->sim)
++    op_name = mm_sim_get_operator_name (device->sim);
++  if ((!op_name || !*op_name) && modem_3gpp)
++    op_name = mm_modem_3gpp_get_operator_name (modem_3gpp);
++  if (op_name && *op_name)
++    g_ptr_array_add (parts, g_strdup (op_name));
++  if (numbers && numbers[0] && *numbers[0])
++    g_ptr_array_add (parts, g_strdup (numbers[0]));
++  if (!parts->len)
++    g_ptr_array_add (parts, g_strdup (_("SIM")));
++  g_ptr_array_add (parts, NULL);
++
++  return g_strjoinv (" \u00b7 ", (char **)parts->pdata);
++}
++
++static char *
++mm_account_device_label (ChattyMmAccount *self, ChattyMmDevice *device)
++{
++  GListModel *devices = G_LIST_MODEL (self->device_list);
++  guint count = g_list_model_get_n_items (devices);
++  g_autofree char *label = mm_device_base_label (device);
++  const char *iccid = device->sim ? mm_sim_get_identifier (device->sim) : NULL;
++  guint same = 0, position = 0;
++
++  for (guint i = 0; i < count; i++) {
++    g_autoptr(ChattyMmDevice) other = g_list_model_get_item (devices, i);
++    g_autofree char *other_label = mm_device_base_label (other);
++
++    if (g_str_equal (label, other_label)) {
++      same++;
++      if (other == device)
++        position = same;
++    }
++  }
++  if (same < 2)
++    return g_steal_pointer (&label);
++  if (iccid && strlen (iccid) >= 4)
++    return g_strdup_printf ("%s (\u2026%s)", label, iccid + strlen (iccid) - 4);
++  return g_strdup_printf ("%s (%u)", label, position);
++}
++
++GPtrArray *
++chatty_mm_account_routes (ChattyMmAccount *self, gboolean mms, gboolean *ask)
++{
++  GPtrArray *choices = g_ptr_array_new_with_free_func (mm_route_unref);
++  GListModel *devices = G_LIST_MODEL (self->device_list);
++  guint count = g_list_model_get_n_items (devices);
++  g_autoptr(GHashTable) paths = g_hash_table_new (g_str_hash, g_str_equal);
++  g_autoptr(GHashTable) sims = g_hash_table_new (g_str_hash, g_str_equal);
++  g_autofree char *owner = NULL;
++
++  *ask = self->several_seen || count > 1;
++  if (mms && count != 1)
++    return choices;
++
++  for (guint i = 0; i < count; i++) {
++    g_autoptr(ChattyMmDevice) device = g_list_model_get_item (devices, i);
++    const char *path = mm_object_get_path (device->mm_object);
++    const char *sim = mm_modem_get_sim_path (device->modem);
++    ChattyMmRoute *route;
++
++    if (!i)
++      owner = g_dbus_proxy_get_name_owner (G_DBUS_PROXY (device->messaging));
++    if (!owner || !g_dbus_is_unique_name (owner) ||
++        !mm_same_owner (G_DBUS_PROXY (device->messaging), owner) ||
++        !path || !g_str_has_prefix (path, MM_DBUS_MODEM_PREFIX "/") ||
++        !g_hash_table_add (paths, (gpointer)path))
++      goto ambiguous;
++    if (!sim || !*sim || g_str_equal (sim, "/"))
++      continue;
++    if (!g_variant_is_object_path (sim) || !g_hash_table_add (sims, (gpointer)sim))
++      goto ambiguous;
++
++    route = g_rc_box_new0 (ChattyMmRoute);
++    route->device = g_object_ref (device);
++    route->topology = self->topology;
++    route->generation = device->generation;
++    route->slot = mm_modem_get_primary_sim_slot (device->modem);
++    route->sim = g_strdup (sim);
++    route->owner = g_strdup (owner);
++    route->mms = mms;
++    route->label = mm_account_device_label (self, device);
++    if (mm_route_live (self, route))
++      g_ptr_array_add (choices, route);
++    else
++      mm_route_unref (route);
++  }
++  return choices;
++
++ ambiguous:
++  g_ptr_array_set_size (choices, 0);
++  return choices;
++}
++
++const char *
++chatty_mm_route_label (ChattyMmRoute *route)
++{
++  return route->label;
++}
++
++gboolean
++chatty_mm_route_bind (ChattyMmAccount *self, ChattyMessage *message, ChattyMmRoute *route)
++{
++  if (g_object_get_data (G_OBJECT (message), "mm-route") ||
++      g_object_get_data (G_OBJECT (message), "mm-queued") || !mm_route_live (self, route))
++    return FALSE;
++  g_object_set_data_full (G_OBJECT (message), "mm-route", g_rc_box_acquire (route), mm_route_unref);
++  return TRUE;
++}
++
++gboolean
++chatty_mm_route_current (ChattyMmAccount *self, ChattyMessage *message, gboolean mms)
++{
++  ChattyMmRoute *route = g_object_get_data (G_OBJECT (message), "mm-route");
++
++  return route && route->mms == mms && mm_route_live (self, route);
++}
++
++void
++chatty_mm_route_finish (ChattyMessage *message)
++{
++  g_object_set_data (G_OBJECT (message), "mm-route", NULL);
++}
++
+ typedef struct _MessagingData {
+   ChattyMmAccount *object;
+   char            *message_path;
+@@ -247,7 +516,7 @@ mm_account_lookup_device (ChattyMmAccount  *self,
+     if (device->mm_object == object)
+       return g_steal_pointer (&device);
+ 
+-    if (mm_object_peek_modem_messaging (device->mm_object) == mm_messaging)
++    if (mm_messaging && device->messaging == mm_messaging)
+       return g_steal_pointer (&device);
+   }
+ 
+@@ -301,8 +570,16 @@ get_message_reference (gpointer user_data)
+ 
+ 
+   chatty_message_set_status (message, CHATTY_STATUS_SENT, 0);
++  if (!chatty_mm_route_current (self, message, FALSE)) {
++    /* Send completed on the original object. Never delete on its replacement. */
++    chatty_history_add_message (self->history_db,
++                                g_object_get_data (G_OBJECT (task), "chat"), message);
++    g_task_return_boolean (task, TRUE);
++    g_object_unref (task);
++    return G_SOURCE_REMOVE;
++  }
+   chatty_message_set_sms_id (message, mm_sms_get_message_reference (sms));
+-  g_hash_table_insert (self->pending_sms,
++  g_hash_table_insert (device->pending_sms,
+                        GINT_TO_POINTER (chatty_message_get_sms_id (message)),
+                        g_object_ref (message));
+ 
+@@ -359,7 +636,7 @@ sms_send_cb (GObject      *object,
+    * So if mm_sms_get_message_reference (sms) returns 0, try again after some timeout.
+    */
+   if (mm_sms_get_message_reference (sms))
+-    get_message_reference (task);
++    get_message_reference (g_steal_pointer (&task));
+   else
+     g_timeout_add (100, get_message_reference, g_steal_pointer (&task));
+ }
+@@ -382,6 +659,19 @@ sms_create_cb (GObject      *object,
+ 
+   sms = mm_modem_messaging_create_finish (MM_MODEM_MESSAGING (object), result, &error);
+ 
++  if (sms) {
++    ChattyMessage *msg = g_task_get_task_data (task);
++    ChattyMmRoute *route = g_object_get_data (G_OBJECT (msg), "mm-route");
++
++    if (!chatty_mm_route_current (self, msg, FALSE) ||
++        object != G_OBJECT (route->device->messaging) ||
++        !mm_same_owner (G_DBUS_PROXY (sms), route->owner)) {
++      g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_CLOSED,
++                               "SMS modem changed before Send");
++      return;
++    }
++  }
++
+   if (!sms) {
+     ChattyMessage *message;
+     ChattyChat *chat;
+@@ -852,7 +1142,7 @@ parse_sms (ChattyMmAccount *self,
+       ChattyChat *chat = NULL;
+       gboolean success = FALSE;
+ 
+-      message = g_hash_table_lookup (self->pending_sms, GINT_TO_POINTER (sms_id));
++      message = g_hash_table_lookup (device->pending_sms, GINT_TO_POINTER (sms_id));
+       if (message) {
+         chatty_message_set_status (message, CHATTY_STATUS_DELIVERED, 0);
+         chat = chatty_mm_account_find_chat (self, mm_sms_get_number (sms));
+@@ -865,7 +1155,7 @@ parse_sms (ChattyMmAccount *self,
+         mm_modem_messaging_delete (mm_object_peek_modem_messaging (device->mm_object),
+                                    mm_sms_get_path (sms),
+                                    NULL, NULL, NULL);
+-      g_hash_table_remove (self->pending_sms, GINT_TO_POINTER (sms_id));
++      g_hash_table_remove (device->pending_sms, GINT_TO_POINTER (sms_id));
+     }
+   } else if (type == MM_SMS_PDU_TYPE_CDMA_DELIVER ||
+              type == MM_SMS_PDU_TYPE_DELIVER) {
+@@ -916,7 +1206,7 @@ mm_account_messaging_list_cb (GObject      *object,
+   path = data->message_path;
+   device = mm_account_lookup_device (self, NULL, mm_messaging);
+ 
+-  for (GList *node = list; node; node = node->next)
++  for (GList *node = list; device && node; node = node->next)
+     if (!path || g_str_equal (mm_sms_get_path (node->data), path)) {
+       parse_sms (self, device, node->data);
+ 
+@@ -981,7 +1271,7 @@ mm_object_added_cb (ChattyMmAccount *self,
+   g_autoptr(ChattyMmDevice) device = NULL;
+   GListModel *chat_list;
+   MessagingData *data;
+-  MMSim *sim;
++  g_autoptr(MMSim) sim = NULL;
+   guint n_chats;
+   ChattySettings *settings;
+ 
+@@ -991,12 +1281,44 @@ mm_object_added_cb (ChattyMmAccount *self,
+   CHATTY_TRACE_MSG ("modem %p found, has messaging: %d", object,
+                     !!mm_object_peek_modem_messaging (MM_OBJECT (object)));
+ 
++  if (!mm_object_peek_modem (MM_OBJECT (object)))
++    return;
++
++  /* A second Modem may appear before its Messaging interface. Even in
++   * that interval, do not silently select the one with Messaging. Count
++   * modems present at the same time, so a single modem that is re-probed
++   * under a new object path is not mistaken for a second one. */
++  if (!self->several_seen && self->mm_manager) {
++    GList *objects = g_dbus_object_manager_get_objects (G_DBUS_OBJECT_MANAGER (self->mm_manager));
++    guint modems = 0;
++
++    for (GList *node = objects; node; node = node->next)
++      modems += MM_IS_OBJECT (node->data) && mm_object_peek_modem (node->data);
++    g_list_free_full (objects, g_object_unref);
++    if (modems > 1) {
++      self->several_seen = TRUE;
++      self->topology++;
++    }
++  }
++
+   if (!mm_object_peek_modem_messaging (MM_OBJECT (object)))
+     return;
+ 
++  device = mm_account_lookup_device (self, MM_OBJECT (object), NULL);
++  if (device)
++    return;
++
+   settings = chatty_settings_get_default ();
+   device = chatty_mm_device_new ();
+   device->mm_object = g_object_ref (MM_OBJECT (object));
++  device->modem = g_object_ref (mm_object_peek_modem (device->mm_object));
++  device->messaging = g_object_ref (mm_object_peek_modem_messaging (device->mm_object));
++  g_signal_connect_object (device->modem, "g-properties-changed",
++                           G_CALLBACK (mm_device_changed), device, 0);
++  g_signal_connect_object (device->modem, "notify::g-name-owner",
++                           G_CALLBACK (mm_device_owner_changed), device, 0);
++  g_signal_connect_object (device->messaging, "notify::g-name-owner",
++                           G_CALLBACK (mm_device_owner_changed), device, 0);
+ 
+   device->modem_state_id = g_signal_connect_swapped (mm_object_peek_modem (device->mm_object),
+                                                      "notify::state",
+@@ -1016,6 +1338,9 @@ mm_object_added_cb (ChattyMmAccount *self,
+   if (sim) {
+     const char *code;
+ 
++    if (!device->sim)
++      device->sim = g_object_ref (sim);
++
+     code = get_country_iso_for_mcc (mm_sim_get_imsi (sim));
+ 
+     if (code && *code)
+@@ -1031,9 +1356,8 @@ mm_object_added_cb (ChattyMmAccount *self,
+     chatty_mm_chat_refresh (chat);
+   }
+ 
+-  g_signal_connect_swapped (mm_object_peek_modem_messaging (MM_OBJECT (object)),
+-                            "added",
+-                            G_CALLBACK (mm_account_sms_received_cb), self);
++  g_signal_connect_object (device->messaging, "added",
++                           G_CALLBACK (mm_account_sms_received_cb), self, G_CONNECT_SWAPPED);
+   CHATTY_TRACE_MSG ("List messages from modem %p", object);
+ 
+   data = g_new0 (MessagingData, 1);
+@@ -1082,10 +1406,10 @@ mm_object_removed_cb (ChattyMmAccount *self,
+     g_autoptr(ChattyMmDevice) device = NULL;
+ 
+     device = g_list_model_get_item (G_LIST_MODEL (self->device_list), i);
+-    if (g_strcmp0 (mm_object_get_path (MM_OBJECT (object)),
+-                   mm_object_get_path (device->mm_object)) == 0) {
++    if (device->mm_object == MM_OBJECT (object)) {
+       const char *object_path = mm_object_get_path (MM_OBJECT (object));
+ 
++      g_signal_handlers_disconnect_by_func (device->messaging, mm_account_sms_received_cb, self);
+       self->status = CHATTY_UNKNOWN;
+       g_hash_table_foreach_remove (self->stuck_sms, delete_stuck_sms, (gpointer) object_path);
+       g_list_store_remove (self->device_list, i);
+@@ -1105,7 +1429,7 @@ mm_interface_added_cb (ChattyMmAccount *self,
+   g_assert (CHATTY_IS_MM_ACCOUNT (self));
+   g_assert (G_IS_DBUS_INTERFACE (interface));
+ 
+-  if (MM_IS_MODEM_MESSAGING (interface))
++  if (MM_IS_MODEM_MESSAGING (interface) || MM_IS_MODEM (interface))
+     mm_object_added_cb (self, object);
+ }
+ 
+@@ -1117,7 +1441,7 @@ mm_interface_removed_cb (ChattyMmAccount *self,
+   g_assert (CHATTY_IS_MM_ACCOUNT (self));
+   g_assert (G_IS_DBUS_INTERFACE (interface));
+ 
+-  if (MM_IS_MODEM_MESSAGING (interface))
++  if (MM_IS_MODEM_MESSAGING (interface) || MM_IS_MODEM (interface))
+     mm_object_removed_cb (self, object);
+ }
+ 
+@@ -1289,7 +1613,6 @@ chatty_mm_account_finalize (GObject *object)
+   g_clear_object (&self->chatty_eds);
+   g_clear_object (&self->mmsd);
+   g_clear_object (&self->blocked_chat_list);
+-  g_hash_table_unref (self->pending_sms);
+   g_hash_table_remove_all (self->stuck_sms);
+   g_hash_table_destroy (self->stuck_sms);
+ 
+@@ -1318,9 +1641,9 @@ chatty_mm_account_init (ChattyMmAccount *self)
+   self->blocked_chat_list = g_list_store_new (CHATTY_TYPE_MM_CHAT);
+   self->chat_list = g_list_store_new (CHATTY_TYPE_MM_CHAT);
+   self->device_list = g_list_store_new (CHATTY_TYPE_MM_DEVICE);
++  g_signal_connect_object (self->device_list, "items-changed",
++                           G_CALLBACK (mm_topology_changed), self, 0);
+   self->mmsd = chatty_mmsd_new (self);
+-  self->pending_sms = g_hash_table_new_full (g_direct_hash, g_direct_equal,
+-                                             NULL, g_object_unref);
+   self->stuck_sms = g_hash_table_new_full (g_str_hash, g_str_equal,
+                                            g_free, stuck_sms_payload_free);
+   self->has_mms = FALSE;
+@@ -1658,14 +1981,13 @@ chatty_mm_account_send_message_async (ChattyMmAccount     *self,
+   g_object_set_data_full (G_OBJECT (task), "chat", g_object_ref (chat),
+                           g_object_unref);
+ 
+-  device = g_list_model_get_item (G_LIST_MODEL (self->device_list), 0);
+-  g_object_set_data_full (G_OBJECT (task), "device", device, g_object_unref);
+-
+-  if (!device) {
+-    g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+-                             "No modem found");
++  if (!chatty_mm_route_current (self, message, is_mms)) {
++    g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_CLOSED,
++                             "No current messaging route");
+     return;
+   }
++  device = ((ChattyMmRoute *)g_object_get_data (G_OBJECT (message), "mm-route"))->device;
++  g_object_set_data_full (G_OBJECT (task), "device", g_object_ref (device), g_object_unref);
+ 
+   if (is_mms) {
+     CHATTY_TRACE_MSG ("Creating MMS message");
+@@ -1700,7 +2022,12 @@ chatty_mm_account_send_message_async (ChattyMmAccount     *self,
+     g_list_model_items_changed (G_LIST_MODEL (self->chat_list), position, 1, 1);
+ 
+   CHATTY_TRACE (phone, "Creating sms message to number: ");
+-  mm_modem_messaging_create (mm_object_peek_modem_messaging (device->mm_object),
++  if (!chatty_mm_route_current (self, message, FALSE)) {
++    g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_CLOSED,
++                             "SMS modem changed before Create");
++    return;
++  }
++  mm_modem_messaging_create (device->messaging,
+                              sms_properties, cancellable,
+                              sms_create_cb,
+                              g_steal_pointer (&task));
+diff --git a/src/mm/chatty-mm-chat.c b/src/mm/chatty-mm-chat.c
+index d949ed4..61b6b21 100644
+--- a/src/mm/chatty-mm-chat.c
++++ b/src/mm/chatty-mm-chat.c
+@@ -17,6 +17,7 @@
+ #include "chatty-settings.h"
+ #include "chatty-utils.h"
+ #include "chatty-mm-account.h"
++#include "chatty-mm-account-private.h"
+ #include "chatty-history.h"
+ #include "chatty-mm-chat.h"
+ #include "chatty-log.h"
+@@ -297,6 +298,12 @@ chatty_mm_chat_set_unread_count (ChattyChat *chat,
+ 
+ static void mm_chat_send_message_from_queue (ChattyMmChat *self);
+ 
++gboolean
++chatty_mm_chat_is_mms (ChattyMmChat *self, ChattyMessage *message)
++{
++  return self->protocol == CHATTY_PROTOCOL_MMS || chatty_message_get_files (message) != NULL;
++}
++
+ static void
+ mm_chat_send_message_cb (GObject      *object,
+                          GAsyncResult *result,
+@@ -307,7 +314,6 @@ mm_chat_send_message_cb (GObject      *object,
+   g_autoptr(ChattyMmBuddy) buddy = NULL;
+   g_autoptr(GError) error = NULL;
+   ChattyMessage *message;
+-  GList *files;
+   gboolean is_mms = FALSE;
+ 
+ 
+@@ -319,20 +325,14 @@ mm_chat_send_message_cb (GObject      *object,
+   message = g_task_get_task_data (task);
+   g_assert (CHATTY_IS_MESSAGE (message));
+ 
+-  chatty_mm_account_send_message_finish (self->account, result, &error);
+-
+-  /* Regardless of the error state, we continue to send the rest
+-   * of the messages from queue.
+-   */
+-  if (error) {
+-    CHATTY_DEBUG_MSG ("Error sending message: %s", error->message);
++  if (!chatty_mm_account_send_message_finish (self->account, result, &error)) {
++    /* Stop at the first uncertain result. Never restart on another modem. */
+     chatty_message_set_status (message, CHATTY_STATUS_SENDING_FAILED, 0);
++    if (!error)
++      error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_FAILED, "Message not confirmed");
+   }
+ 
+-  files = chatty_message_get_files (message);
+-  if (self->protocol == CHATTY_PROTOCOL_MMS || files != NULL) {
+-    is_mms = TRUE;
+-  }
++  is_mms = chatty_mm_chat_is_mms (self, message);
+ 
+   if (!is_mms) {
+     GListModel *users;
+@@ -346,9 +346,13 @@ mm_chat_send_message_cb (GObject      *object,
+   /* If we don't have any more buddies, we have sent the message
+      to all buddies in the list.  Reset sender index and mark task
+      as done */
+-  if (!buddy || is_mms) {
++  if (error || !buddy || is_mms) {
+     self->sender_index = 0;
+-    g_task_return_boolean (task, TRUE);
++    chatty_mm_route_finish (message);
++    if (error)
++      g_task_return_error (task, g_steal_pointer (&error));
++    else
++      g_task_return_boolean (task, TRUE);
+     g_object_unref (g_queue_pop_head (self->message_queue));
+   }
+ 
+@@ -369,7 +373,6 @@ mm_chat_send_message_from_queue (ChattyMmChat *self)
+   ChattyMessage *message;
+   GListModel *users;
+   GTask *task;
+-  GList *files;
+   gboolean is_mms = FALSE;
+ 
+   g_assert (CHATTY_IS_MM_CHAT (self));
+@@ -386,10 +389,7 @@ mm_chat_send_message_from_queue (ChattyMmChat *self)
+   task = g_queue_peek_head (self->message_queue);
+   message = g_task_get_task_data (task);
+ 
+-  files = chatty_message_get_files (message);
+-  if (self->protocol == CHATTY_PROTOCOL_MMS || files != NULL) {
+-    is_mms = TRUE;
+-  }
++  is_mms = chatty_mm_chat_is_mms (self, message);
+ 
+   /*
+    * For SMS, we iterate over the buddy list and send individual message
+@@ -423,6 +423,14 @@ chatty_mm_chat_send_message_async (ChattyChat          *chat,
+   g_assert (CHATTY_IS_MM_CHAT (self));
+   g_assert (CHATTY_IS_MESSAGE (message));
+ 
++  if (g_object_get_data (G_OBJECT (message), "mm-queued") ||
++      !chatty_mm_route_current (self->account, message, chatty_mm_chat_is_mms (self, message))) {
++    g_task_report_new_error (self, callback, user_data, chatty_mm_chat_send_message_async,
++                             G_IO_ERROR, G_IO_ERROR_CLOSED, "Stale or repeated message");
++    return;
++  }
++  g_object_set_data (G_OBJECT (message), "mm-queued", GINT_TO_POINTER (1));
++
+   if (!chatty_message_get_uid (message)) {
+     g_autofree char *uuid = NULL;
+ 
+diff --git a/src/mm/chatty-mm-chat.h b/src/mm/chatty-mm-chat.h
+index 6255d25..e329188 100644
+--- a/src/mm/chatty-mm-chat.h
++++ b/src/mm/chatty-mm-chat.h
+@@ -25,6 +25,10 @@ G_BEGIN_DECLS
+ 
+ G_DECLARE_FINAL_TYPE (ChattyMmChat, chatty_mm_chat, CHATTY, MM_CHAT, ChattyChat)
+ 
++G_GNUC_INTERNAL
++gboolean          chatty_mm_chat_is_mms                (ChattyMmChat   *self,
++                                                         ChattyMessage  *message);
++
+ ChattyMmChat     *chatty_mm_chat_new                    (const char     *name,
+                                                          const char     *alias,
+                                                          ChattyProtocol  protocol,
+diff --git a/src/mm/chatty-mmsd.c b/src/mm/chatty-mmsd.c
+index 1e26ffc..b88e796 100644
+--- a/src/mm/chatty-mmsd.c
++++ b/src/mm/chatty-mmsd.c
+@@ -714,17 +714,17 @@ chatty_mmsd_send_mms_async_cb (GObject      *service,
+                                GAsyncResult *res,
+                                gpointer      user_data)
+ {
+-  ChattyMmsd *self = user_data;
++  g_autoptr(GTask) task = user_data;
+   g_autoptr(GVariant) ret = NULL;
+   g_autoptr(GError) error = NULL;
+ 
+   g_debug ("%s", __func__);
+ 
+-  ret = g_dbus_proxy_call_finish (self->service_proxy, res, &error);
+-
+-  if (error != NULL) {
+-    g_warning ("Error in Proxy call: %s\n", error->message);
+-  }
++  ret = g_dbus_proxy_call_finish (G_DBUS_PROXY (service), res, &error);
++  if (error)
++    g_task_return_error (task, g_steal_pointer (&error));
++  else
++    g_task_return_boolean (task, ret != NULL);
+ }
+ 
+ gboolean
+@@ -756,6 +756,15 @@ chatty_mmsd_send_mms_async (ChattyMmsd    *self,
+                               options,
+                               attachments);
+ 
++  if (!chatty_mm_route_current (self->mm_account, message, TRUE) ||
++      g_object_get_data (G_OBJECT (task), "device") != self->mm_device ||
++      !self->service_proxy) {
++    g_variant_unref (g_variant_ref_sink (parameters));
++    g_strfreev (send);
++    g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_CLOSED, "MMS modem changed");
++    return FALSE;
++  }
++
+   g_dbus_proxy_call (self->service_proxy,
+                      "SendMessage",
+                      parameters,
+@@ -763,11 +772,10 @@ chatty_mmsd_send_mms_async (ChattyMmsd    *self,
+                      -1,
+                      NULL,
+                      (GAsyncReadyCallback)chatty_mmsd_send_mms_async_cb,
+-                     self);
++                     g_steal_pointer (&task));
+ 
+   g_strfreev (send);
+ 
+-  g_task_return_boolean (task, TRUE);
+   return TRUE;
+ }
+ 
+diff --git a/src/mm/meson.build b/src/mm/meson.build
+index 61a5d4a..9645871 100644
+--- a/src/mm/meson.build
++++ b/src/mm/meson.build
+@@ -10,5 +10,5 @@ libsrc += files([
+ ])
+ 
+ chatty_deps += [
+-  dependency('mm-glib', version: '>= 1.12.0'),
++  dependency('mm-glib', version: '>= 1.16.0'),
+ ]

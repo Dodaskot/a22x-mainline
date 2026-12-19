@@ -1,0 +1,929 @@
+Description: Start only calls created through this origin. Retire stale SIM and
+ service generations, keep drafts out of the UI, preserve network
+ settings and expose a salted preference only for identified SIMs.
+Forwarded: no
+Last-Update: 2026-12-15
+
+--- a/plugins/provider/mm/calls-mm-call.c
++++ b/plugins/provider/mm/calls-mm-call.c
+@@ -219,6 +219,7 @@
+     CALLS_ERROR (data->self, error);
+   }
+
++  g_object_unref (data->self);
+   g_free (data);
+ }
+
+@@ -231,7 +232,7 @@
+                                                         \
+     data = g_new0 (struct CallsMMOperationData, 1);     \
+     data->desc = desc_str;                              \
+-    data->self = self;                                  \
++    data->self = g_object_ref (self);                                  \
+     data->finish_func = mm_call_##op##_finish;          \
+                                                         \
+     mm_call_##op                                        \
+@@ -243,7 +244,6 @@
+
+ DEFINE_OPERATION (accept, calls_mm_call_answer, "accepting");
+ DEFINE_OPERATION (hangup, calls_mm_call_hang_up, "hanging up");
+-DEFINE_OPERATION (start, calls_mm_call_start_call, "starting outgoing call");
+
+
+ static void
+@@ -316,11 +316,8 @@
+   direction = mm_call_get_direction (self->mm_call);
+   outgoing = direction == MM_CALL_DIRECTION_OUTGOING;
+
+-  /* Start outgoing call */
+-  if (state == MM_CALL_STATE_UNKNOWN &&
+-      outgoing)
+-    calls_mm_call_start_call (CALLS_CALL (self));
+-
++  /* A CallAdded signal may describe another client's unsent, outgoing
++   * call. Only the owner of the matching CreateCall reply may Start it. */
+   path = mm_call_get_path (self->mm_call);
+
+   if (direction == MM_CALL_DIRECTION_UNKNOWN)
+@@ -341,6 +338,8 @@
+ {
+   CallsMMCall *self = CALLS_MM_CALL (object);
+
++  if (self->mm_call)
++    g_signal_handlers_disconnect_by_data (self->mm_call, self);
+   g_clear_object (&self->mm_call);
+
+   G_OBJECT_CLASS (calls_mm_call_parent_class)->dispose (object);
+--- a/plugins/provider/mm/calls-mm-origin.c
++++ b/plugins/provider/mm/calls-mm-origin.c
+@@ -44,6 +44,12 @@
+   MMLocation3gpp  *location_3gpp;
+   MMSim           *sim;
+   GCancellable    *cancel;
++  gboolean         retired;
++  gboolean         creating;
++  char            *owner;
++  char            *sim_path;
++  guint            slot;
++  MMModemLock      lock;
+
+   /* XXX: These should be used only for pointer comparison,
+    * The content should never be used as it might be
+@@ -59,6 +65,7 @@
+   guint            label_index;
+   GHashTable      *calls;
+   GHashTable      *pending_calls;
++  GHashTable      *drafts;
+   char            *country_code;
+   const char      *network_country_code;
+   GStrv            emergency_numbers;
+@@ -334,20 +341,116 @@
+ }
+
+
++static gboolean
++same_subscription (CallsMMOrigin *self)
++{
++  g_autoptr (MMModem) modem = NULL;
++  g_autofree char *owner = NULL;
++
++  if (self->retired || !self->voice || !self->owner)
++    return FALSE;
++  modem = mm_object_get_modem (self->mm_obj);
++  owner = g_dbus_proxy_get_name_owner (G_DBUS_PROXY (self->voice));
++  if (!modem || g_strcmp0 (self->owner, owner) != 0 ||
++      g_strcmp0 (mm_modem_get_sim_path (modem), self->sim_path) != 0 ||
++      mm_modem_get_unlock_required (modem) != self->lock)
++    return FALSE;
++#if MM_CHECK_VERSION (1, 16, 0)
++  if (mm_modem_get_primary_sim_slot (modem) != self->slot)
++    return FALSE;
++#endif
++  return TRUE;
++}
++
++
++static gboolean
++is_available (CallsOrigin *origin)
++{
++  CallsMMOrigin *self = CALLS_MM_ORIGIN (origin);
++  g_autoptr (MMModem) modem = NULL;
++  g_autoptr (MMModem3gpp) gpp = NULL;
++
++  if (!same_subscription (self))
++    return FALSE;
++  modem = mm_object_get_modem (self->mm_obj);
++  if (mm_modem_get_state (modem) < MM_MODEM_STATE_REGISTERED ||
++      (self->lock != MM_MODEM_LOCK_NONE && self->lock != MM_MODEM_LOCK_UNKNOWN))
++    return FALSE;
++
++  /* A 3GPP origin needs its current, active SIM. A CDMA-only modem may
++   * have none. Older ModemManager releases do not advertise Active. */
++  gpp = mm_object_get_modem_3gpp (self->mm_obj);
++  if (!gpp && !self->sim_path)
++    return TRUE;
++  if (!self->sim || !self->sim_path ||
++      g_strcmp0 (mm_sim_get_path (self->sim), self->sim_path) != 0)
++    return FALSE;
++  {
++    g_autoptr (GVariant) active = g_dbus_proxy_get_cached_property (G_DBUS_PROXY (self->sim),
++                                                                   "Active");
++    if (active && !g_variant_get_boolean (active))
++      return FALSE;
++  }
++  return TRUE;
++}
++
++
++static char *
++dup_voice_key (CallsOrigin *origin,
++               const char  *salt)
++{
++  CallsMMOrigin *self = CALLS_MM_ORIGIN (origin);
++  const char *identifier;
++
++  if (!self->sim || !same_subscription (self))
++    return NULL;
++  identifier = mm_sim_get_identifier (self->sim);
++  if (STR_IS_NULL_OR_EMPTY (identifier))
++    return NULL;
++  return g_compute_hmac_for_string (G_CHECKSUM_SHA256, (const guchar *) salt,
++                                    strlen (salt), identifier, -1);
++}
++
++
++static void
++start_cb (MMCall        *call,
++          GAsyncResult  *res,
++          CallsMMOrigin *origin)
++{
++  g_autoptr (CallsMMOrigin) self = origin;
++  g_autoptr (GError) error = NULL;
++
++  self->creating = FALSE;
++  if (!mm_call_start_finish (call, res, &error) && !self->retired)
++    CALLS_ERROR (self, error);
++}
++
++
+ static void
+ dial_cb (MMModemVoice  *voice,
+          GAsyncResult  *res,
+-         CallsMMOrigin *self)
+-{
++         CallsMMOrigin *origin)
++{
++  g_autoptr (CallsMMOrigin) self = origin;
+   g_autoptr (GError) error = NULL;
+-  MMCall *call;
+-
+-  call = mm_modem_voice_create_call_finish (voice, res, &error);
++  g_autoptr (MMCall) call = mm_modem_voice_create_call_finish (voice, res, &error);
++  g_autofree char *owner = NULL;
++
++  self->creating = FALSE;
++  if (!same_subscription (self) || voice != self->voice)
++    return;
+   if (!call) {
+-    g_warning ("Error dialing number on ModemManager modem `%s': %s",
+-               self->name, error->message);
+     CALLS_ERROR (self, error);
+-  }
++    return;
++  }
++  owner = g_dbus_proxy_get_name_owner (G_DBUS_PROXY (call));
++  if (g_strcmp0 (owner, self->owner) != 0 ||
++      mm_call_get_direction (call) != MM_CALL_DIRECTION_OUTGOING ||
++      mm_call_get_state (call) != MM_CALL_STATE_UNKNOWN)
++    return;
++
++  self->creating = TRUE;
++  mm_call_start (call, self->cancel, (GAsyncReadyCallback) start_cb, g_object_ref (self));
+ }
+
+
+@@ -380,6 +483,9 @@
+
+   g_assert (self->voice != NULL);
+
++  if (self->creating || !same_subscription (self))
++    return;
++
+   /* FIXME: remove once add_call doesn't hang up secondary calls.
+    * Disconnected calls waiting for CallDeleted do not count. */
+   if (calls_mm_origin_has_live_call (self, NULL)) {
+@@ -390,11 +496,12 @@
+   call_props = mm_call_properties_new ();
+   mm_call_properties_set_number (call_props, number);
+
++  self->creating = TRUE;
+   mm_modem_voice_create_call (self->voice,
+                               call_props,
+-                              NULL,
++                              self->cancel,
+                               (GAsyncReadyCallback) dial_cb,
+-                              self);
++                              g_object_ref (self));
+ }
+
+
+@@ -539,10 +646,7 @@
+     return;
+   }
+
+-  /* Secondary calls are unsupported. A disconnected call can remain here
+-   * while its asynchronous DeleteCall is waiting for CallDeleted. */
+-  if (calls_mm_origin_has_live_call (self, call))
+-    calls_call_hang_up (CALLS_CALL (call));
++  /* Observing a second call is not a request to reject it. */
+ }
+
+
+@@ -551,6 +655,43 @@
+   char          *path;
+   char          *owner;
+ };
++
++
++static void
++draft_changed_cb (MMCall        *proxy,
++                  GParamSpec    *unused,
++                  CallsMMOrigin *self)
++{
++  const char *path = mm_call_get_path (proxy);
++  g_autoptr (MMCall) call = NULL;
++
++  if (mm_call_get_state (proxy) == MM_CALL_STATE_UNKNOWN ||
++      g_hash_table_lookup (self->drafts, path) != proxy)
++    return;
++
++  call = g_object_ref (proxy);
++  g_signal_handlers_disconnect_by_func (proxy, draft_changed_cb, self);
++  g_hash_table_remove (self->drafts, path);
++  if (same_subscription (self) && mm_call_get_state (call) != MM_CALL_STATE_TERMINATED)
++    add_call (self, call);
++}
++
++
++static void
++observe_call (CallsMMOrigin *self,
++              MMCall        *proxy)
++{
++  /* A draft is not yet a call. Keep it out of history, UI and audio until
++   * its owner actually starts it. CallDeleted discards abandoned drafts. */
++  if (mm_call_get_state (proxy) == MM_CALL_STATE_UNKNOWN &&
++      mm_call_get_direction (proxy) == MM_CALL_DIRECTION_OUTGOING) {
++    g_hash_table_insert (self->drafts, mm_call_dup_path (proxy), g_object_ref (proxy));
++    g_signal_connect_object (proxy, "notify::state", G_CALLBACK (draft_changed_cb), self, 0);
++    return;
++  }
++
++  add_call (self, proxy);
++}
+
+
+ static void
+@@ -577,7 +718,7 @@
+         g_autoptr (GVariant) direction = g_dbus_proxy_get_cached_property (G_DBUS_PROXY (proxy), "Direction");
+
+         if (state && direction && !g_hash_table_contains (self->calls, data->path))
+-          add_call (self, MM_CALL (proxy));
++          observe_call (self, MM_CALL (proxy));
+       } else if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+         CALLS_ERROR (self, error);
+       }
+@@ -599,7 +740,8 @@
+   struct CallsMMOriginCallAddedData *data;
+   g_autofree char *owner = g_dbus_proxy_get_name_owner (G_DBUS_PROXY (voice));
+
+-  if (!owner || g_hash_table_contains (self->calls, path) ||
++  if (!owner || g_hash_table_contains (self->drafts, path) ||
++      g_hash_table_contains (self->calls, path) ||
+       g_hash_table_contains (self->pending_calls, path))
+     return;
+
+@@ -636,6 +778,7 @@
+   g_debug ("Removing call `%s'", path);
+
+   g_hash_table_remove (self->pending_calls, path);
++  g_hash_table_remove (self->drafts, path);
+   if (!g_hash_table_steal_extended (self->calls, path, &key, &call))
+     return;
+
+@@ -796,49 +939,26 @@
+ static char *
+ modem_get_name (MMModem *modem)
+ {
+-  char *name = NULL;
+-  const char * const *numbers = NULL;
+-
+-  numbers = mm_modem_get_own_numbers (modem);
+-  if (numbers && g_strv_length ((char **) numbers) > 0) {
+-    name = g_strdup (numbers[0]);
+-    return name;
+-  }
+-
+-#define try(prop)                               \
+-  name = mm_modem_dup_##prop (modem);           \
+-  if (name) {                                   \
+-    return name;                                \
+-  }
+-
+-  try (model);
+-  try (manufacturer);
+-  try (device);
+-  try (primary_port);
+-  try (device_identifier);
+-  try (plugin);
+-
+-#undef try
+-
+-  return NULL;
+-}
+-
+-
+-/* A label built only from ModemManager properties, so that several
+- * voice-capable modems (for example one per SIM) can be told apart on any
+- * device: "[SIM n · ]Operator (own number)". Falls back to modem_get_name(). */
++  const char *model = mm_modem_get_model (modem);
++  const char *manufacturer = mm_modem_get_manufacturer (modem);
++
++  if (!STR_IS_NULL_OR_EMPTY (model))
++    return g_strdup (model);
++  if (!STR_IS_NULL_OR_EMPTY (manufacturer))
++    return g_strdup (manufacturer);
++  return g_strdup (_("Mobile line"));
++}
++
++
++/* The label is also used in notifications and history. Never include a
++ * subscriber number, equipment identifier or device path in it. */
+ static char *
+ compose_base_name (CallsMMOrigin *self,
+                    MMModem       *modem)
+ {
+   g_autoptr (MMModem3gpp) modem_3gpp = mm_object_get_modem_3gpp (self->mm_obj);
+   g_autoptr (GString) label = g_string_new (NULL);
+-  const char * const *numbers = mm_modem_get_own_numbers (modem);
+-  const char *number = NULL;
+   const char *operator_name = NULL;
+-
+-  if (numbers && !STR_IS_NULL_OR_EMPTY (numbers[0]))
+-    number = numbers[0];
+
+   if (self->sim && !STR_IS_NULL_OR_EMPTY (mm_sim_get_operator_name (self->sim)))
+     operator_name = mm_sim_get_operator_name (self->sim);
+@@ -863,13 +983,6 @@
+     g_string_append (label, operator_name);
+   }
+
+-  if (number) {
+-    if (label->len > 0)
+-      g_string_append_printf (label, " (%s)", number);
+-    else
+-      g_string_append (label, number);
+-  }
+-
+   if (label->len > 0)
+     return g_string_free (g_steal_pointer (&label), FALSE);
+
+@@ -963,6 +1076,11 @@
+ }
+
+
++static void sim_changed (CallsMMOrigin *self,
++                         GVariant      *changed,
++                         const char   **invalidated);
++
++
+ static void
+ get_sim_ready_cb (MMModem      *modem,
+                   GAsyncResult *res,
+@@ -976,10 +1094,12 @@
+   self = CALLS_MM_ORIGIN (user_data);
+
+   self->sim = mm_modem_get_sim_finish (modem, res, &err);
+-  if (!self->sim) {
+-    g_warning ("Couldn't get sim: %s", err->message);
+-    return;
+-  }
++  if (!self->sim || !same_subscription (self))
++    return;
++  g_signal_connect_object (self->sim, "g-properties-changed",
++                           G_CALLBACK (sim_changed), self, G_CONNECT_SWAPPED);
++  /* Refresh the preference when an initially anonymous line gains a SIM. */
++  g_object_notify (G_OBJECT (self), "name");
+
+   code = get_country_iso_for_mcc (mm_sim_get_imsi (self->sim));
+   if (code && g_strcmp0 (self->country_code, code)) {
+@@ -999,55 +1119,26 @@
+
+
+ static void
+-call_waiting_setup_cb (GObject      *obj,
+-                       GAsyncResult *res,
+-                       gpointer      user_data)
+-{
+-  g_autoptr (GError) error = NULL;
+-  g_autoptr (CallsMMOrigin) self = NULL;
+-  MMModemVoice *voice = MM_MODEM_VOICE (obj);
+-
+-  g_assert (CALLS_IS_MM_ORIGIN (user_data));
+-  self = CALLS_MM_ORIGIN (user_data);
+-  g_assert (voice == self->voice);
+-
+-  if (!mm_modem_voice_call_waiting_setup_finish (voice, res, &error)) {
+-    g_warning ("Could not disable call waiting: %s", error->message);
+-    return;
+-  }
+-
+-  g_info ("Disabled call waiting on modem '%s'", self->name);
+-}
+-
+-
+-static void
+-call_waiting_query_cb (GObject      *obj,
+-                       GAsyncResult *res,
+-                       gpointer      user_data)
+-{
+-  g_autoptr (GError) error = NULL;
+-  g_autoptr (CallsMMOrigin) self = NULL;
+-  MMModemVoice *voice = MM_MODEM_VOICE (obj);
+-  gboolean waiting;
+-
+-  g_assert (CALLS_IS_MM_ORIGIN (user_data));
+-  self = CALLS_MM_ORIGIN (user_data);
+-  g_assert (voice == self->voice);
+-
+-  if (!mm_modem_voice_call_waiting_query_finish (voice, res, &waiting, &error)) {
+-    g_warning ("Could not query call waiting status: %s", error->message);
+-    return;
+-  }
+-
+-  g_debug ("Call waiting is %sabled", waiting ? "en" : "dis");
+-  if (waiting) {
+-    g_info ("Disabling call waiting: Not implemented");
+-
+-    mm_modem_voice_call_waiting_setup (voice,
+-                                       FALSE,
+-                                       NULL,
+-                                       call_waiting_setup_cb,
+-                                       g_steal_pointer (&self));
++subscription_changed (CallsMMOrigin *self)
++{
++  if (!self->retired && !same_subscription (self))
++    g_signal_emit_by_name (self, "subscription-changed");
++}
++
++
++static void
++sim_changed (CallsMMOrigin *self,
++             GVariant      *changed,
++             const char   **invalidated)
++{
++  static const char *const keys[] = { "SimIdentifier", "Active", NULL };
++
++  for (guint i = 0; !self->retired && keys[i]; i++) {
++    g_autoptr (GVariant) value = g_variant_lookup_value (changed, keys[i], NULL);
++    if (value || (invalidated && g_strv_contains (invalidated, keys[i]))) {
++      g_signal_emit_by_name (self, "subscription-changed");
++      return;
++    }
+   }
+ }
+
+@@ -1055,6 +1146,7 @@
+ static void
+ constructed (GObject *object)
+ {
++  const char * const *paths;
+   g_autoptr (MMModem) modem = NULL;
+   CallsMMOrigin *self = CALLS_MM_ORIGIN (object);
+
+@@ -1062,8 +1154,6 @@
+
+   modem = mm_object_get_modem (self->mm_obj);
+   update_name (self);
+-  g_signal_connect_object (modem, "notify::own-numbers",
+-                           G_CALLBACK (update_name), self, G_CONNECT_SWAPPED);
+   g_signal_connect_object (modem, "notify::primary-sim-slot",
+                            G_CALLBACK (update_name), self, G_CONNECT_SWAPPED);
+   {
+@@ -1074,10 +1164,21 @@
+                                G_CALLBACK (update_name), self, G_CONNECT_SWAPPED);
+   }
+
+-  mm_modem_get_sim (modem,
+-                    NULL,
+-                    (GAsyncReadyCallback) get_sim_ready_cb,
+-                    g_object_ref (self));
++  self->sim_path = mm_modem_dup_sim_path (modem);
++  self->lock = mm_modem_get_unlock_required (modem);
++  g_signal_connect_object (modem, "notify::sim",
++                           G_CALLBACK (subscription_changed), self, G_CONNECT_SWAPPED);
++  g_signal_connect_object (modem, "notify::unlock-required",
++                           G_CALLBACK (subscription_changed), self, G_CONNECT_SWAPPED);
++#if MM_CHECK_VERSION (1, 16, 0)
++  self->slot = mm_modem_get_primary_sim_slot (modem);
++  g_signal_connect_object (modem, "notify::primary-sim-slot",
++                           G_CALLBACK (subscription_changed), self, G_CONNECT_SWAPPED);
++#endif
++  if (self->sim_path && g_strcmp0 (self->sim_path, "/") != 0)
++    mm_modem_get_sim (modem, self->cancel,
++                      (GAsyncReadyCallback) get_sim_ready_cb,
++                      g_object_ref (self));
+
+   g_signal_connect_object (self->mm_obj, "notify::modem3gpp-ussd",
+                            G_CALLBACK (call_mm_ussd_changed_cb), self,
+@@ -1087,10 +1188,8 @@
+   self->voice = mm_object_get_modem_voice (self->mm_obj);
+   g_assert (self->voice != NULL);
+
+-  mm_modem_voice_call_waiting_query (self->voice,
+-                                     NULL,
+-                                     call_waiting_query_cb,
+-                                     g_object_ref (self));
++  /* Discovery must not modify the network call waiting setting. */
++  self->owner = g_dbus_proxy_get_name_owner (G_DBUS_PROXY (self->voice));
+
+   g_signal_connect (self->voice, "call-added",
+                     G_CALLBACK (call_added_cb), self);
+@@ -1098,7 +1197,7 @@
+                     G_CALLBACK (call_deleted_cb), self);
+
+   /* The initial snapshot and subsequent signals share the same pending calls. */
+-  const char * const *paths = mm_gdbus_modem_voice_get_calls (MM_GDBUS_MODEM_VOICE (self->voice));
++  paths = mm_gdbus_modem_voice_get_calls (MM_GDBUS_MODEM_VOICE (self->voice));
+   for (guint i = 0; paths && paths[i]; i++)
+     call_added_cb (self->voice, paths[i], self);
+ }
+@@ -1109,7 +1208,7 @@
+ {
+   CallsMMOrigin *self = CALLS_MM_ORIGIN (object);
+
+-  g_cancellable_cancel (self->cancel);
++  calls_mm_origin_retire (self);
+   g_clear_object (&self->cancel);
+
+   g_hash_table_remove_all (self->pending_calls);
+@@ -1134,9 +1233,12 @@
+   CallsMMOrigin *self = CALLS_MM_ORIGIN (object);
+
+   g_hash_table_unref (self->pending_calls);
++  g_hash_table_unref (self->drafts);
+   g_hash_table_unref (self->calls);
+   g_free (self->name);
+   g_free (self->base_name);
++  g_free (self->owner);
++  g_free (self->sim_path);
+   g_strfreev (self->emergency_numbers);
+
+   G_OBJECT_CLASS (calls_mm_origin_parent_class)->finalize (object);
+@@ -1166,6 +1268,8 @@
+   g_object_class_override_property (object_class, ID, NAME);    \
+   props[ID] = g_object_class_find_property(object_class, NAME);
+
++  g_signal_new ("subscription-changed", G_TYPE_FROM_CLASS (klass),
++                G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
+   IMPLEMENTS (PROP_ID, "id");
+   IMPLEMENTS (PROP_NAME, "name");
+   IMPLEMENTS (PROP_CALLS, "calls");
+@@ -1199,6 +1303,8 @@
+ static void
+ calls_mm_origin_origin_interface_init (CallsOriginInterface *iface)
+ {
++  iface->is_available = is_available;
++  iface->dup_voice_key = dup_voice_key;
+   iface->dial = dial;
+   iface->supports_protocol = supports_protocol;
+   iface->get_country_code = get_country_code;
+@@ -1211,6 +1317,7 @@
+ {
+   self->cancel = g_cancellable_new ();
+   self->pending_calls = g_hash_table_new (g_str_hash, g_str_equal);
++  self->drafts = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_object_unref);
+   self->calls = g_hash_table_new_full (g_str_hash, g_str_equal,
+                                        g_free, g_object_unref);
+ }
+@@ -1271,8 +1378,32 @@
+   g_return_val_if_fail (MM_IS_OBJECT (mm_obj), FALSE);
+
+   if (self->mm_obj)
+-    return g_strcmp0 (mm_object_get_path (mm_obj),
+-                      mm_object_get_path (self->mm_obj)) == 0;
++    return self->mm_obj == mm_obj;
+
+   return FALSE;
+ }
++
++MMObject *
++calls_mm_origin_get_modem (CallsMMOrigin *self)
++{
++  return self->mm_obj;
++}
++
++
++void
++calls_mm_origin_retire (CallsMMOrigin *self)
++{
++  if (self->retired)
++    return;
++
++  self->retired = TRUE;
++  g_cancellable_cancel (self->cancel);
++  g_hash_table_remove_all (self->pending_calls);
++  g_hash_table_remove_all (self->drafts);
++  if (self->voice)
++    g_signal_handlers_disconnect_by_data (self->voice, self);
++  if (self->mm_obj)
++    g_signal_handlers_disconnect_by_data (self->mm_obj, self);
++  g_clear_signal_handler (&self->ussd_handle_id, self->ussd);
++  g_clear_object (&self->ussd);
++}
+--- a/plugins/provider/mm/calls-mm-origin.h
++++ b/plugins/provider/mm/calls-mm-origin.h
+@@ -42,4 +42,7 @@
+ void           calls_mm_origin_set_label_index (CallsMMOrigin *self,
+                                                 guint          index);
+
++void           calls_mm_origin_retire          (CallsMMOrigin *self);
++MMObject      *calls_mm_origin_get_modem       (CallsMMOrigin *self);
++
+ G_END_DECLS
+--- a/plugins/provider/mm/calls-mm-provider.c
++++ b/plugins/provider/mm/calls-mm-provider.c
+@@ -161,39 +161,7 @@
+ }
+
+
+-/* The IMEI identifies an origin in the call history. Modems sharing a
+- * device may report no or the same equipment identifier, so make the id
+- * unique without changing it for the common single-modem case. */
+-static char *
+-make_origin_id (CallsMMProvider *self,
+-                MMObject        *mm_obj,
+-                MMModem3gpp     *modem_3gpp)
+-{
+-  g_autoptr (MMModem) modem = mm_object_get_modem (mm_obj);
+-  const char *base = modem_3gpp ? mm_modem_3gpp_get_imei (modem_3gpp) : NULL;
+-  GListModel *model = G_LIST_MODEL (self->origins);
+-  guint n_items = g_list_model_get_n_items (model);
+-  gboolean taken = FALSE;
+-
+-  if (STR_IS_NULL_OR_EMPTY (base) && modem)
+-    base = mm_modem_get_equipment_identifier (modem);
+-  if (STR_IS_NULL_OR_EMPTY (base) && modem)
+-    base = mm_modem_get_device_identifier (modem);
+-  if (STR_IS_NULL_OR_EMPTY (base))
+-    return NULL;
+-
+-  for (guint i = 0; i < n_items && !taken; i++) {
+-    g_autoptr (CallsOrigin) origin = g_list_model_get_item (model, i);
+-    g_autofree char *id = calls_origin_get_id (origin);
+-
+-    taken = g_strcmp0 (id, base) == 0;
+-  }
+-
+-  if (taken && modem && !STR_IS_NULL_OR_EMPTY (mm_modem_get_primary_port (modem)))
+-    return g_strdup_printf ("%s/%s", base, mm_modem_get_primary_port (modem));
+-
+-  return g_strdup (base);
+-}
++static void replace_origin (CallsMMProvider *self, CallsMMOrigin *origin);
+
+
+ static void
+@@ -204,7 +172,6 @@
+   MMObject *mm_obj;
+
+   g_autoptr (CallsMMOrigin) origin = NULL;
+-  g_autoptr (MMModem3gpp) modem_3gpp = NULL;
+   const gchar *path;
+
+   mm_obj = MM_OBJECT (object);
+@@ -220,10 +187,14 @@
+
+   g_assert (MM_IS_OBJECT (object));
+
+-  modem_3gpp = mm_object_get_modem_3gpp (mm_obj);
+-
+-  id = make_origin_id (self, mm_obj, modem_3gpp);
++  if (!mm_object_peek_modem (mm_obj) || !mm_object_peek_modem_voice (mm_obj))
++    return;
++  /* Retired action targets must not resolve to a replacement subscription,
++   * even when a service reuses a path, device identifier, port or slot. */
++  id = g_uuid_string_random ();
+   origin = calls_mm_origin_new (mm_obj, id);
++  g_signal_connect_object (origin, "subscription-changed",
++                           G_CALLBACK (replace_origin), self, G_CONNECT_SWAPPED);
+   g_signal_connect_object (origin, "notify::name",
+                            G_CALLBACK (relabel_origins), self, G_CONNECT_SWAPPED);
+   g_list_store_append (self->origins, origin);
+@@ -247,8 +218,10 @@
+            g_dbus_object_get_object_path (object));
+
+   if (g_strcmp0 (info->name,
+-                 "org.freedesktop.ModemManager1.Modem.Voice") == 0) {
+-    add_origin (self, object);
++                 "org.freedesktop.ModemManager1.Modem.Voice") == 0 ||
++      g_strcmp0 (info->name, "org.freedesktop.ModemManager1.Modem") == 0) {
++    if (!mm_provider_contains (self, MM_OBJECT (object)))
++      add_origin (self, object);
+   }
+ }
+
+@@ -271,6 +244,7 @@
+
+     if (calls_mm_origin_matches (origin, MM_OBJECT (object))) {
+       g_signal_handlers_disconnect_by_data (origin, self);
++      calls_mm_origin_retire (origin);
+       g_list_store_remove (self->origins, i);
+       relabel_origins (self);
+       update_status (self);
+@@ -282,6 +256,55 @@
+
+
+ static void
++replace_origin (CallsMMProvider *self,
++                CallsMMOrigin   *origin)
++{
++  g_autoptr (MMObject) object = g_object_ref (calls_mm_origin_get_modem (origin));
++  guint pos;
++
++  if (!g_list_store_find (self->origins, origin, &pos))
++    return;
++  remove_modem_object (self, mm_object_get_path (object), G_DBUS_OBJECT (object));
++  add_origin (self, G_DBUS_OBJECT (object));
++}
++
++
++static void
++sim_object_changed (CallsMMProvider *self,
++                    const char      *path)
++{
++  GListModel *model = G_LIST_MODEL (self->origins);
++  g_autoptr (GPtrArray) affected = g_ptr_array_new_with_free_func (g_object_unref);
++
++  for (guint i = 0; i < g_list_model_get_n_items (model); i++) {
++    g_autoptr (CallsMMOrigin) origin = g_list_model_get_item (model, i);
++    MMObject *object = calls_mm_origin_get_modem (origin);
++    MMModem *modem = mm_object_peek_modem (object);
++
++    if (modem && g_strcmp0 (mm_modem_get_sim_path (modem), path) == 0)
++      g_ptr_array_add (affected, g_steal_pointer (&origin));
++  }
++
++  for (guint i = 0; i < affected->len; i++)
++    replace_origin (self, affected->pdata[i]);
++}
++
++
++static void
++clear_origins (CallsMMProvider *self)
++{
++  GListModel *model = G_LIST_MODEL (self->origins);
++
++  for (guint i = 0; i < g_list_model_get_n_items (model); i++) {
++    g_autoptr (CallsMMOrigin) origin = g_list_model_get_item (model, i);
++    g_signal_handlers_disconnect_by_data (origin, self);
++    calls_mm_origin_retire (origin);
++  }
++  g_list_store_remove_all (self->origins);
++}
++
++
++static void
+ interface_removed_cb (CallsMMProvider *self,
+                       GDBusObject     *object,
+                       GDBusInterface  *interface)
+@@ -296,7 +319,8 @@
+            info->name, path);
+
+   if (g_strcmp0 (info->name,
+-                 "org.freedesktop.ModemManager1.Modem.Voice") == 0) {
++                 "org.freedesktop.ModemManager1.Modem.Voice") == 0 ||
++      g_strcmp0 (info->name, "org.freedesktop.ModemManager1.Modem") == 0) {
+     remove_modem_object (self, path, object);
+   }
+ }
+@@ -338,6 +362,7 @@
+   g_debug ("ModemManager object `%s' added",
+            g_dbus_object_get_object_path (object));
+
++  sim_object_changed (self, g_dbus_object_get_object_path (object));
+   add_mm_object (self, object);
+ }
+
+@@ -351,6 +376,7 @@
+   path = g_dbus_object_get_object_path (object);
+   g_debug ("ModemManager object `%s' removed", path);
+
++  sim_object_changed (self, path);
+   remove_modem_object (self, path, object);
+ }
+
+@@ -358,11 +384,18 @@
+ static void
+ mm_manager_new_cb (GDBusConnection *connection,
+                    GAsyncResult    *res,
+-                   CallsMMProvider *self)
+-{
++                   GTask           *request)
++{
++  g_autoptr (GTask) task = request;
+   g_autoptr (GError) error = NULL;
+-
+-  self->mm = mm_manager_new_finish (res, &error);
++  g_autoptr (MMManager) manager = mm_manager_new_finish (res, &error);
++  CallsMMProvider *self = g_task_get_source_object (task);
++
++  if (g_task_get_cancellable (task) != self->cancellable ||
++      g_cancellable_is_cancelled (self->cancellable))
++    return;
++
++  self->mm = g_steal_pointer (&manager);
+   if (!self->mm) {
+     if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+       g_warning ("Error creating ModemManager Manager: %s",
+@@ -407,7 +440,7 @@
+                   G_DBUS_OBJECT_MANAGER_CLIENT_FLAGS_NONE,
+                   self->cancellable,
+                   (GAsyncReadyCallback) mm_manager_new_cb,
+-                  self);
++                  g_task_new (self, self->cancellable, NULL, NULL));
+ }
+
+
+@@ -418,9 +451,12 @@
+ {
+   g_debug ("ModemManager vanished from D-Bus");
+
++  g_cancellable_cancel (self->cancellable);
++  if (self->mm)
++    g_signal_handlers_disconnect_by_data (self->mm, self);
+   g_clear_object (&self->mm);
+
+-  g_list_store_remove_all (self->origins);
++  clear_origins (self);
+   update_status (self);
+ }
+
+@@ -490,7 +526,7 @@
+
+   g_clear_handle_id (&self->watch_id, g_bus_unwatch_name);
+
+-  g_list_store_remove_all (self->origins);
++  clear_origins (self);
+
+   G_OBJECT_CLASS (calls_mm_provider_parent_class)->dispose (object);
+ }
+--- a/src/calls-origin.c
++++ b/src/calls-origin.c
+@@ -274,3 +274,26 @@
+
+   return iface->get_network_country_code (self);
+ }
++
++
++gboolean
++calls_origin_is_available (CallsOrigin *self)
++{
++  CallsOriginInterface *iface;
++
++  g_return_val_if_fail (CALLS_IS_ORIGIN (self), FALSE);
++  iface = CALLS_ORIGIN_GET_IFACE (self);
++  return !iface->is_available || iface->is_available (self);
++}
++
++
++char *
++calls_origin_dup_voice_key (CallsOrigin *self,
++                            const char  *salt)
++{
++  CallsOriginInterface *iface;
++
++  g_return_val_if_fail (CALLS_IS_ORIGIN (self), NULL);
++  iface = CALLS_ORIGIN_GET_IFACE (self);
++  return (iface->dup_voice_key && salt && *salt) ? iface->dup_voice_key (self, salt) : NULL;
++}
+--- a/src/calls-origin.h
++++ b/src/calls-origin.h
+@@ -46,10 +46,18 @@
+   const char *   (*get_country_code)                    (CallsOrigin *self);
+   /* TODO: should we have an additional CALLS_MODEM_ORIGIN interface for modems? */
+   const char *   (*get_network_country_code)            (CallsOrigin *self);
++  /* A preference may survive a session. An origin id only authorizes actions
++   * on one live instance. Providers without a stable identity return NULL. */
++  gboolean       (*is_available)                        (CallsOrigin *self);
++  char          *(*dup_voice_key)                       (CallsOrigin *self,
++                                                         const char  *salt);
+ };
+
+ typedef void (*CallsOriginForeachCallFunc) (gpointer param, CallsCall* call, CallsOrigin* origin);
+
++gboolean               calls_origin_is_available            (CallsOrigin *self);
++char *                 calls_origin_dup_voice_key           (CallsOrigin *self,
++                                                             const char  *salt);
+ char *                 calls_origin_get_name                (CallsOrigin *self);
+ char *                 calls_origin_get_id                  (CallsOrigin *self);
+ GList *                calls_origin_get_calls               (CallsOrigin *self);

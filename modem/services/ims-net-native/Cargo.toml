@@ -1,0 +1,20 @@
+[package]
+name = "a22x-ims-net"
+version = "0.1.0"
+license = "GPL-2.0-or-later"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Generation-checked native IMS IPv6 link configuration"
+include = ["src/**", "README.uk.md", "Cargo.toml", "Cargo.lock"]
+
+[dependencies]
+libc = "=0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true
+panic = "abort"

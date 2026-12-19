@@ -1,0 +1,24 @@
+[package]
+name = "a22x-boot-r-native"
+version = "0.1.0"
+license = "GPL-2.0-or-later"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+a22x-boot-units-native = { path = "../boot-units-native" }
+a22x-bootformat-native = { path = "../bootformat-native" }
+a22x-admission-native = { path = "../admission-native" }
+a22x-kernel-set-native = { path = "../kernel-set-native" }
+a22x-platform-native = { path = "../platform-native" }
+a22x-release-pins = { path = "../release-pins" }
+a22x-selector = { path = "../selector-native", default-features = false, features = ["native-r"] }
+libc = "=0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

@@ -1,0 +1,21 @@
+[Unit]
+Description=Keep the A22x oFono adapter running next to ModemManager
+Requires=a22x-modemd.service
+After=a22x-modemd.service dbus.service
+Requisite=dbus.service
+ConditionPathExists=/run/a22x-selected/ofono.enabled
+ConditionPathExists=/run/a22x-selected/ofono.native
+
+[Service]
+Type=exec
+ExecStart=/run/a22x/libexec/a22x-system ofono-keep
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

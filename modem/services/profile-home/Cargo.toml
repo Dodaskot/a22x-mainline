@@ -1,0 +1,19 @@
+[package]
+name = "a22x-profile-home"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "MIT"
+description = "Bounded home-network observation for the selected SIM, independent of registration"
+
+[dependencies]
+a22x-profile-auto = { path = "../profile-auto" }
+a22x-profile-fs = { path = "../profile-fs" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

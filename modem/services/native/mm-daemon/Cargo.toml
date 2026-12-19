@@ -1,0 +1,67 @@
+[package]
+name = "a22x-modemd"
+version = "0.1.10"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "GPL-2.0-or-later"
+description = "Single-owner A22x ModemManager service"
+
+# W10: a static musl build carries its own libdbus (built from the crate's
+# vendored sources); glibc builds keep the system's libdbus-1.so.3.
+[target.'cfg(target_env = "musl")'.dependencies]
+libdbus-sys = { version = "=0.2.7", features = ["vendored"] }
+
+[features]
+service = []
+guest = ["service"]
+
+[dependencies]
+a22x-release-pins = { path = "../../release-pins" }
+a22x-bearer-core = { path = "../../bearer-core" }
+a22x-cb-watcher = { path = "../../cb-watcher" }
+a22x-mode-control = { path = "../../mode-control" }
+a22x-network-core = { path = "../../network-core" }
+a22x-data-service = { path = "../../data-service" }
+a22x-data-files = { path = "../../data-files" }
+a22x-link-io = { path = "../../link-io" }
+a22x-ims-runtime = { path = "../../ims-runtime", default-features = false }
+a22x-ims-live-ports = { path = "../../ims-live-ports", default-features = false }
+a22x-ims-line-native = { path = "../../ims-line-native", default-features = false }
+a22x-ims-access = { path = "../../ims-access", default-features = false }
+a22x-ims-channel-native = { path = "../../ims-channel-native", default-features = false }
+a22x-profile-index = { path = "../../profile-index" }
+a22x-mm-sim-state = { path = "../../mm-sim-state" }
+a22x-mm-notification = { path = "../../mm-notification" }
+a22x-sim-settings = { path = "../../sim-settings" }
+a22x-mms-service = { path = "../../mms-service" }
+a22x-radio-service = { path = "../../radio-service" }
+a22x-inbox-service = { path = "../../inbox-service" }
+a22x-audio-core = { path = "../../audio-core" }
+a22x-audio-io = { path = "../../audio-io" }
+a22x-n084-io = { path = "../../n084-io" }
+a22x-mm-core = { path = "../mm-core" }
+a22x-signal-core = { path = "../../signal-core" }
+a22x-radio-core = { path = "../../radio-core" }
+a22x-voice-service = { path = "../../voice-service" }
+a22x-sms-core = { path = "../../sms-core" }
+a22x-ussd-service = { path = "../../ussd-service" }
+a22x-profile-service = { path = "../../profile-service" }
+a22x-profile-io = { path = "../../profile-io" }
+a22x-profile-home = { path = "../../profile-home" }
+a22x-profile-primary = { path = "../../profile-primary" }
+a22x-profile-native = { path = "../../profile-native" }
+a22x-telephony = { path = "..", default-features = false }
+dbus = "0.9.12"
+libc = "0.2.191"
+
+[dev-dependencies]
+a22x-ims-access = { path = "../../ims-access", default-features = false, features = ["lab"] }
+a22x-ims-dispatch = { path = "../../ims-dispatch", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true

@@ -1,0 +1,20 @@
+[package]
+name = "a22x-stock-snapshot-native"
+version = "0.1.0"
+license = "GPL-2.0-or-later"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+a22x-admission-native = { path = "../admission-native" }
+a22x-provision-native = { path = "../provision-native" }
+a22x-provider-native = { path = "../provider-native" }
+libc = "=0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

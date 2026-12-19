@@ -1,0 +1,20 @@
+[package]
+name = "a22x-profile-primary"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Typed MM primary profile scheduler and secondary line admission"
+include = ["src/**", "README.md", "Cargo.toml", "Cargo.lock"]
+
+[dependencies]
+a22x-profile-service = { path = "../profile-service" }
+a22x-profile-auto = { path = "../profile-auto" }
+apn-core = { path = "../apn-core" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

@@ -1,0 +1,32 @@
+# Design for an explicitly selected future payload. Not shipped by v1.
+[Unit]
+Description=A22x oFono adapter over an existing ModemManager authority
+Requisite=dbus.service a22x-modemd.service
+After=dbus.service a22x-modemd.service
+ConditionPathExists=/run/a22x-selected/ofono.enabled
+ConditionPathExists=/run/a22x-selected/ofono.native
+ConditionPathExists=/run/a22x-ofono-native/prepared.v1
+ConditionPathExists=!/var/lib/a22x-ofono-native/active.v1
+
+[Service]
+Type=dbus
+BusName=org.ofono
+User=root
+Group=root
+ExecStart=/run/a22x-selected/libexec/a22x-ofono/a22x-ofono-owner --service --bus-socket /run/dbus/system_bus_socket
+Restart=no
+TimeoutStartSec=45s
+TimeoutStopSec=10s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/run/a22x-ofono-native /var/lib/a22x-ofono-native
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+LimitCORE=0

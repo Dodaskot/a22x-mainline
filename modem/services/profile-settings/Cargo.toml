@@ -1,0 +1,22 @@
+[package]
+name = "a22x-profile-settings"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "MIT"
+description = "Generation-bound dual-SIM profile selection and read-only NM settings"
+include = ["src/**", "README.md", "Cargo.toml", "Cargo.lock"]
+
+[dependencies]
+a22x-nm-client = { path = "../nm-client" }
+a22x-profile-io = { path = "../profile-io" }
+a22x-profile-policy = { path = "../profile-policy" }
+dbus = "=0.9.12"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

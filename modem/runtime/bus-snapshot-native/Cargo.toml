@@ -1,0 +1,20 @@
+[package]
+name = "a22x-bus-snapshot-native"
+version = "0.1.0"
+license = "GPL-2.0-or-later"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Read-only system bus evidence for R1 admission"
+
+[dependencies]
+a22x-admission-native = { path = "../admission-native" }
+dbus = "=0.9.12"
+libc = "=0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

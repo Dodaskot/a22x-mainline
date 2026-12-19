@@ -1,0 +1,12 @@
+0001-mm-resolve-CallAdded-paths-directly-and-drop-stale-c.patch
+0002-mm-ignore-disconnected-calls-pending-deletion-when-c.patch
+0003-mm-make-USSD-requests-robust-against-interface-repla.patch
+0004-ui-wire-the-hold-button-to-an-optional-per-call-set-.patch
+0005-ui-bind-the-USSD-dialog-to-the-origin-that-started-t.patch
+0006-ui-dial-and-send-USSD-through-the-selected-line-fix-.patch
+0007-ui-keep-the-call-selector-status-in-sync-with-the-ca.patch
+0008-mm-distinguishable-line-labels-and-unique-ids-for-se.patch
+0013-mm-own-outgoing-calls-and-rotate-subscription-tokens.patch
+0014-ui-require-a-current-line-and-separate-voice-default.patch
+0015-history-save-line-labels-and-protect-callbacks.patch
+0016-i18n-fix-empty-desktop-keyword.patch

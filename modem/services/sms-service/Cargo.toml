@@ -1,0 +1,28 @@
+[package]
+name = "a22x-sms-service"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Single-owner MM SMS routing, archive handoff and guarded submission"
+
+[features]
+d18-records = ["dep:a22x-inbox-core"]
+paired-receipts = ["dep:a22x-sms-receipt"]
+
+[dependencies]
+a22x-inbox-core = { path = "../inbox-core", optional = true }
+a22x-sms-receipt = { path = "receipt", optional = true }
+a22x-inbox-service = { path = "../inbox-service" }
+a22x-sms-core = { path = "../sms-core" }
+a22x-telephony = { path = "../native", default-features = false }
+
+[dev-dependencies]
+a22x-inbox-io = { path = "../inbox-io" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true

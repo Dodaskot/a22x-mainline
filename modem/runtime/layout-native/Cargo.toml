@@ -1,0 +1,25 @@
+[package]
+name = "a22x-layout-native"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Early BOOT service conditions and read-only module identity checks"
+license = "GPL-2.0-or-later"
+publish = false
+exclude = ["tests"]
+
+[[bin]]
+name = "a22x-layout"
+path = "src/main.rs"
+
+[dependencies]
+# Only for O_NOFOLLOW and friends when reading a type-wide drop-in.
+libc = "=0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true
+panic = "abort"

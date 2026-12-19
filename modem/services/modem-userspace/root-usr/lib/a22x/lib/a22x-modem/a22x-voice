@@ -1,0 +1,824 @@
+#!/usr/bin/env python3
+"""Call audio of the A22x: turns the modem's speech engine and the sound path on and off.
+
+    a22x-voice run [earpiece|speaker]     sound on until stopped
+    a22x-voice off
+    a22x-voice answer [earpiece|speaker]  wait for the next incoming call, answer it, sound on until it ends (a test)
+
+The speech messages follow the protocol description in Serlk's t2-speechd for the Unihertz Titan 2
+(https://github.com/Serlk/titan2-tools, GPL-2.0-or-later). Run as root.
+"""
+import os
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+D = '/sys/kernel/debug/a22x_sms/'
+CARD = 'mt6833mt6359'
+SPEECH_ON, SPEECH_OFF, DL_GAIN, UL_GAIN, UL_MUTE = 0x2F20, 0x2F21, 0x2F00, 0x2F01, 0x2F02
+DL_MUTE, SPEECH_ROUTING = 0x2F03, 0x2F2B
+ANSWERS = {0xAFA0: 0x2FA0, 0xAF78: 0x2F78, 0xAF90: 0x2F90, 0xAFB5: 0x2FB5}
+RATES = {8000: 0, 16000: 1, 32000: 2, 48000: 3}
+OUT = {
+    'earpiece': [('RCV Mux', 'Voice Playback'), ('Handset Volume', '12')],
+    'speaker': [('LOL Mux', 'Playback_L_DAC'), ('Lineout Volume', '0,0'), ('Speaker Switch', 'on')],
+    # wired headphones: the codec's headphone path, as the system's UCM profile (HiFi "Headphones") sets it
+    'headset': [('HP Mux', 'Audio Playback'), ('Headset Volume', '10,10'), ('Headphone Switch', 'on')],
+}
+# the headset's microphone instead of the phone's left one (UCM "Headset"); the right input stays on the phone
+MIC_HEADSET = [('PGA_L_Mux', 'AIN1'), ('ADC_L_Mux', 'Left Preamplifier'), ('Headset Mic Switch', 'on')]
+MIC_PHONE = [('PGA_L_Mux', 'AIN0'), ('ADC_L_Mux', 'Left Preamplifier'), ('Headset Mic Switch', 'off')]
+MIC = [('ADDA_UL_Mux', 'MTKAIF'), ('UL_SRC_MUX', 'AMIC'), ('MISO0_MUX', 'UL1_CH1'), ('MISO1_MUX', 'UL1_CH2'),
+       ('PGA_L_Mux', 'AIN0'), ('ADC_L_Mux', 'Left Preamplifier'), ('PGA_R_Mux', 'AIN3'),
+       ('ADC_R_Mux', 'Right Preamplifier'), ('PGA1 Volume', '3'), ('PGA2 Volume', '3'),
+       ('ADDA_DL_CH1 DL1_CH1', 'on'), ('ADDA_DL_CH2 DL1_CH2', 'on'), ('DAC In Mux', 'Normal Path'),
+       ('UL1_CH1 ADDA_UL_CH1', 'on'), ('UL1_CH2 ADDA_UL_CH2', 'on')]
+OUT_OFF = [('RCV Mux', 'Open'), ('Speaker Switch', 'off'), ('LOL Mux', 'Open'), ('HP Mux', 'Open')]
+OFF = [('RCV Mux', 'Open'), ('Speaker Switch', 'off'), ('LOL Mux', 'Open'), ('ADC_L_Mux', 'Idle'), ('ADC_R_Mux', 'Idle'),
+       ('PGA_L_Mux', 'None'), ('PGA_R_Mux', 'None')]
+STREAMS = {'out': ['aplay', '-q', '-D', 'hw:%s,0' % CARD, '-f', 'S16_LE', '-r', '48000', '-c', '2', '-t', 'raw',
+                   os.environ.get('A22X_VOICE_PLAY', '/dev/zero')],    # a test may play a file into the call
+           'in': ['arecord', '-q', '-D', 'hw:%s,3' % CARD, '-f', 'S16_LE', '-r', '48000', '-c', '2', '-t', 'raw',
+                  os.environ.get('A22X_VOICE_REC', '/dev/null')]}     # a test may keep what this stream records
+streams = {}
+last = 0
+# "ringback" in this file: the local ringing tone plays in the call's sound path (a VoLTE call waiting for an answer;
+# the modem's media starts only with the answer). 425 Hz, 1 s on, 4 s off (ringing tone in DE), quietly.
+TONE = '/run/a22x-voice-tone'
+TONE_HZ, TONE_ON, TONE_PERIOD, TONE_LEVEL = 425.0, 1.0, 5.0, 0.12
+tone = {'proc': None, 'thread': None, 'at': -10.0, 'pcm': None}
+# The call's output and microphone as a22x-modemd wants them ("route=earpiece|speaker", "mute=0|1"); missing = earpiece,
+# microphone on. The switch follows Serlk's t2-speechd (Titan 2): DL and UL muted, output switched, the speech info sent
+# again as 0x2F2B with the mute bits, DL unmuted, UL back to the user's choice.
+CTL = '/run/a22x-voice-ctl'
+cur = {'route': None, 'mute': 0, 'rate': 48000, 'mic': 'phone'}
+jack_seen = {'at': -10.0, 'hp': False, 'mic': False}
+
+
+def jack(now=None):
+    """Wired headphones and their microphone plugged in (the codec's jack controls), read at most every 0.5 s."""
+    now = time.monotonic() if now is None else now
+    if now - jack_seen['at'] >= 0.5:
+        jack_seen['at'] = now
+        for key, name in (('hp', 'Headphone Jack'), ('mic', 'Headset Mic Jack')):
+            r = subprocess.run(['amixer', '-c', CARD, 'cget', 'iface=CARD,name=%s' % name], capture_output=True, text=True)
+            jack_seen[key] = any(l.strip() in (': values=on', ': values=1') for l in r.stdout.splitlines())
+            if screen_link is not None and key == 'hp':
+                vals = [l.strip() for l in r.stdout.splitlines() if l.strip().startswith(': values=')]
+                jack_seen['clear'] = (r.returncode == 0 and vals in ([': values=off'], [': values=0']))
+    return jack_seen['hp'], jack_seen['mic']
+
+
+def ringback_pcm(rate=48000):
+    """One period of the ringing tone as 48 kHz stereo S16_LE: TONE_ON s of TONE_HZ, then silence."""
+    import math
+    on, total = int(rate * TONE_ON), int(rate * TONE_PERIOD)
+    a, w = int(32767 * TONE_LEVEL), 2 * math.pi * TONE_HZ / rate
+    fade = int(rate * 0.005)                                     # 5 ms edges: no clicks
+    frames = bytearray()
+    for i in range(on):
+        g = min(1.0, i / fade, (on - 1 - i) / fade)
+        v = int(a * g * math.sin(w * i))
+        frames += struct.pack('<hh', v, v)
+    return bytes(frames) + bytes(4 * (total - on))
+
+
+def tone_wanted():
+    try:
+        return open(TONE).read().strip() == 'ringback'
+    except OSError:
+        return False
+
+
+def tone_step():
+    """Follows the tone file: the silent output stream is swapped for the tone and back."""
+    import threading
+    want, proc = tone_wanted(), tone['proc']
+    if want and (proc is None or proc.poll() is not None) and time.monotonic() - tone['at'] >= 2.0:
+        tone['at'] = time.monotonic()                            # a failing player is not restarted in a loop
+        old = streams.get('out')
+        if old is not None and old is not proc and old.poll() is None:
+            old.terminate()
+            old.wait()
+        c = STREAMS['out'][:-1] + ['-']
+        proc = subprocess.Popen(c, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        data = tone['pcm'] = tone['pcm'] or ringback_pcm()
+
+        def feed():
+            try:
+                while proc.poll() is None:
+                    proc.stdin.write(data)
+            except (OSError, ValueError):
+                pass
+        tone['proc'], tone['thread'] = proc, threading.Thread(target=feed, daemon=True)
+        tone['thread'].start()
+        streams['out'] = proc
+        log('ringing tone on')
+    elif not want and proc is not None:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait()
+        tone['proc'] = tone['thread'] = None
+        keep_streams()                                           # the silent stream again at once (the tone's is over)
+        log('ringing tone off')
+
+
+def log(*a):
+    print('%.3f' % time.monotonic(), *a, flush=True)
+
+
+def put(name, value):
+    with open(D + name, 'w') as f:
+        f.write(value)
+
+
+def mixer(rows):
+    for name, value in rows:
+        r = subprocess.run(['amixer', '-q', '-c', CARD, 'cset', "name='%s'" % name, value], capture_output=True, text=True)
+        if r.returncode:
+            log('mixer:', name, r.stderr.strip()[-100:])
+
+
+def send(packet):
+    for _ in range(50):
+        # the module takes one message at a time: "try again" while the previous one is on its way
+        fd = os.open(D + 'aud', os.O_WRONLY)
+        try:
+            os.write(fd, packet)
+            return
+        except BlockingIOError:
+            time.sleep(0.01)
+        finally:
+            os.close(fd)
+    log('the modem does not take messages')
+
+
+def mailbox(ident, p16=0, p32=0):
+    send(struct.pack('<IHHII', 0xFFFFFFFF, p16 & 0xFFFF, ident, 5, p32))
+    log('-> %04x %d' % (ident, p16))
+
+
+def speech_info(rate, mute_bits=0):
+    b = bytearray(0x80)
+    b[2] = RATES[rate]
+    b[0x11] = mute_bits
+    struct.pack_into('<H', b, 0x12, 3)
+    struct.pack_into('<12H', b, 0x1C, 0, 0xDABD, 0x7918, 0x2A00, 0x8001, *[0] * 7)
+    b[0x54] = 1
+    return bytes(b)
+
+
+def send_info(ident, rate, mute_bits=0):
+    b = speech_info(rate, mute_bits)
+    n = len(b)
+    send(struct.pack('<IIIHHHHH', 0, n + 22, 5, n + 6, ident, 0xA2A2, 0x19, n) + b)
+
+
+def speech_on(rate):
+    send_info(SPEECH_ON, rate)
+    log('-> speech on, %d Hz' % rate)
+
+
+bt = None
+BT_ENTRY_NS = time.monotonic_ns()
+
+
+def ctl_wanted():
+    want = {'route': None, 'mute': 0}
+    try:
+        with open(CTL) as controls:
+            lines = controls.read(512).splitlines()
+        for line in lines:
+            k, _, v = line.strip().partition('=')
+            if k == 'route' and v in (*OUT, 'bluetooth'):
+                want['route'] = v
+            elif k == 'mute' and v in ('0', '1'):
+                want['mute'] = int(v)
+            elif (k == 'bt' and v.isascii() and v.isdigit() and 0 < len(v) <= 20 and
+                  BT_ENTRY_NS <= int(v) <= time.monotonic_ns()):
+                want['bt'] = v
+            elif (k == 'bt_release' and v.isascii() and v.isdigit() and 0 < len(v) <= 20 and
+                  0 < int(v) <= time.monotonic_ns()):
+                want['bt_release'] = v
+    except OSError:
+        pass
+    return want
+
+
+def ctl_step(device):
+    """Follows the control file and the headphone jack during a call: the speaker when asked for, else wired
+    headphones when they are plugged in, else the earpiece; output switched like t2-speechd does, microphone of the
+    headset when it has one; microphone muted or not."""
+    global bt
+    want = ctl_wanted()
+    hp, hp_mic = jack()
+    # D16 (from trialAG): Bluetooth HFP over PCM 2 through d16_route.Switch; the local route stays the fallback.
+    local = 'speaker' if want['route'] == 'speaker' else 'headset' if hp else 'earpiece'
+    release = want.get('bt_release') if want['route'] in OUT and not want.get('bt') else None
+    if bt is None and (release or (want.get('bt') and want['route'] == 'bluetooth')):
+        try:
+            from d16_route import Switch
+            bt = Switch(globals())
+        except ImportError:
+            log('Bluetooth route helper unavailable')
+    if bt is not None and bt.step(want, local, 'headset' if local == 'headset' and hp_mic else 'phone'):
+        return
+    if want['route'] == 'bluetooth':
+        want['route'] = local
+    route = 'speaker' if want['route'] == 'speaker' else 'headset' if hp else (want['route'] or device)
+    mic = 'headset' if route == 'headset' and hp_mic else 'phone'
+    if cur['route'] is None:
+        cur['route'] = device
+    if screen_link is not None and (route != 'earpiece' or not jack_seen.get('clear')):
+        screen_link.send(False)
+    if route != cur['route'] or mic != cur['mic']:
+        mailbox(DL_MUTE, 1)
+        wait(DL_MUTE | 0x8000, 0.5)
+        mailbox(UL_MUTE, 1)
+        wait(UL_MUTE | 0x8000, 0.5)
+        mixer(OUT_OFF + OUT[route] + (MIC_HEADSET if mic == 'headset' else MIC_PHONE))
+        send_info(SPEECH_ROUTING, cur['rate'], 0x03)
+        log('-> routing, %s' % route)
+        wait(SPEECH_ROUTING | 0x8000, 1.0)
+        mailbox(DL_MUTE, 0)
+        wait(DL_MUTE | 0x8000, 0.5)
+        mailbox(UL_MUTE, want['mute'])
+        wait(UL_MUTE | 0x8000, 0.5)
+        cur['route'], cur['mute'], cur['mic'] = route, want['mute'], mic
+    elif want['mute'] != cur['mute']:
+        mailbox(UL_MUTE, want['mute'])
+        wait(UL_MUTE | 0x8000, 0.5)
+        cur['mute'] = want['mute']
+    if release and bt is not None and not bt.exclusive and bt.generation != release:
+        bt.generation = release
+        bt.publish('reverted')
+
+
+def receive():
+    """Answers the modem's requests; returns the message numbers seen."""
+    global last
+    seen = []
+    for line in open(D + 'aud').read().splitlines()[1:]:
+        seq, _, data = line.split()
+        if int(seq) <= last:
+            continue
+        last = int(seq)
+        p = bytes.fromhex(data)
+        ident = struct.unpack_from('<H', p, 6 if p[:4] == b'\xff\xff\xff\xff' else 14)[0]
+        log('<- %04x' % ident, p[:32].hex(' ', 4))
+        if ident == 0xaf90:                     # the modem's description of the voice codec in use (text)
+            t = bytes(c for c in p[28:] if 32 <= c < 127).decode()
+            log('   codec info:', t[:160])
+        seen.append(ident)
+        if ident in ANSWERS:
+            mailbox(ANSWERS[ident])
+    return seen
+
+
+def wait(ident, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if ident in receive():
+            return True
+        time.sleep(0.02)
+    log('no answer %04x' % ident)
+    return False
+
+
+def keep_streams():
+    """Silent streams keep the codec and its interface powered while the modem talks to it directly. While another
+    program (the ringtone) still has the sound device, they are tried again."""
+    for name, c in STREAMS.items():
+        old = streams.get(name)
+        if old is None or old.poll() is not None:
+            streams[name] = subprocess.Popen(c, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def on(device, rate=48000):
+    cur['rate'] = rate
+    put('aud-on', 'Y')
+    time.sleep(0.1)
+    receive()
+    mixer(OFF + MIC + OUT[device])
+    keep_streams()
+    time.sleep(0.3)
+    keep_streams()
+    put('aud-route', '1')
+    speech_on(rate)
+    wait(SPEECH_ON | 0x8000, 1.0)
+    mailbox(DL_GAIN, -10)
+    mailbox(UL_GAIN, 23 * 4)
+    mailbox(UL_MUTE, 0)
+    wait(UL_MUTE | 0x8000, 0.5)
+
+
+def off():
+    if bt is not None:
+        bt.shutdown()
+    mailbox(SPEECH_OFF)
+    wait(SPEECH_OFF | 0x8000, 1.0)
+    put('aud-route', '0')
+    for s in streams.values():
+        s.terminate()
+    mixer(OFF)
+
+
+call_last = 0
+
+
+def calls():
+    """New call messages of the modem as (command, data)."""
+    global call_last
+    out = []
+    for line in open(D + 'calls').read().splitlines():
+        seq, _, data = line.split()
+        if int(seq) > call_last:
+            call_last = int(seq)
+            b = bytes.fromhex(data)
+            out.append((b[:2].hex(), b[2], b[3:]))
+    return out
+
+
+def answer(device):
+    put('aud-on', 'Y')
+    calls()
+    receive()
+    log('waiting for a call')
+    end = time.monotonic() + 600
+    talking = False
+    while time.monotonic() < end or talking:
+        receive()
+        for cmd, kind, data in calls():
+            if cmd in ('0202', '0205', '0203', '0204'):
+                log('call', cmd, kind, data[:8].hex())
+            if cmd == '0202':
+                time.sleep(2)
+                put('calls', 'answer')
+                log('answering')
+            if cmd == '0205' and data[3] == 3 and not talking:      # connected
+                talking = True
+                on(device)
+            if cmd == '0205' and data[3] == 4:                      # released
+                if talking:
+                    off()
+                return
+        time.sleep(0.05)
+    log('no call')
+
+
+def main():
+    global screen_link
+    what = sys.argv[1] if len(sys.argv) > 1 else 'run'
+    device = sys.argv[2] if len(sys.argv) > 2 else 'earpiece'
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    if what == 'off':
+        return off()
+    if what == 'answer':
+        return answer(device)
+    try:
+        on(device)
+        if what == 'run' and device == 'earpiece':
+            try:
+                screen_link = screen_start()
+            except Exception:
+                screen_link = None
+        n = 0
+        while True:
+            receive()
+            if bt is None or not bt.exclusive:
+                tone_step()
+            ctl_step(device)
+            if screen_link is not None:
+                # A slow mute acknowledgement can age an otherwise clear jack
+                # sample. Never extend the lease or fabricate a new route edge
+                # until the next regular jack read. Known losses revoke now.
+                if cur['route'] != 'earpiece' or not jack_seen.get('clear'):
+                    screen_link.send(False)
+                elif 0 <= time.monotonic() - jack_seen['at'] <= 0.8:
+                    screen_link.send(True)
+            n += 1
+            if n % 10 == 0:
+                keep_streams()
+            if n in (20, 60, 120) and (bt is None or not bt.exclusive):
+                mixer(MIC + OUT[cur['route'] or device] + (MIC_HEADSET if cur['mic'] == 'headset' else []))   # the ringtone's program may have switched the outputs
+                put('aud-route', '1')
+            time.sleep(0.05)
+    finally:
+        if screen_link is not None:
+            screen_link.close()
+        off()
+
+
+import ctypes
+import os
+from pathlib import Path
+import select
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+NAME = 'net.hadess.SensorProxy'
+OBJECT = '/net/hadess/SensorProxy'
+DT = Path('/sys/firmware/devicetree/base/display-ml/dsi-ml@14013000/panel@0/compatible')
+LIGHT = Path('/sys/class/backlight/14013000.dsi-ml.0')
+POWER = LIGHT / 'bl_power'
+DRM = tuple(Path('/sys/class/drm/card%d-DSI-1' % i) for i in (0, 1))
+TIMEOUT = 6.0
+RELEASE_CHECKS = 4
+RELEASE_INTERVAL = 0.04
+
+
+def native():
+    return (DT.read_bytes() == b'jdi,hx83112f-a22x\x00' and
+            (LIGHT / 'max_brightness').read_bytes() == b'255\n')
+
+
+class Feed:
+    """One anonymous nonblocking pipe. Losing either writer releases the mask."""
+    def __init__(self, stream, proc=None):
+        self.stream = stream
+        self.proc = proc
+        self.last = None
+        self.sent = 0.0
+        try:
+            os.set_blocking(stream.fileno(), False)
+        except (OSError, ValueError):
+            self.close()
+
+    def send(self, value):
+        now = time.monotonic()
+        if self.stream is None or (value == self.last and (not value or now - self.sent < 1)):
+            return
+        try:
+            os.write(self.stream.fileno(), b'1' if value else b'0')
+            self.last, self.sent = value, now
+        except (OSError, ValueError):
+            self.close()
+
+    def close(self):
+        if self.stream is not None:
+            try:
+                self.stream.close()
+            except OSError:
+                pass
+            self.stream = None
+        if self.proc is not None:
+            self.proc.poll()
+
+
+class Panel:
+    """Preserve level, lock state and display power. Yield to subsequent external controls."""
+    def __init__(self):
+        connectors = [d for d in DRM if d.exists()]
+        if len(connectors) != 1 or not native():
+            raise ValueError('unsupported panel')
+        self.drm = connectors[0]
+        self.owned = False
+        self.fd = -1
+        self.libc = ctypes.CDLL(None)
+
+    def valid(self, power):
+        for _ in range(2):
+            if ((self.drm / 'status').read_bytes() != b'connected\n' or
+                    (self.drm / 'dpms').read_bytes() != b'On\n' or
+                    (self.drm / 'enabled').read_bytes() != b'enabled\n' or
+                    POWER.read_bytes() != power):
+                return False
+        return True
+
+    def foreign(self):
+        return bool(select.select([self.fd], [], [], 0)[0])
+
+    def drop(self):
+        self.owned = False
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def begin(self):
+        if not (0 < int((LIGHT / 'brightness').read_bytes()) <= 255 and self.valid(b'0\n')):
+            return
+        self.fd = self.libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+        if self.fd < 0:
+            return
+        # IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF.
+        # Watch subsequent sysfs writers, even one requesting the same value.
+        if self.libc.inotify_add_watch(self.fd, os.fsencode(POWER), 0xc0e) < 0 or self.foreign():
+            self.drop()
+            return
+        if not self.valid(b'0\n') or self.foreign():
+            self.drop()
+            return
+        if POWER.write_bytes(b'4\n') != 2:
+            raise OSError('incomplete panel request')
+        self.owned = True
+        # Discard notifications from our own completed write. No second request
+        # until both the lease and the current DRM state have been rechecked.
+        if self.foreign():
+            os.read(self.fd, 4096)
+
+    def release(self):
+        try:
+            # The power key may already have reached the compositor while the
+            # DRM transition is still pending. Never send a DPMS-on request.
+            if not self.owned:
+                return
+            for n in range(RELEASE_CHECKS):
+                if self.foreign() or not self.valid(b'4\n') or self.foreign():
+                    return
+                if n + 1 < RELEASE_CHECKS:
+                    time.sleep(RELEASE_INTERVAL)
+            POWER.write_bytes(b'0\n')
+        finally:
+            self.drop()
+
+
+def guard(controller, voice):
+    gate = Panel()
+    poller = select.poll()
+    for fd in (controller, voice):
+        poller.register(fd, select.POLLIN)
+    until = {controller: 0.0, voice: 0.0}
+    before = False
+    stopped = False
+
+    def stop(*unused):
+        nonlocal stopped
+        stopped = True
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop)
+    try:
+        while not stopped:
+            for fd, flags in poller.poll(125 if gate.owned else 500):
+                if flags != select.POLLIN:
+                    return
+                message = os.read(fd, 4096)
+                if not message or message.strip(b'01'):
+                    return
+                until[fd] = time.monotonic() + TIMEOUT if message.endswith(b'1') else 0
+            active = not stopped and min(until.values()) > time.monotonic()
+            if active and not before:
+                gate.begin()
+            elif before and not active:
+                gate.release()
+            elif gate.owned and (gate.foreign() or not gate.valid(b'4\n')):
+                gate.drop()
+            before = active
+    finally:
+        gate.release()
+
+
+# Compatibility mode for the earpiece on #166. The audio loop never makes
+# any D-Bus calls. Both auxiliary processes live only for this voice path.
+import hashlib
+import re
+MM_NAME = 'org.freedesktop.ModemManager1'
+MM_BASE = '/org/freedesktop/ModemManager1'
+MM_VOICE = MM_NAME + '.Modem.Voice'
+MM_AUDIO = 'org.a22x.CallAudio'
+MM_CALL = MM_NAME + '.Call'
+DBUS_NAME = 'org.freedesktop.DBus'
+DBUS_ROOT = '/org/freedesktop/DBus'
+PROPS_IFACE = DBUS_NAME + '.Properties'
+CTRL_TCP = 'e7284dc4527e25092c17ddf9caac5121fdbe4bf7a8b93d7db1b15022095cc838'
+CTRL_AA = 'fb2943e4eb2044d621d893eaef0990fa1b7a8be5b47e3174d2d862a7cd9b2297'
+PANEL_MODE = '--earpiece-panel'
+SIGNAL_MODE = '--earpiece-signal'
+screen_link = None
+
+
+def screen_start():
+    if not native() or os.getppid() <= 1:
+        return None
+    proc = subprocess.Popen([sys.executable, '-IB', __file__, SIGNAL_MODE, str(os.getppid())],
+                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, bufsize=0)
+    return Feed(proc.stdin, proc)
+
+
+def panel_process():
+    """Pass the original voice pipe through stdin. There is only one reader."""
+    rd, wr = os.pipe2(os.O_CLOEXEC)
+    try:
+        try:
+            proc = subprocess.Popen([sys.executable, '-IB', __file__, PANEL_MODE, str(rd)],
+                                    pass_fds=(rd,), close_fds=True)
+            return Feed(os.fdopen(wr, 'wb', buffering=0), proc)
+        finally:
+            os.close(rd)
+    except BaseException:
+        os.close(wr)
+        raise
+
+
+class EarpieceSignals:
+    """Receive directed sensor events on this call's own D-Bus connection."""
+    def __init__(self, owner_pid, link, modern):
+        from gi.repository import Gio, GLib
+        self.Gio = Gio
+        self.GLib = GLib
+        self.link = link
+        self.owner_pid = owner_pid
+        self.voice_pid = os.getppid()
+        self.modern = modern
+        self.loop = GLib.MainLoop()
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.active = False
+        self.epoch = 0
+        self.check_id = 0
+        self.watches = []
+        self.mm = self.owner(MM_NAME)
+        self.sensor = self.owner(NAME)
+        if self.voice_pid <= 1 or not self.owned():
+            raise ValueError('voice owner')
+
+    def request(self, dest, path, iface, method, args, response):
+        return self.bus.call_sync(dest, path, iface, method, args, self.GLib.VariantType.new(response),
+                                  self.Gio.DBusCallFlags.NO_AUTO_START, 220, None)
+
+    def bus_value(self, method, name, response):
+        return self.request(DBUS_NAME, DBUS_ROOT, DBUS_NAME, method,
+                            self.GLib.Variant('(s)', (name,)), response).unpack()[0]
+
+    def owner(self, name):
+        return self.bus_value('GetNameOwner', name, '(s)')
+
+    def owned(self):
+        return (os.getppid() == self.voice_pid and
+                self.bus_value('GetConnectionUnixProcessID', self.mm, '(u)') == self.owner_pid and
+                self.owner(MM_NAME) == self.mm and self.owner(NAME) == self.sensor)
+
+    def prop(self, dest, path, iface, key, kind):
+        result = self.request(dest, path, PROPS_IFACE, 'Get', self.GLib.Variant('(ss)', (iface, key)), '(v)')
+        value = result.get_child_value(0).get_variant()
+        if value.get_type_string() != kind:
+            raise ValueError('property type')
+        return value.unpack()
+
+    def requested(self):
+        if not self.owned():
+            return False
+        calls = self.prop(self.mm, MM_BASE + '/Modem/0', MM_VOICE, 'Calls', 'ao')
+        if len(calls) != 1 or re.fullmatch(MM_BASE + '/Call/[0-9]{1,10}', calls[0]) is None:
+            return False
+        if self.prop(self.mm, calls[0], MM_CALL, 'State', 'i') != 4:
+            return False
+        keys = ['Speaker']
+        if self.modern:
+            keys += ['BluetoothRequested', 'BluetoothActive', 'BluetoothBlocked']
+        return (all(self.prop(self.mm, MM_BASE, MM_AUDIO, k, 'b') is False for k in keys)
+                and self.prop(self.sensor, OBJECT, NAME, 'HasProximity', 'b') is True
+                and self.prop(self.sensor, OBJECT, NAME, 'ProximityNear', 'b') is True
+                and self.owned())
+
+    def status(self, value):
+        self.active = bool(value)
+        self.link.send(self.active)
+
+    def finish_check(self, seq, near):
+        if self.epoch == seq:
+            self.status(near)
+        return False
+
+    def check_now(self):
+        self.check_id = 0
+        seq = self.epoch
+        try:
+            near = self.requested()
+        except Exception:
+            near = False
+        # A Far, termination or owner change delivered during the snapshot wins.
+        if near:
+            self.GLib.idle_add(self.finish_check, seq, True)
+        else:
+            self.status(False)
+        return False
+
+    def properties(self, bus, sender, path, interface, name, args):
+        # Light levels, orientation, mute and unrelated call metadata can
+        # change frequently. They should never unblank the panel or trigger
+        # a property fetch. Inspect only the requested keys and invalidations.
+        if args.get_type_string() != '(sa{sv}as)':
+            return self.stop()
+        kind = args.get_child_value(0).get_string()
+        table = {NAME: ('HasProximity', 'ProximityNear'),
+                 MM_AUDIO: ('Speaker', 'BluetoothRequested', 'BluetoothActive', 'BluetoothBlocked'),
+                 MM_VOICE: ('Calls',), MM_CALL: ('State',)}
+        fields = table.get(kind)
+        if fields is None:
+            return
+        if set(fields).intersection(args.get_child_value(2).unpack()):
+            return self.changed()
+        values = args.get_child_value(1)
+        for field in fields:
+            item = values.lookup_value(field, None)
+            if item is None:
+                continue
+            if self.active and item.get_type_string() == 'b' and (
+                    (kind == NAME and item.get_boolean()) or
+                    (kind == MM_AUDIO and not item.get_boolean())):
+                continue
+            return self.changed()
+
+    def changed(self, *unused):
+        self.epoch += 1
+        self.status(False)
+        if not self.check_id:
+            self.check_id = self.GLib.timeout_add(45, self.check_now)
+
+    def stop(self, *unused):
+        self.status(False)
+        self.loop.quit()
+        return False
+
+    def tick(self):
+        if os.getppid() != self.voice_pid or self.link.proc.poll() is not None or self.bus.is_closed():
+            return self.stop()
+        self.link.send(self.active)
+        return True
+
+    def subscribe(self, sender, interface, signal_name, path, arg0, function):
+        sub = self.bus.signal_subscribe(sender, interface, signal_name, path, arg0,
+                                       self.Gio.DBusSignalFlags.NONE, function)
+        self.watches.append(sub)
+
+    def proximity(self, acquire):
+        # iio-sensor-proxy 3.7 sends changes only to registered clients.
+        # This process has a private lifetime. Never release Phosh's claim.
+        method = 'ClaimProximity' if acquire else 'ReleaseProximity'
+        reply = self.bus.call_sync(self.sensor, OBJECT, NAME, method, None,
+                                   self.GLib.VariantType.new('()'),
+                                   self.Gio.DBusCallFlags.NO_AUTO_START,
+                                   2400 if acquire else 500, None)
+        if reply.unpack() != ():
+            raise ValueError('proximity reply')
+
+    def run(self):
+        claimed = False
+        try:
+            for name in (MM_NAME, NAME):
+                self.subscribe(DBUS_NAME, DBUS_NAME, 'NameOwnerChanged', DBUS_ROOT, name, self.stop)
+            self.subscribe(self.sensor, PROPS_IFACE, 'PropertiesChanged', OBJECT, NAME, self.properties)
+            self.subscribe(self.mm, PROPS_IFACE, 'PropertiesChanged', MM_BASE, MM_AUDIO, self.properties)
+            self.subscribe(self.mm, PROPS_IFACE, 'PropertiesChanged', MM_BASE + '/Modem/0', MM_VOICE, self.properties)
+            self.subscribe(self.mm, PROPS_IFACE, 'PropertiesChanged', None, MM_CALL, self.properties)
+            self.subscribe(self.mm, MM_CALL, 'StateChanged', None, None, self.changed)
+            for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+                self.GLib.unix_signal_add(self.GLib.PRIORITY_HIGH, signum, self.stop)
+            self.GLib.io_add_watch(0, self.GLib.PRIORITY_HIGH, self.GLib.IO_HUP |
+                                   self.GLib.IO_ERR | self.GLib.IO_NVAL, self.stop)
+            self.proximity(True)
+            claimed = True
+            if not self.owned() or self.link.proc.poll() is not None:
+                return
+            self.GLib.timeout_add(550, self.tick)
+            self.changed()
+            self.loop.run()
+        finally:
+            self.status(False)
+            if claimed:
+                try:
+                    self.proximity(False)
+                except Exception:
+                    pass  # The connection closes with this helper.
+            for sub in self.watches:
+                self.bus.signal_unsubscribe(sub)
+
+
+def screen_main():
+    try:
+        if len(sys.argv) != 3 or not stat.S_ISFIFO(os.fstat(0).st_mode) or not native():
+            return
+        arg = int(sys.argv[2])
+        if arg < 2:
+            return
+        if sys.argv[1] == PANEL_MODE:
+            if arg > 2 and stat.S_ISFIFO(os.fstat(arg).st_mode):
+                guard(arg, 0)
+            return
+        if sys.argv[1] != SIGNAL_MODE:
+            return
+        controller = Path(__file__).with_name('a22x-modemd.py')
+        if controller.is_symlink() or not controller.is_file() or controller.stat().st_size > 250000:
+            return
+        version = hashlib.sha256(controller.read_bytes()).hexdigest()
+        if version not in (CTRL_TCP, CTRL_AA):
+            return
+        link = panel_process()
+        try:
+            EarpieceSignals(arg, link, version == CTRL_AA).run()
+        finally:
+            link.close()
+    except Exception:
+        return
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] in ([SIGNAL_MODE], [PANEL_MODE]):
+        screen_main()
+    else:
+        main()

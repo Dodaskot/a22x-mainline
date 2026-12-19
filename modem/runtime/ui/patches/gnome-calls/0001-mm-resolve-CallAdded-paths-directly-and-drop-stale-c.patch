@@ -1,0 +1,252 @@
+From 94baea58104bb9eb07ce0a0f7af6b5c85d027b3c Mon Sep 17 00:00:00 2001
+From: Dodaskot <Dodaskot@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 08:51:59 +0100
+Subject: [PATCH 01/12] mm: resolve CallAdded paths directly and drop stale
+ call proxies
+
+Description: Instead of re-listing all calls on every CallAdded signal,
+ create the MMCall proxy for the announced object path directly and track
+ it in a pending table. A CallDeleted (or a ModemManager owner change)
+ that arrives while the proxy is still initialising invalidates the
+ request, so a late reply can no longer publish a phantom DIALING call.
+ The initial call snapshot goes through the same path.
+ .
+ Ported from the 48.2-1 a22x stack (0001-mm-call-proxy-lifetime) to
+ calls 51.1. The code applies unchanged; the surrounding functions did not
+ change between 48.2 and 51.1.
+Author: Dodaskot <Dodaskot@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-15
+---
+ plugins/provider/mm/calls-mm-origin.c | 140 ++++++++++----------------
+ 1 file changed, 53 insertions(+), 87 deletions(-)
+
+diff --git a/plugins/provider/mm/calls-mm-origin.c b/plugins/provider/mm/calls-mm-origin.c
+index f8d05ab..1cdf01b 100644
+--- a/plugins/provider/mm/calls-mm-origin.c
++++ b/plugins/provider/mm/calls-mm-origin.c
+@@ -56,6 +56,7 @@ struct _CallsMMOrigin {
+   char            *id;
+   char            *name;
+   GHashTable      *calls;
++  GHashTable      *pending_calls;
+   char            *country_code;
+   const char      *network_country_code;
+   GStrv            emergency_numbers;
+@@ -502,79 +503,74 @@ add_call (CallsMMOrigin *self,
+ struct CallsMMOriginCallAddedData {
+   CallsMMOrigin *self;
+   char          *path;
++  char          *owner;
+ };
+ 
+ 
+ static void
+-call_added_list_calls_cb (MMModemVoice                      *voice,
+-                          GAsyncResult                      *res,
+-                          struct CallsMMOriginCallAddedData *data)
++call_proxy_ready_cb (GObject      *source,
++                     GAsyncResult *res,
++                     gpointer      user_data)
+ {
++  struct CallsMMOriginCallAddedData *data = user_data;
++  CallsMMOrigin *self = data->self;
+   g_autoptr (GError) error = NULL;
+-  GList *calls;
+-
+-  calls = mm_modem_voice_list_calls_finish (voice, res, &error);
+-  if (!calls) {
+-    if (error) {
+-      g_warning ("Error listing calls on MMModemVoice `%s'"
+-                 " after call-added signal: %s",
+-                 data->self->name, error->message);
+-      CALLS_ERROR (data->self, error);
+-    } else {
+-      g_warning ("No calls on MMModemVoice `%s'"
+-                 " after call-added signal",
+-                 data->self->name);
+-    }
+-  } else {
+-    GList *node;
+-    MMCall *call;
+-    gboolean found = FALSE;
+-
+-    for (node = calls; node; node = node->next) {
+-      call = MM_CALL (node->data);
+-
+-      if (g_strcmp0 (mm_call_get_path (call), data->path) == 0) {
+-        add_call (data->self, call);
+-        found = TRUE;
++  g_autoptr (GObject) proxy = g_async_initable_new_finish (G_ASYNC_INITABLE (source), res, &error);
++
++  /* CallDeleted may have invalidated this request and a new CallAdded may
++   * already be resolving the same object path. Only its own request may publish. */
++  if (g_hash_table_lookup (self->pending_calls, data->path) == data) {
++    g_autofree char *owner = g_dbus_proxy_get_name_owner (G_DBUS_PROXY (self->voice));
++
++    g_hash_table_remove (self->pending_calls, data->path);
++    if (g_strcmp0 (data->owner, owner) == 0) {
++      if (proxy) {
++        /* GDBus can initialize a proxy with an empty property cache after
++         * its object disappears. UNKNOWN is a valid state for an outgoing call. */
++        g_autoptr (GVariant) state = g_dbus_proxy_get_cached_property (G_DBUS_PROXY (proxy), "State");
++        g_autoptr (GVariant) direction = g_dbus_proxy_get_cached_property (G_DBUS_PROXY (proxy), "Direction");
++
++        if (state && direction && !g_hash_table_contains (self->calls, data->path))
++          add_call (self, MM_CALL (proxy));
++      } else if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
++        CALLS_ERROR (self, error);
+       }
+     }
+-
+-    if (!found) {
+-      g_warning ("Could not find new call `%s' in call list"
+-                 " on MMModemVoice `%s' after call-added signal",
+-                 data->path, data->self->name);
+-    }
+-
+-    g_list_free_full (calls, g_object_unref);
+   }
+ 
++  g_free (data->owner);
+   g_free (data->path);
+-  g_object_unref (data->self);
++  g_object_unref (self);
+   g_free (data);
+ }
+ 
+ 
+ static void
+ call_added_cb (MMModemVoice  *voice,
+-               char          *path,
++               const char    *path,
+                CallsMMOrigin *self)
+ {
+   struct CallsMMOriginCallAddedData *data;
++  g_autofree char *owner = g_dbus_proxy_get_name_owner (G_DBUS_PROXY (voice));
+ 
+-  if (g_hash_table_contains (self->calls, path)) {
+-    g_warning ("Received call-added signal for"
+-               " existing call object path `%s'", path);
++  if (!owner || g_hash_table_contains (self->calls, path) ||
++      g_hash_table_contains (self->pending_calls, path))
+     return;
+-  }
+ 
+   data = g_new0 (struct CallsMMOriginCallAddedData, 1);
+   data->self = g_object_ref (self);
+   data->path = g_strdup (path);
+-
+-  mm_modem_voice_list_calls (voice,
+-                             NULL,
+-                             (GAsyncReadyCallback) call_added_list_calls_cb,
+-                             data);
++  data->owner = g_steal_pointer (&owner);
++  g_hash_table_insert (self->pending_calls, data->path, data);
++
++  g_async_initable_new_async (MM_TYPE_CALL, G_PRIORITY_DEFAULT, self->cancel,
++                              call_proxy_ready_cb, data,
++                              "g-connection", g_dbus_proxy_get_connection (G_DBUS_PROXY (voice)),
++                              "g-name", data->owner,
++                              "g-object-path", path,
++                              "g-interface-name", MM_DBUS_INTERFACE_CALL,
++                              "g-flags", G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START,
++                              NULL);
+ }
+ 
+ 
+@@ -593,15 +589,12 @@ call_deleted_cb (MMModemVoice *voice,
+ 
+   g_debug ("Removing call `%s'", path);
+ 
+-  g_hash_table_steal_extended (self->calls, path, &key, &call);
++  g_hash_table_remove (self->pending_calls, path);
++  if (!g_hash_table_steal_extended (self->calls, path, &key, &call))
++    return;
+ 
+   g_free (key);
+ 
+-  if (!call) {
+-    g_warning ("Could not find removed call `%s'", path);
+-    return;
+-  }
+-
+   mm_reason = calls_mm_call_get_disconnect_reason (CALLS_MM_CALL (call));
+   g_signal_emit_by_name (self,
+                          "call-removed",
+@@ -614,36 +607,6 @@ call_deleted_cb (MMModemVoice *voice,
+ }
+ 
+ 
+-static void
+-list_calls_cb (MMModemVoice *voice,
+-               GAsyncResult *res,
+-               gpointer      user_data)
+-{
+-  g_autoptr (GError) error = NULL;
+-  g_autoptr (CallsMMOrigin) self = NULL;
+-  GList *calls;
+-
+-  g_assert (CALLS_IS_MM_ORIGIN (user_data));
+-  self = CALLS_MM_ORIGIN (user_data);
+-
+-  calls = mm_modem_voice_list_calls_finish (voice, res, &error);
+-  if (!calls) {
+-    if (error) {
+-      g_warning ("Error listing calls on MMModemVoice `%s': %s",
+-                 self->name, error->message);
+-      CALLS_ERROR (self, error);
+-    }
+-    return;
+-  }
+-
+-  for (GList *node = calls; node; node = node->next) {
+-    add_call (self, MM_CALL (node->data));
+-  }
+-
+-  g_list_free_full (calls, g_object_unref);
+-}
+-
+-
+ static void
+ on_modem_location_get_3gpp_finish (GObject *source_object, GAsyncResult *res, gpointer user_data)
+ {
+@@ -1001,10 +964,10 @@ constructed (GObject *object)
+   g_signal_connect (self->voice, "call-deleted",
+                     G_CALLBACK (call_deleted_cb), self);
+ 
+-  mm_modem_voice_list_calls (self->voice,
+-                             NULL,
+-                             (GAsyncReadyCallback) list_calls_cb,
+-                             g_object_ref (self));
++  /* The initial snapshot and subsequent signals share the same pending calls. */
++  const char * const *paths = mm_gdbus_modem_voice_get_calls (MM_GDBUS_MODEM_VOICE (self->voice));
++  for (guint i = 0; paths && paths[i]; i++)
++    call_added_cb (self->voice, paths[i], self);
+ }
+ 
+ 
+@@ -1016,6 +979,7 @@ dispose (GObject *object)
+   g_cancellable_cancel (self->cancel);
+   g_clear_object (&self->cancel);
+ 
++  g_hash_table_remove_all (self->pending_calls);
+   remove_calls (self, NULL);
+   g_clear_object (&self->voice);
+   g_clear_object (&self->mm_obj);
+@@ -1035,6 +999,7 @@ finalize (GObject *object)
+ {
+   CallsMMOrigin *self = CALLS_MM_ORIGIN (object);
+ 
++  g_hash_table_unref (self->pending_calls);
+   g_hash_table_unref (self->calls);
+   g_free (self->name);
+   g_strfreev (self->emergency_numbers);
+@@ -1110,6 +1075,7 @@ static void
+ calls_mm_origin_init (CallsMMOrigin *self)
+ {
+   self->cancel = g_cancellable_new ();
++  self->pending_calls = g_hash_table_new (g_str_hash, g_str_equal);
+   self->calls = g_hash_table_new_full (g_str_hash, g_str_equal,
+                                        g_free, g_object_unref);
+ }

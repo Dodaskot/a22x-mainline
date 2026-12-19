@@ -1,0 +1,347 @@
+From df3b088eb2a88c0bf50629c2ed96f7125d83c11b Mon Sep 17 00:00:00 2001
+From: Dodaskot <Dodaskot@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 08:52:19 +0100
+Subject: [PATCH 05/12] ui: bind the USSD dialog to the origin that started the
+ session
+
+Description: Keep a reference to the exact CallsUssd origin selected when
+ a USSD session starts, so Reply/Cancel always reach the same SIM. A
+ request token drops replies from a closed or superseded dialog, Cancel
+ works before the first reply arrives, and failures show a generic
+ in-app notification instead of only logging.
+ .
+ Port to 51.1: applies unchanged.
+Author: Dodaskot <Dodaskot@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-15
+---
+ src/calls-main-window.c  | 143 ++++++++++++++++++++++++++++-----------
+ src/calls-new-call-box.c |  19 +++++-
+ src/calls-new-call-box.h |   8 +++
+ 3 files changed, 128 insertions(+), 42 deletions(-)
+
+diff --git a/src/calls-main-window.c b/src/calls-main-window.c
+index 9fc1d6a..6782c98 100644
+--- a/src/calls-main-window.c
++++ b/src/calls-main-window.c
+@@ -43,6 +43,11 @@
+ #include <glib-object.h>
+ 
+ 
++typedef struct {
++  GWeakRef      window;
++  GCancellable *cancel;
++} UssdRequest;
++
+ struct _CallsMainWindow {
+   AdwApplicationWindow    parent_instance;
+ 
+@@ -67,6 +72,9 @@ struct _CallsMainWindow {
+   GtkButton              *ussd_close_button;
+   GtkButton              *ussd_cancel_button;
+   GtkButton              *ussd_reply_button;
++  CallsUssd              *ussd_owner;
++  UssdRequest            *ussd_request;
++  gboolean                ussd_closing;
+ };
+ 
+ G_DEFINE_TYPE (CallsMainWindow, calls_main_window, ADW_TYPE_APPLICATION_WINDOW);
+@@ -130,6 +138,60 @@ static const GActionEntry window_entries[] =
+ };
+ 
+ 
++/* An asynchronous result from a closed dialog must never overwrite a new
++ * session, even when both requests use the same modem. */
++static UssdRequest *
++ussd_begin (CallsMainWindow *self)
++{
++  UssdRequest *request = g_new0 (UssdRequest, 1);
++
++  g_weak_ref_init (&request->window, self);
++  request->cancel = g_cancellable_new ();
++  self->ussd_request = request;
++
++  gtk_widget_set_visible (GTK_WIDGET (self->ussd_cancel_button), TRUE);
++  gtk_widget_set_visible (GTK_WIDGET (self->ussd_reply_button), FALSE);
++  gtk_widget_set_visible (GTK_WIDGET (self->ussd_entry), FALSE);
++  gtk_stack_set_visible_child (self->ussd_stack, GTK_WIDGET (self->ussd_spinner));
++  return request;
++}
++
++static CallsMainWindow *
++ussd_finish (UssdRequest *request)
++{
++  g_autoptr (CallsMainWindow) self = g_weak_ref_get (&request->window);
++  gboolean current = self && self->ussd_request == request;
++
++  if (current)
++    self->ussd_request = NULL;
++  g_weak_ref_clear (&request->window);
++  g_object_unref (request->cancel);
++  g_free (request);
++  return current ? g_steal_pointer (&self) : NULL;
++}
++
++static void
++ussd_cancel (CallsMainWindow *self)
++{
++  g_autoptr (CallsUssd) owner = g_steal_pointer (&self->ussd_owner);
++  UssdRequest *pending = g_steal_pointer (&self->ussd_request);
++
++  if (pending)
++    g_cancellable_cancel (pending->cancel);
++  if (owner && (pending ||
++                calls_ussd_get_state (owner) == CALLS_USSD_STATE_ACTIVE ||
++                calls_ussd_get_state (owner) == CALLS_USSD_STATE_USER_RESPONSE))
++    calls_ussd_cancel_async (owner, NULL, NULL, NULL);
++}
++
++static void
++ussd_failed (CallsMainWindow *self)
++{
++  self->ussd_closing = TRUE;
++  adw_dialog_close (self->ussd_dialog);
++  calls_in_app_notification_show (self->toast_overlay, _("USSD request failed"));
++}
++
+ static void
+ window_update_ussd_state (CallsMainWindow *self,
+                           CallsUssd       *ussd)
+@@ -139,6 +201,9 @@ window_update_ussd_state (CallsMainWindow *self,
+   g_assert (CALLS_IS_MAIN_WINDOW (self));
+   g_assert (CALLS_IS_USSD (ussd));
+ 
++  if (self->ussd_owner != ussd || self->ussd_request || self->ussd_closing)
++    return;
++
+   state = calls_ussd_get_state (ussd);
+ 
+   /* If state changed in an active USSD session, don't update */
+@@ -168,12 +233,11 @@ window_ussd_added_cb (CallsMainWindow *self,
+   g_assert (CALLS_IS_MAIN_WINDOW (self));
+   g_assert (CALLS_IS_USSD (ussd));
+ 
+-  if (!response || !*response)
++  if (!response || !*response || self->ussd_request ||
++      self->ussd_closing || self->ussd_owner != ussd)
+     return;
+ 
+-  gtk_label_set_label (self->ussd_label, response);
+-  g_object_set_data_full (G_OBJECT (self->ussd_dialog), "ussd",
+-                          g_object_ref (ussd), g_object_unref);
++  gtk_label_set_text (self->ussd_label, response);
+   window_update_ussd_state (self, ussd);
+ }
+ 
+@@ -181,13 +245,12 @@ window_ussd_added_cb (CallsMainWindow *self,
+ static void
+ ussd_dialog_closed_cb (CallsMainWindow *self)
+ {
+-  CallsUssd *ussd;
+-
+   g_assert (CALLS_IS_MAIN_WINDOW (self));
+ 
+-  ussd = g_object_get_data (G_OBJECT (self->ussd_dialog), "ussd");
+-  if (ussd)
+-    calls_ussd_cancel_async (ussd, NULL, NULL, NULL);
++  ussd_cancel (self);
++  self->ussd_closing = FALSE;
++  gtk_editable_set_text (GTK_EDITABLE (self->ussd_entry), "");
++  gtk_label_set_text (self->ussd_label, "");
+ }
+ 
+ 
+@@ -196,8 +259,8 @@ window_ussd_cancel_clicked_cb (CallsMainWindow *self)
+ {
+   g_assert (CALLS_IS_MAIN_WINDOW (self));
+ 
+-  ussd_dialog_closed_cb (self);
+-
++  self->ussd_closing = TRUE;
++  ussd_cancel (self);
+   adw_dialog_close (self->ussd_dialog);
+ }
+ 
+@@ -224,41 +287,40 @@ window_ussd_respond_cb (GObject      *object,
+ {
+   g_autoptr (GError) error = NULL;
+   g_autofree char *response = NULL;
+-  CallsMainWindow *self = user_data;
+-  CallsUssd *ussd;
++  g_autoptr (CallsMainWindow) self = ussd_finish (user_data);
++  CallsUssd *ussd = CALLS_USSD (object);
+ 
+-  ussd = g_object_get_data (G_OBJECT (self->ussd_dialog), "ussd");
+   response = calls_ussd_respond_finish (ussd, result, &error);
++  if (!self || self->ussd_owner != ussd)
++    return;
+ 
+   if (error) {
+-    adw_dialog_close (self->ussd_dialog);
+-    g_warning ("USSD Error: %s", error->message);
++    ussd_failed (self);
+     return;
+   }
+ 
+-  if (response && *response) {
+-    window_update_ussd_state (self, ussd);
+-    gtk_label_set_text (self->ussd_label, response);
+-  }
+-
++  gtk_label_set_text (self->ussd_label, response ? response : "");
+   gtk_stack_set_visible_child (self->ussd_stack, GTK_WIDGET (self->ussd_content));
++  window_update_ussd_state (self, ussd);
+ }
+ 
+ static void
+ window_ussd_reply_clicked_cb (CallsMainWindow *self)
+ {
+-  CallsUssd *ussd;
++  UssdRequest *request;
+   g_autofree char *response = NULL;
+ 
+   g_assert (CALLS_IS_MAIN_WINDOW (self));
+ 
+-  ussd = g_object_get_data (G_OBJECT (self->ussd_dialog), "ussd");
+-  g_assert (CALLS_IS_USSD (ussd));
++  if (self->ussd_request || self->ussd_closing || !self->ussd_owner ||
++      calls_ussd_get_state (self->ussd_owner) != CALLS_USSD_STATE_USER_RESPONSE)
++    return;
+ 
+   response = g_strdup (gtk_editable_get_text (GTK_EDITABLE (self->ussd_entry)));
+   gtk_editable_set_text (GTK_EDITABLE (self->ussd_entry), "");
+-  calls_ussd_respond_async (ussd, response, NULL,
+-                            window_ussd_respond_cb, self);
++  request = ussd_begin (self);
++  calls_ussd_respond_async (self->ussd_owner, response, request->cancel,
++                            window_ussd_respond_cb, request);
+ }
+ 
+ static void
+@@ -268,23 +330,20 @@ main_window_ussd_send_cb (GObject      *object,
+ {
+   g_autoptr (GError) error = NULL;
+   g_autofree char *response = NULL;
+-  CallsMainWindow *self = user_data;
+-  CallsUssd *ussd;
++  g_autoptr (CallsMainWindow) self = ussd_finish (user_data);
+ 
+-  response = calls_new_call_box_send_ussd_finish (self->new_call, result, &error);
+-  ussd = g_task_get_task_data (G_TASK (result));
++  response = calls_new_call_box_send_ussd_finish (CALLS_NEW_CALL_BOX (object), result, &error);
++  if (!self)
++    return;
+ 
+   if (error) {
+-    adw_dialog_close (self->ussd_dialog);
+-    g_warning ("USSD Error: %s", error->message);
++    ussd_failed (self);
+     return;
+   }
+ 
+-  g_object_set_data_full (G_OBJECT (self->ussd_dialog), "ussd",
+-                          g_object_ref (ussd), g_object_unref);
+-  window_update_ussd_state (self, ussd);
+-  gtk_label_set_text (self->ussd_label, response);
++  gtk_label_set_text (self->ussd_label, response ? response : "");
+   gtk_stack_set_visible_child (self->ussd_stack, GTK_WIDGET (self->ussd_content));
++  window_update_ussd_state (self, self->ussd_owner);
+ }
+ 
+ static void
+@@ -410,6 +469,7 @@ dispose (GObject *object)
+ {
+   CallsMainWindow *self = CALLS_MAIN_WINDOW (object);
+ 
++  ussd_cancel (self);
+   g_clear_object (&self->record_store);
+   if (self->account_overview) {
+     gtk_window_destroy (GTK_WINDOW (self->account_overview));
+@@ -493,13 +553,14 @@ calls_main_window_dial (CallsMainWindow *self,
+                         const gchar     *target)
+ {
+   if (calls_number_is_ussd (target)) {
+-    gtk_widget_set_visible (GTK_WIDGET (self->ussd_cancel_button), FALSE);
+-    gtk_widget_set_visible (GTK_WIDGET (self->ussd_reply_button), FALSE);
+-    gtk_stack_set_visible_child (self->ussd_stack, GTK_WIDGET (self->ussd_spinner));
++    UssdRequest *request;
+ 
+-    calls_new_call_box_send_ussd_async (self->new_call, target, NULL,
+-                                        main_window_ussd_send_cb, self);
++    if (self->ussd_request || self->ussd_owner || self->ussd_closing)
++      return;
+ 
++    request = ussd_begin (self);
++    calls_new_call_box_start_ussd_async (self->new_call, target, &self->ussd_owner,
++                                        request->cancel, main_window_ussd_send_cb, request);
+     adw_dialog_present (self->ussd_dialog, GTK_WIDGET (self));
+   } else {
+     calls_new_call_box_dial (self->new_call, target);
+diff --git a/src/calls-new-call-box.c b/src/calls-new-call-box.c
+index d6d3c64..6829302 100644
+--- a/src/calls-new-call-box.c
++++ b/src/calls-new-call-box.c
+@@ -429,11 +429,25 @@ calls_new_call_box_send_ussd_async (CallsNewCallBox    *self,
+                                     GCancellable       *cancellable,
+                                     GAsyncReadyCallback callback,
+                                     gpointer            user_data)
++{
++  g_autoptr (CallsUssd) owner = NULL;
++
++  calls_new_call_box_start_ussd_async (self, target, &owner, cancellable, callback, user_data);
++}
++
++void
++calls_new_call_box_start_ussd_async (CallsNewCallBox    *self,
++                                    const char         *target,
++                                    CallsUssd         **owner,
++                                    GCancellable       *cancellable,
++                                    GAsyncReadyCallback callback,
++                                    gpointer            user_data)
+ {
+   g_autoptr (CallsOrigin) origin = NULL;
+   g_autoptr (GTask) task = NULL;
+ 
+   g_return_if_fail (CALLS_IS_NEW_CALL_BOX (self));
++  g_return_if_fail (owner && !*owner);
+   g_return_if_fail (!cancellable || G_IS_CANCELLABLE (cancellable));
+   g_return_if_fail (target && *target);
+ 
+@@ -453,7 +467,10 @@ calls_new_call_box_send_ussd_async (CallsNewCallBox    *self,
+     return;
+   }
+ 
+-  calls_ussd_initiate_async (CALLS_USSD (origin), target, cancellable,
++  /* The first Cancel can arrive before initiate_finish(). Retain the
++   * exact origin selected for this command instead of looking it up later. */
++  *owner = g_object_ref (CALLS_USSD (origin));
++  calls_ussd_initiate_async (*owner, target, cancellable,
+                              ussd_send_cb, g_steal_pointer (&task));
+ }
+ 
+diff --git a/src/calls-new-call-box.h b/src/calls-new-call-box.h
+index 13734bb..3ef7f8e 100644
+--- a/src/calls-new-call-box.h
++++ b/src/calls-new-call-box.h
+@@ -26,6 +26,7 @@
+ 
+ #include <adwaita.h>
+ #include <gtk/gtk.h>
++#include "calls-ussd.h"
+ 
+ G_BEGIN_DECLS
+ 
+@@ -41,6 +42,13 @@ void             calls_new_call_box_send_ussd_async  (CallsNewCallBox    *self,
+                                                       GCancellable       *cancellable,
+                                                       GAsyncReadyCallback callback,
+                                                       gpointer            user_data);
++G_GNUC_INTERNAL
++void             calls_new_call_box_start_ussd_async (CallsNewCallBox    *self,
++                                                      const char         *target,
++                                                      CallsUssd         **owner,
++                                                      GCancellable       *cancellable,
++                                                      GAsyncReadyCallback callback,
++                                                      gpointer            user_data);
+ char            *calls_new_call_box_send_ussd_finish (CallsNewCallBox *self,
+                                                       GAsyncResult    *result,
+                                                       GError         **error);

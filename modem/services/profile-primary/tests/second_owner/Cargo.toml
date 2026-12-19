@@ -1,0 +1,14 @@
+[package]
+name = "a22x-secondary-owner-comparison"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[lib]
+path = "pair.rs"
+
+[dev-dependencies]
+a22x-profile-primary = { path = "../.." }
+a22x-profile-service = { path = "../../../profile-service" }
+a22x-radio-core = { path = "../../../radio-core" }

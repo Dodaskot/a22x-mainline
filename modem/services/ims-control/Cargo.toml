@@ -1,0 +1,23 @@
+[package]
+name = "a22x-ims-control"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+exclude = ["/tests/**"]
+description = "Typed MM side of IMS control receipts and same-line CS authorization"
+
+[dependencies]
+a22x-ims-service = { path = "../ims-service", default-features = false }
+a22x-telephony = { path = "../native", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true
+
+[dev-dependencies]
+a22x-ims-dispatch = { path = "../ims-dispatch", default-features = false }
+libc = "=0.2.191"

@@ -1,0 +1,20 @@
+[package]
+name = "a22x-ims-reg-event"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Per-binding IMS registration event subscription state machine"
+exclude = ["tests", "examples"]
+
+[dependencies]
+a22x-telephony = { path = "../native", default-features = false }
+a22x-ims-core = { path = "../ims-core", default-features = false }
+ims-reginfo = { path = "../ims-reginfo", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

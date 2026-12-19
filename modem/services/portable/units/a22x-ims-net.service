@@ -1,0 +1,14 @@
+[Unit]
+Description=A22x IMS network interface
+Requires=a22x-uapi.service
+After=a22x-uapi.service
+Before=a22x-modemd.service
+
+[Service]
+Environment=A22X_RUNTIME=/run/a22x-selected
+ExecStart=/bin/sh /run/a22x-selected/lib/a22x-volte/a22x-ims-net.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

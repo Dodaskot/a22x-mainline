@@ -1,0 +1,23 @@
+[package]
+name = "a22x-ims-group-driver"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+exclude = ["/tests/**"]
+description = "Bound IMS call group handoff and strict media plan adapter"
+
+[dependencies]
+a22x-ims-adapters = { path = "../ims-worker/adapters", default-features = false }
+
+[dev-dependencies]
+a22x-ims-multi = { path = "../ims-multi", default-features = false }
+a22x-telephony = { path = "../native", default-features = false }
+ims-call-out = { path = "../ims-call-out", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

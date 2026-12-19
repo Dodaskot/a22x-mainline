@@ -1,0 +1,25 @@
+[package]
+name = "a22x-launch-snapshot-native"
+version = "0.1.0"
+license = "GPL-2.0-or-later"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Bounded read-only descriptor capture for native R1 MM launch"
+
+[dependencies]
+a22x-mm-launch-native = { path = "../mm-launch-native" }
+a22x-admission-native = { path = "../admission-native", default-features = false }
+a22x-release-pins = { path = "../release-pins" }
+libc = "=0.2.191"
+
+[dev-dependencies]
+# The independent selector is an oracle for synthetic fixtures only.
+a22x-selector = { path = "../selector-native", default-features = false, features = ["native-r"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

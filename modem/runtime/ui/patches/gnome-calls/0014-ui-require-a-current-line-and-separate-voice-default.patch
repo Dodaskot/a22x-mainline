@@ -1,0 +1,499 @@
+Description: Bind dialing and USSD to a current line selected by the user.
+ Keep a voice-only preference and reject stale callbacks or queued dials.
+Forwarded: no
+Last-Update: 2026-12-15
+
+--- a/data/org.gnome.Calls.gschema.xml
++++ b/data/org.gnome.Calls.gschema.xml
+@@ -6,6 +6,17 @@
+       <default>true</default>
+       <summary>Whether calls should automatically use the default origin</summary>
+       <description>Whether calls should automatically use the default origin</description>
++    </key>
++
++    <key name="preferred-voice-line" type="s">
++      <default>''</default>
++      <summary>Preferred line for voice calls</summary>
++      <description>Local digest of the selected subscription. Empty asks for a choice when several lines are available.</description>
++    </key>
++
++    <key name="voice-line-salt" type="s">
++      <default>''</default>
++      <summary>Local salt for the voice subscription preference</summary>
+     </key>
+
+     <key name="country-code" type="s">
+--- a/src/calls-manager.c
++++ b/src/calls-manager.c
+@@ -178,16 +178,19 @@
+   g_variant_get (parameter, "(ss)", &target, &origin_id);
+   origin = calls_manager_get_origin_by_id (self, origin_id);
+
+-  if (origin) {
++  if (origin && calls_origin_is_available (origin)) {
+     calls_origin_dial (origin, target);
+     return;
+   }
+
+-  if (origin_id && *origin_id)
+-    g_debug ("Origin ID '%s' given, but was not found for call to '%s'",
+-             origin_id, target);
+-
+-  /* fall back to the default action if we could not determine origin to place call from */
++  if (origin_id && *origin_id) {
++    calls_message_source_emit_message (CALLS_MESSAGE_SOURCE (self),
++                                      _("The selected line is unavailable. Choose a line again."),
++                                      GTK_MESSAGE_WARNING);
++    return;
++  }
++
++  /* Only an action without an explicit origin may consult the dialer. */
+   application = g_application_get_default ();
+   if (!application) {
+     g_warning ("Could not get default application, cannot activate action '%s'",
+--- a/src/calls-new-call-box.c
++++ b/src/calls-new-call-box.c
+@@ -27,6 +27,7 @@
+ #include "calls-account.h"
+ #include "calls-main-window.h"
+ #include "calls-manager.h"
++#include "calls-message-source.h"
+ #include "calls-new-call-box.h"
+ #include "calls-settings.h"
+ #include "calls-ussd.h"
+@@ -55,7 +56,14 @@
+   AdwActionRow *result;
+   GtkButton    *dial_result;
+
+-  GList        *dial_queue;
++  AdwSwitchRow *voice_default;
++  GSettings    *preferences;
++  GPtrArray    *choices;
++  CallsOrigin  *selected;
++  CallsOrigin  *session_default;
++  gboolean      rebuilding;
++  gboolean      explicit_choice;
++  gboolean      needs_choice;
+
+   gboolean      numeric_input_only;
+ };
+@@ -63,86 +71,36 @@
+ G_DEFINE_TYPE (CallsNewCallBox, calls_new_call_box, ADW_TYPE_BIN);
+
+
+-/* Returns: (transfer none) (nullable) */
+-static CallsOrigin *
+-get_selected_origin (CallsNewCallBox *self)
+-{
+-  g_autoptr (CallsOrigin) origin = NULL;
+-  GListModel *model = adw_combo_row_get_model (self->origin_list);
+-  gint index = -1;
+-
+-  if (model)
+-    index = adw_combo_row_get_selected (self->origin_list);
+-
+-  if (model && index >= 0)
+-    origin = g_list_model_get_item (model, index);
+-
+-  return origin;
+-}
+-
+-
+-static gboolean
+-origin_is_usable (CallsOrigin *origin)
+-{
+-  return !CALLS_IS_ACCOUNT (origin) ||
+-    calls_account_get_state (CALLS_ACCOUNT (origin)) == CALLS_ACCOUNT_STATE_ONLINE;
+-}
+-
+-
+-/* Returns: (transfer full) (nullable): the origin to use for @target */
++/* Rebuild a snapshot before replacing the dropdown. AdwComboRow may
++ * automatically select item zero while handling a live items-changed.
++ * That must never turn into a user choice. */
+ static CallsOrigin *
+ get_origin (CallsNewCallBox *self,
+             const char      *target)
+ {
+   CallsManager *manager = calls_manager_get_default ();
+-  CallsSettings *settings = calls_manager_get_settings (manager);
+-  CallsOrigin *selected = get_selected_origin (self);
+-  GListModel *model;
+-  guint n_items;
+-
+-  model = calls_manager_get_suitable_origins (manager, target);
+-
+-  /* With several lines (e.g. two SIMs) the selector is shown, and an
+-   * explicit choice there wins over the automatic default whenever the
+-   * selected origin can handle @target. */
+-  if (selected && model && calls_find_in_model (model, selected, NULL) &&
+-      origin_is_usable (selected)) {
+-    g_autofree char *origin_name = calls_origin_get_name (selected);
+-
+-    g_debug ("Using selected origin '%s' for call to '%s'", origin_name, target);
+-    return g_object_ref (selected);
+-  }
+-
+-  if (!calls_settings_get_use_default_origins (settings))
+-    return selected ? g_object_ref (selected) : NULL;
+-
+-  n_items = model ? g_list_model_get_n_items (model) : 0;
+-  for (guint i = 0; i < n_items; i++) {
+-    g_autoptr (CallsOrigin) origin = g_list_model_get_item (model, i);
+-    g_autofree char *origin_name = NULL;
+-
+-    if (!origin_is_usable (origin))
+-      continue;
+-
+-    origin_name = calls_origin_get_name (origin);
+-    g_debug ("Using origin '%s' for call to '%s'",
+-             origin_name, target);
+-
+-    return g_steal_pointer (&origin);
+-  }
+-
+-  return NULL;
++  GListModel *model = calls_manager_get_suitable_origins (manager, target);
++  CallsOrigin *selected = self->selected;
++
++  if (self->rebuilding || self->needs_choice || !selected || !model ||
++      !calls_find_in_model (model, selected, NULL) ||
++      !calls_origin_is_available (selected))
++    return NULL;
++
++  if (CALLS_IS_ACCOUNT (selected) &&
++      calls_account_get_state (CALLS_ACCOUNT (selected)) != CALLS_ACCOUNT_STATE_ONLINE)
++    return NULL;
++  return g_object_ref (selected);
+ }
+
+
+ static void
+ address_activate_cb (CallsNewCallBox *self)
+ {
+-  CallsOrigin *origin = get_selected_origin (self);
+   const char *address = gtk_editable_get_text (GTK_EDITABLE (self->address_entry));
+
+-  if (origin && !STR_IS_NULL_OR_EMPTY (address))
+-    calls_origin_dial (origin, address);
++  if (!STR_IS_NULL_OR_EMPTY (address))
++    calls_new_call_box_dial (self, address);
+ }
+
+
+@@ -170,16 +128,77 @@
+ }
+
+
++static void origin_count_changed_cb (CallsNewCallBox *self);
++
++
++/* Keep the selection model alive until AdwComboRow has finished emitting
++ * notify::selected. Replacing it inside that handler is unsafe. */
++static void
++sync_voice_default (CallsNewCallBox *self)
++{
++  g_autofree char *salt = g_settings_get_string (self->preferences, "voice-line-salt");
++  g_autofree char *preferred = g_settings_get_string (self->preferences, "preferred-voice-line");
++  g_autofree char *key = NULL;
++  gboolean active = FALSE;
++
++  if (self->selected) {
++    key = calls_origin_dup_voice_key (self->selected, *salt ? salt : "probe");
++    active = *preferred ? g_strcmp0 (preferred, key) == 0 : self->selected == self->session_default;
++  }
++  adw_switch_row_set_active (self->voice_default, active);
++  adw_action_row_set_subtitle (ADW_ACTION_ROW (self->voice_default),
++                               key ? NULL : _("For this session only"));
++  gtk_widget_set_sensitive (GTK_WIDGET (self->voice_default), self->selected != NULL);
++  set_numeric (self, !self->selected || calls_origin_supports_protocol (self->selected, "tel"));
++}
++
++
+ static void
+ notify_selected_index_cb (CallsNewCallBox *self)
+ {
+-  CallsOrigin *origin = get_selected_origin (self);
+-  gboolean numeric_input = TRUE;
+-
+-  if (origin)
+-    numeric_input = calls_origin_supports_protocol (origin, "tel");
+-
+-  set_numeric (self, numeric_input);
++  guint index;
++  CallsOrigin *origin = NULL;
++
++  if (self->rebuilding || !self->choices)
++    return;
++  index = adw_combo_row_get_selected (self->origin_list);
++  if (index > 0 && index <= self->choices->len)
++    origin = self->choices->pdata[index - 1];
++
++  if (origin == self->selected)
++    return;
++  g_set_object (&self->selected, origin);
++  self->explicit_choice = origin != NULL;
++  self->needs_choice = origin == NULL;
++  self->rebuilding = TRUE;
++  sync_voice_default (self);
++  self->rebuilding = FALSE;
++}
++
++
++static void
++voice_default_changed_cb (CallsNewCallBox *self)
++{
++  g_autofree char *salt = NULL;
++  g_autofree char *key = NULL;
++
++  if (self->rebuilding || !self->selected)
++    return;
++
++  if (adw_switch_row_get_active (self->voice_default)) {
++    salt = g_settings_get_string (self->preferences, "voice-line-salt");
++    if (!*salt) {
++      g_free (salt);
++      salt = g_uuid_string_random ();
++      g_settings_set_string (self->preferences, "voice-line-salt", salt);
++    }
++    key = calls_origin_dup_voice_key (self->selected, salt);
++    g_set_object (&self->session_default, self->selected);
++  } else {
++    g_clear_object (&self->session_default);
++  }
++  g_settings_set_string (self->preferences, "preferred-voice-line", key ?: "");
++  origin_count_changed_cb (self);
+ }
+
+
+@@ -231,77 +250,87 @@
+ static void
+ dial_result_clicked_cb (CallsNewCallBox *self)
+ {
+-  CallsOrigin *origin = get_selected_origin (self);
+-  const char *address = gtk_editable_get_text (GTK_EDITABLE (self->address_entry));
+-
+-  if (origin && address && *address != '\0')
+-    calls_origin_dial (origin, address);
+-  else
+-    g_warning ("No suitable origin found. How was this even clicked?");
+-}
+-
+-
+-static void
+-dial_queued_cb (gchar           *target,
+-                CallsNewCallBox *self)
+-{
+-  g_autoptr (CallsOrigin) origin = NULL;
+-
+-  g_debug ("Try dialing queued target `%s'", target);
+-
+-  origin = get_origin (self,
+-                       target);
+-  if (origin) {
+-    calls_origin_dial (origin, target);
+-    self->dial_queue = g_list_remove (self->dial_queue, target);
+-    g_free (target);
+-  } else {
+-    g_debug ("No suitable origin found");
+-  }
+-}
+-
+-
+-static void
+-clear_dial_queue (CallsNewCallBox *self)
+-{
+-  g_list_free_full (self->dial_queue, g_free);
+-  self->dial_queue = NULL;
+-}
+-
+-
+-static void
+-dial_queued (CallsNewCallBox *self)
+-{
+-  if (!self->dial_queue)
+-    return;
+-
+-  g_debug ("Try dialing %u queued targets",
+-           g_list_length (self->dial_queue));
+-
+-  g_list_foreach (self->dial_queue,
+-                  (GFunc) dial_queued_cb,
+-                  self);
++  address_activate_cb (self);
++}
++
++
++static void
++clear_choices (CallsNewCallBox *self)
++{
++  if (!self->choices)
++    return;
++  for (guint i = 0; i < self->choices->len; i++)
++    g_signal_handlers_disconnect_by_func (self->choices->pdata[i],
++                                          origin_count_changed_cb, self);
++  g_clear_pointer (&self->choices, g_ptr_array_unref);
+ }
+
+
+ static void
+ origin_count_changed_cb (CallsNewCallBox *self)
+ {
+-  GListModel *origins;
+-  guint n_items = 0;
+-
+-  g_assert (CALLS_IS_NEW_CALL_BOX (self));
+-
+-  origins = calls_manager_get_origins (calls_manager_get_default ());
+-  n_items = g_list_model_get_n_items (origins);
+-
+-  gtk_widget_set_visible (GTK_WIDGET (self->origin_list_box), n_items > 1);
+-  gtk_widget_set_sensitive (GTK_WIDGET (self->dialpad), n_items > 0);
+-
+-  if (n_items)
+-    dial_queued (self);
+-
+-  notify_selected_index_cb (self);
++  CallsManager *manager = calls_manager_get_default ();
++  GListModel *origins = calls_manager_get_origins (manager);
++  guint count = g_list_model_get_n_items (origins);
++  g_autoptr (GtkStringList) names = gtk_string_list_new (NULL);
++  g_autofree char *salt = NULL;
++  g_autofree char *key = NULL;
++  guint preferred = 0, matches = 0, index = 0;
++  gboolean use_default;
++
++  if (self->rebuilding || !self->preferences)
++    return;
++  self->rebuilding = TRUE;
++
++  clear_choices (self);
++  self->choices = g_ptr_array_new_with_free_func (g_object_unref);
++  salt = g_settings_get_string (self->preferences, "voice-line-salt");
++  key = g_settings_get_string (self->preferences, "preferred-voice-line");
++  use_default = calls_settings_get_use_default_origins (calls_manager_get_settings (manager));
++
++  gtk_string_list_append (names, _("Choose a line"));
++  for (guint i = 0; i < count; i++) {
++    CallsOrigin *origin = g_list_model_get_item (origins, i);
++    g_autofree char *name = calls_origin_get_name (origin);
++    g_autofree char *candidate = calls_origin_dup_voice_key (origin, salt);
++
++    g_ptr_array_add (self->choices, origin);
++    gtk_string_list_append (names, name ?: _("Line"));
++    g_signal_connect_object (origin, "notify::name",
++                             G_CALLBACK (origin_count_changed_cb), self, G_CONNECT_SWAPPED);
++    if (origin == self->selected)
++      index = i + 1;
++    if ((*key && g_strcmp0 (key, candidate) == 0) ||
++        (!*key && origin == self->session_default)) {
++      preferred = i + 1;
++      matches++;
++    }
++  }
++
++  if (self->selected && !index) {
++    self->needs_choice = TRUE;
++    self->explicit_choice = FALSE;
++  }
++  if (self->session_default && !calls_find_in_model (origins, self->session_default, NULL))
++    g_clear_object (&self->session_default);
++
++  if (!self->explicit_choice && !self->needs_choice) {
++    if (use_default && matches == 1)
++      index = preferred;
++    else if (count == 1 && (!*key || !use_default))
++      index = 1;
++    else
++      index = 0;
++  }
++  g_set_object (&self->selected, (index ? self->choices->pdata[index - 1] : NULL));
++
++  adw_combo_row_set_model (self->origin_list, G_LIST_MODEL (names));
++  adw_combo_row_set_selected (self->origin_list, index);
++  sync_voice_default (self);
++  gtk_widget_set_visible (GTK_WIDGET (self->origin_list_box),
++                          count > 1 || (count && (!index || self->explicit_choice || *key)));
++  gtk_widget_set_sensitive (GTK_WIDGET (self->dialpad), count > 0);
++  self->rebuilding = FALSE;
+ }
+
+
+@@ -335,15 +364,11 @@
+ calls_new_call_box_init (CallsNewCallBox *self)
+ {
+   GListModel *origins;
+-  GtkExpression *get_origin_name;
+
+   gtk_widget_init_template (GTK_WIDGET (self));
+
+   origins = calls_manager_get_origins (calls_manager_get_default ());
+-  adw_combo_row_set_model (self->origin_list, origins);
+-  get_origin_name = gtk_property_expression_new (CALLS_TYPE_ORIGIN,
+-                                                 NULL, "name");
+-  adw_combo_row_set_expression(self->origin_list, get_origin_name);
++  self->preferences = g_settings_new ("org.gnome.Calls");
+
+   g_signal_connect_object (origins,
+                            "items-changed",
+@@ -366,7 +391,11 @@
+
+   GtkWidget *child = self->child;
+
+-  clear_dial_queue (self);
++  self->rebuilding = TRUE;
++  clear_choices (self);
++  g_clear_object (&self->preferences);
++  g_clear_object (&self->selected);
++  g_clear_object (&self->session_default);
+
+   g_clear_pointer (&child, gtk_widget_unparent);
+
+@@ -387,6 +416,7 @@
+   gtk_widget_class_bind_template_child (widget_class, CallsNewCallBox, child);
+   gtk_widget_class_bind_template_child (widget_class, CallsNewCallBox, origin_list_box);
+   gtk_widget_class_bind_template_child (widget_class, CallsNewCallBox, origin_list);
++  gtk_widget_class_bind_template_child (widget_class, CallsNewCallBox, voice_default);
+   gtk_widget_class_bind_template_child (widget_class, CallsNewCallBox, dialpad);
+   gtk_widget_class_bind_template_child (widget_class, CallsNewCallBox, address_entry);
+   gtk_widget_class_bind_template_callback (widget_class, address_activate_cb);
+@@ -395,6 +425,7 @@
+   gtk_widget_class_bind_template_callback (widget_class, dialpad_dialed_cb);
+   gtk_widget_class_bind_template_callback (widget_class, dial_result_clicked_cb);
+   gtk_widget_class_bind_template_callback (widget_class, notify_selected_index_cb);
++  gtk_widget_class_bind_template_callback (widget_class, voice_default_changed_cb);
+
+   props[PROP_NUMERIC_INPUT_ONLY] =
+     g_param_spec_boolean ("numeric-input-only",
+@@ -426,10 +457,9 @@
+
+   origin = get_origin (self, target);
+   if (!origin) {
+-    // Queue for dialing when an origin appears
+-    g_debug ("Can't submit call with no origin, queuing for later");
+-    self->dial_queue = g_list_append (self->dial_queue,
+-                                      g_strdup (target));
++    /* Never retain a dial request across discovery, PIN, or service loss. */
++    calls_message_source_emit_message (CALLS_MESSAGE_SOURCE (calls_manager_get_default ()),
++                                      _("Choose an available line to call."), GTK_MESSAGE_WARNING);
+     return;
+   }
+
+--- a/src/ui/new-call-box.ui
++++ b/src/ui/new-call-box.ui
+@@ -24,7 +24,15 @@
+                         <property name="halign">center</property>
+                         <child>
+                           <object class="AdwComboRow" id="origin_list">
++                            <property name="title" translatable="yes">Calling line</property>
++                            <property name="use-subtitle">True</property>
+                             <signal name="notify::selected" handler="notify_selected_index_cb" swapped="yes"/>
++                          </object>
++                        </child>
++                        <child>
++                          <object class="AdwSwitchRow" id="voice_default">
++                            <property name="title" translatable="yes">Use for calls by default</property>
++                            <signal name="notify::active" handler="voice_default_changed_cb" swapped="yes"/>
+                           </object>
+                         </child>
+                       </object>

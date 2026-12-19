@@ -1,0 +1,22 @@
+[package]
+name = "a22x-ims-client"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Typed, generation-bound ModemManager client of the private A22x IMS process"
+exclude = ["tests"]
+
+[dependencies]
+a22x-telephony = { path = "../native", default-features = false }
+a22x-ims-worker = { path = "../ims-worker", default-features = false }
+a22x-ims-ussi = { path = "../ims-ussi", default-features = false }
+a22x-ussd-core = { path = "../ussd-core", default-features = false }
+libc = "=0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

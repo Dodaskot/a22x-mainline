@@ -1,0 +1,16 @@
+[package]
+name = "a22x-sms-voice-tests"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Synthetic D18 paired CALLS and SMS handoff over one Backend"
+
+[[test]]
+name = "paired"
+path = "paired.rs"
+
+[dev-dependencies]
+a22x-sms-service = { path = "../.." }
+a22x-telephony = { path = "../../../native", default-features = false }
+a22x-voice-service = { path = "../../../voice-service", default-features = false }

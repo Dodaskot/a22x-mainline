@@ -1,0 +1,44 @@
+Description: Build wlls with Linux 6.12 headers
+ Like phoc's test-toplevel-pidfd, consult our own fdinfo for the supplied
+ pidfd if the kernel headers do not yet define PIDFD_GET_INFO. Fail closed
+ on a missing or invalid PID. Initialize the ioctl mask on newer headers.
+Forwarded: no
+
+--- a/examples/wlls.c
++++ b/examples/wlls.c
+@@ -56,8 +56,8 @@
+ static pid_t
+ pidfd_get_pid (int32_t pidfd)
+ {
+-#if __linux__
+-  struct pidfd_info info;
++#if defined (__linux__) && defined (PIDFD_GET_INFO)
++  struct pidfd_info info = { 0 };
+
+   if (ioctl (pidfd, PIDFD_GET_INFO, &info) < 0) {
+     g_warning ("Failed to get pid from pidfd: %d", pidfd);
+@@ -65,6 +65,24 @@
+   }
+
+   return info.pid;
++#elif defined (__linux__)
++  /* Same source as tests/test-toplevel-pidfd.c on older Linux headers. */
++  g_autofree char *path = g_strdup_printf ("/proc/self/fdinfo/%d", pidfd);
++  g_autofree char *contents = NULL;
++  g_auto (GStrv) lines = NULL;
++  guint64 pid;
++
++  if (!g_file_get_contents (path, &contents, NULL, NULL))
++    return -1;
++
++  lines = g_strsplit (contents, "\n", -1);
++  for (guint i = 0; lines[i]; i++) {
++    if (g_str_has_prefix (lines[i], "Pid:") &&
++        g_ascii_string_to_unsigned (g_strstrip (lines[i] + 4), 10, 1, G_MAXINT, &pid, NULL))
++      return (pid_t) pid;
++  }
++
++  return -1;
+ #else
+   return -1;
+ #endif

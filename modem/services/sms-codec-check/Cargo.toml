@@ -1,0 +1,22 @@
+[package]
+name = "a22x-sms-codec-check"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "D18 SMS helper adapters and offline differential checks"
+
+[dependencies]
+a22x-telephony = { path = "../native", default-features = false }
+a22x-gsm-codec = { path = "../gsm-codec" }
+a22x-inbox-core = { path = "../inbox-core" }
+
+[dev-dependencies]
+a22x-sms-core = { path = "../sms-core" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

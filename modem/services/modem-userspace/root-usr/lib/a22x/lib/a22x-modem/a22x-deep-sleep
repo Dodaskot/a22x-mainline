@@ -1,0 +1,56 @@
+#!/bin/sh
+# Deep sleep of the A22x.
+# In ordinary s2idle the CPUs are off but the SoC keeps running. Its firmware can put the whole SoC to sleep (26 MHz
+# crystal off); the kernel's mt6833-lpm driver leaves that off until it is prepared. The steps and their order are those
+# of the October 2026 measurements (11.3 mA with the modem off).
+#   boot    once after a start: prepare the firmware (it stays prepared until the next start)
+#   on      right before a sleep      off     right after it      status
+# When a step is refused everything is put back, and the phone sleeps in the ordinary way.
+L=/sys/devices/platform/c55fce0.power-controller
+USB=/sys/devices/platform/11200000.usb/musb-hdrc.2.auto/power/wakeup
+FWOWN=/sys/module/wlan_6833_axi/parameters/suspend_fw_own
+get(){ cat "$L/$1" 2>/dev/null; }
+put(){ { echo "$2" > "$L/$1"; } 2>/dev/null || { echo "a22x-deep-sleep: $1=$2 refused" >&2; return 1; }; }
+ready(){ get status | grep -qx ready=1; }
+
+boot(){
+	ready && return 0
+	# the firmware is prepared while the CPUs run at fixed clocks
+	old=
+	for p in /sys/devices/system/cpu/cpufreq/policy*; do
+		old="$old $p=$(cat "$p/scaling_governor")"; echo powersave > "$p/scaling_governor"
+	done
+	sleep 1
+	put initialize 1 && put wake_irqs 1 && put resources 1 && put fixed_voltage 1 && put prepare 0x6360
+	rc=$?
+	for x in $old; do echo "${x#*=}" > "${x%%=*}/scaling_governor"; done
+	[ $rc = 0 ] && ready || return 1
+	# clocks that nothing on this board uses; their registers are reachable while the screen is on
+	put boot_peripherals_gated 1
+	return 0
+}
+
+off(){
+	put s2idle_enabled 0; put ufs_source_sleep_gate 0; put boot_ufs_gated 0; put power_policy 0
+	[ -e "$USB" ] && echo enabled > "$USB"
+	[ -e "$FWOWN" ] && echo N > "$FWOWN"
+	return 0
+}
+
+on(){
+	ready || return 1
+	put s2idle_enabled 0; put ufs_source_sleep_gate 0; put boot_ufs_gated 0
+	{ [ "$(get boot_peripherals_gated)" = 1 ] || put boot_peripherals_gated 1; } &&
+	put ufs_request_cleanup 1 && put boot_ufs_gated 1 && put ufs_source_sleep_gate 1 &&
+	put power_policy 15 && put s2idle_enabled 1 || { off; return 1; }
+	# without a computer on the cable the USB controller need not wake the phone; with wakeup on, its clocks stay on
+	if [ -n "$A22X_USB_OFF" ] || ! grep -qx configured /sys/class/udc/*/state; then echo disabled > "$USB"; fi
+	[ "$(cat /sys/class/net/wlan0/operstate 2>/dev/null)" = up ] && [ -e "$FWOWN" ] && echo Y > "$FWOWN"
+	return 0
+}
+
+case "$1" in
+boot|on|off) "$1" ;;
+status) for f in status s2idle_enabled boot_peripherals_gated boot_ufs_gated ufs_request_cleanup ufs_source_sleep_gate power_policy; do printf '%s: ' "$f"; get $f | tr '\n' ' '; echo; done ;;
+*) echo "usage: a22x-deep-sleep boot|on|off|status" >&2; exit 2 ;;
+esac

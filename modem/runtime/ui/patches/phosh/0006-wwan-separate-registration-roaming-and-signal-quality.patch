@@ -1,0 +1,398 @@
+Description: Use the same cached state for each line. Keep roaming and
+ registration visible when no current signal measurement exists.
+ Treat an invalidated SIM property as absent.
+Forwarded: no
+Last-Update: 2026-12-15
+
+--- a/src/wwan/phosh-wwan-mm.c
++++ b/src/wwan/phosh-wwan-mm.c
+@@ -87,7 +87,12 @@
+   g_return_if_fail (self);
+   g_return_if_fail (self->modem);
+
+-  self->signal_quality = mm_modem_get_signal_quality (self->modem, NULL);
++  {
++    gboolean recent = FALSE;
++    guint quality = mm_modem_get_signal_quality (self->modem, &recent);
++
++    self->signal_quality = (recent && quality <= 100) ? quality : 0;
++  }
+   g_object_notify_by_pspec (G_OBJECT (self), props[PROP_SIGNAL_QUALITY]);
+ }
+
+@@ -165,9 +170,9 @@
+   unlock_required = mm_modem_get_unlock_required (self->modem);
+   /* Whether the sim card is currently locked */
+   state = mm_modem_get_state (self->modem);
+-  self->unlocked = !!(unlock_required == MM_MODEM_LOCK_NONE ||
+-                      (state != MM_MODEM_STATE_LOCKED &&
+-                       state != MM_MODEM_STATE_FAILED));
++  self->unlocked = state != MM_MODEM_STATE_LOCKED && state != MM_MODEM_STATE_FAILED &&
++                   (unlock_required == MM_MODEM_LOCK_NONE ||
++                    (unlock_required == MM_MODEM_LOCK_UNKNOWN && state >= MM_MODEM_STATE_ENABLED));
+   g_debug ("SIM is %slocked: (%d %d)", self->unlocked ? "un" : "", state, unlock_required);
+   g_object_notify_by_pspec (G_OBJECT (self), props[PROP_UNLOCKED]);
+ }
+@@ -182,7 +187,7 @@
+   g_return_if_fail (self->modem);
+   sim = mm_modem_get_sim_path (self->modem);
+   g_debug ("SIM path %s", sim);
+-  self->sim = !!g_strcmp0 (sim, "/");
++  self->sim = sim && *sim && !g_str_equal (sim, "/");
+   g_debug ("SIM is %spresent", self->sim ? "" : "not ");
+   g_object_notify_by_pspec (G_OBJECT (self), props[PROP_SIM]);
+ }
+@@ -223,7 +228,7 @@
+ static void
+ on_modem_props_changed (MmGdbusModem *proxy,
+                         GVariant     *changed_properties,
+-                        GStrv         invaliated,
++                        GStrv         invalidated,
+                         PhoshWWanMM  *self)
+ {
+   char *property;
+@@ -245,12 +250,19 @@
+       phosh_wwan_mm_update_sim_status (self);
+     }
+   }
++  if (invalidated && invalidated[0]) {
++    phosh_wwan_mm_update_sim_status (self);
++    phosh_wwan_mm_update_lock_status (self);
++    phosh_wwan_mm_update_enabled (self);
++    phosh_wwan_mm_update_signal_quality (self);
++    phosh_wwan_mm_update_access_tec (self);
++  }
+ }
+
+ static void
+ on_3gpp_props_changed (MmGdbusModem *proxy,
+                        GVariant     *changed_properties,
+-                       GStrv         invaliated,
++                       GStrv         invalidated,
+                        PhoshWWanMM  *self)
+ {
+   char *property;
+@@ -536,8 +548,8 @@
+  * Several modems can be present, e.g. one per SIM on devices exposing
+  * each SIM as an own modem. Order them deterministically: first by the
+  * SIM slot the modem uses (PrimarySimSlot, 0 when the modem has no
+- * slot information), then by the index ModemManager assigned when
+- * exporting the modem (last component of its object path). The order
++ * slot information), then by opaque object path for stable presentation.
++ * A modem path does not encode a SIM slot. The order
+  * neither depends on D-Bus enumeration order nor on SIM or registration
+  * state, so the tracked modem does not flip when a SIM goes away.
+  */
+@@ -551,21 +563,6 @@
+ }
+
+
+-static guint64
+-modem_get_index (MMObject *object)
+-{
+-  const char *path = g_dbus_object_get_object_path (G_DBUS_OBJECT (object));
+-  const char *index_str = path ? strrchr (path, '/') : NULL;
+-  guint64 index;
+-
+-  if (!index_str ||
+-      !g_ascii_string_to_unsigned (index_str + 1, 10, 0, G_MAXUINT64, &index, NULL))
+-    return G_MAXUINT64;
+-
+-  return index;
+-}
+-
+-
+ static int
+ modem_compare (gconstpointer a, gconstpointer b)
+ {
+@@ -573,15 +570,9 @@
+   MMObject *object_b = *(MMObject **)b;
+   guint slot_a = modem_get_sim_slot (object_a);
+   guint slot_b = modem_get_sim_slot (object_b);
+-  guint64 index_a, index_b;
+
+   if (slot_a != slot_b)
+     return slot_a < slot_b ? -1 : 1;
+-
+-  index_a = modem_get_index (object_a);
+-  index_b = modem_get_index (object_b);
+-  if (index_a != index_b)
+-    return index_a < index_b ? -1 : 1;
+
+   return g_strcmp0 (g_dbus_object_get_object_path (G_DBUS_OBJECT (object_a)),
+                     g_dbus_object_get_object_path (G_DBUS_OBJECT (object_b)));
+@@ -697,15 +688,13 @@
+     g_autoptr (GVariant) slot = g_variant_lookup_value (changed, "PrimarySimSlot", NULL);
+
+     /* The display order depends on it */
+-    if (slot) {
++    if (slot || (invalidated && g_strv_contains ((const char *const *) invalidated, "PrimarySimSlot"))) {
+       phosh_wwan_mm_sync_modems (self, NULL);
+       return;
+     }
+   }
+
+-  if (G_OBJECT (object) == G_OBJECT (self->object))
+-    return;
+-
++  /* A registration-only change can toggle the primary roaming badge. */
+   if (MM_IS_MODEM (iface) || MM_IS_MODEM_3GPP (iface))
+     g_signal_emit (self, signals[EXTRA_MODEMS_CHANGED], 0);
+ }
+@@ -1019,6 +1008,33 @@
+                                const char  **access_tec,
+                                const char  **operator_name)
+ {
++  gboolean roaming;
++
++  if (index == G_MAXUINT)
++    return PHOSH_WWAN_MM_EXTRA_STATE_ABSENT;
++  return phosh_wwan_mm_get_line (self, index + 1, quality, access_tec, operator_name, &roaming);
++}
++
++
++/**
++ * phosh_wwan_mm_get_line:
++ * @self: The ModemManager WWAN provider
++ * @index: Zero for the tracked modem or an extra modem's display index plus one
++ * @quality: (out): Percentage, only valid in the measured state
++ * @access_tec: (out) (transfer none) (nullable): Registered access technology
++ * @operator_name: (out) (transfer none) (nullable): Operator if known
++ * @roaming: (out): Whether the modem reports roaming
++ *
++ * Returns: Cached registration and measurement state for one display entry.
++ */
++PhoshWWanMMExtraState
++phosh_wwan_mm_get_line (PhoshWWanMM  *self,
++                        guint         index,
++                        guint        *quality,
++                        const char  **access_tec,
++                        const char  **operator_name,
++                        gboolean     *roaming)
++{
+   g_autoptr (GVariant) registration = NULL;
+   MMObject *object;
+   MMModem *modem;
+@@ -1030,22 +1046,28 @@
+   guint value;
+
+   g_return_val_if_fail (PHOSH_IS_WWAN_MM (self), PHOSH_WWAN_MM_EXTRA_STATE_ABSENT);
+-  g_return_val_if_fail (quality && access_tec && operator_name, PHOSH_WWAN_MM_EXTRA_STATE_ABSENT);
++  g_return_val_if_fail (quality && access_tec && operator_name && roaming, PHOSH_WWAN_MM_EXTRA_STATE_ABSENT);
+
+   *quality = 0;
+   *access_tec = NULL;
+   *operator_name = NULL;
+-
+-  if (!self->extra_modems || index >= self->extra_modems->len)
++  *roaming = FALSE;
++
++  if (!index)
++    object = self->object;
++  else if (self->extra_modems && index <= self->extra_modems->len)
++    object = g_ptr_array_index (self->extra_modems, index - 1);
++  else
+     return PHOSH_WWAN_MM_EXTRA_STATE_ABSENT;
+
+-  object = g_ptr_array_index (self->extra_modems, index);
++  if (!object)
++    return PHOSH_WWAN_MM_EXTRA_STATE_ABSENT;
+   modem = mm_object_peek_modem (object);
+   if (!modem)
+     return PHOSH_WWAN_MM_EXTRA_STATE_ABSENT;
+
+   sim = mm_modem_get_sim_path (modem);
+-  if (!sim || g_str_equal (sim, "/"))
++  if (!sim || !*sim || g_str_equal (sim, "/"))
+     return PHOSH_WWAN_MM_EXTRA_STATE_ABSENT;
+
+   modem_3gpp = mm_object_peek_modem_3gpp (object);
+@@ -1053,10 +1075,9 @@
+     *operator_name = mm_modem_3gpp_get_operator_name (modem_3gpp);
+
+   state = mm_modem_get_state (modem);
+-  if (state == MM_MODEM_STATE_LOCKED)
++  if (state == MM_MODEM_STATE_LOCKED ||
++      mm_modem_get_unlock_required (modem) > MM_MODEM_LOCK_NONE)
+     return PHOSH_WWAN_MM_EXTRA_STATE_LOCKED;
+-  if (mm_modem_get_unlock_required (modem) != MM_MODEM_LOCK_NONE)
+-    return PHOSH_WWAN_MM_EXTRA_STATE_UNKNOWN;
+   if (!modem_3gpp)
+     return PHOSH_WWAN_MM_EXTRA_STATE_UNKNOWN;
+
+@@ -1076,12 +1097,13 @@
+        reg != MM_MODEM_3GPP_REGISTRATION_STATE_ROAMING))
+     return PHOSH_WWAN_MM_EXTRA_STATE_UNKNOWN;
+
++  *roaming = reg == MM_MODEM_3GPP_REGISTRATION_STATE_ROAMING;
++  *access_tec = phosh_wwan_mm_user_friendly_access_tec (mm_modem_get_access_technologies (modem));
+   value = mm_modem_get_signal_quality (modem, &recent);
+   if (!recent || value > 100)
+-    return PHOSH_WWAN_MM_EXTRA_STATE_UNKNOWN;
++    return PHOSH_WWAN_MM_EXTRA_STATE_REGISTERED;
+
+   *quality = value;
+-  *access_tec = phosh_wwan_mm_user_friendly_access_tec (mm_modem_get_access_technologies (modem));
+
+   return PHOSH_WWAN_MM_EXTRA_STATE_MEASURED;
+ }
+--- a/src/wwan/phosh-wwan-mm.h
++++ b/src/wwan/phosh-wwan-mm.h
+@@ -23,6 +23,7 @@
+  * @PHOSH_WWAN_MM_EXTRA_STATE_LOCKED: The SIM is locked
+  * @PHOSH_WWAN_MM_EXTRA_STATE_OFFLINE: Not registered (idle, searching or denied)
+  * @PHOSH_WWAN_MM_EXTRA_STATE_UNKNOWN: The state is not (yet) known
++ * @PHOSH_WWAN_MM_EXTRA_STATE_REGISTERED: Registered, signal measurement unavailable
+  * @PHOSH_WWAN_MM_EXTRA_STATE_MEASURED: Registered with a recent signal quality
+  *
+  * The read-only state of a modem besides the tracked one.
+@@ -33,6 +34,7 @@
+   PHOSH_WWAN_MM_EXTRA_STATE_OFFLINE,
+   PHOSH_WWAN_MM_EXTRA_STATE_UNKNOWN,
+   PHOSH_WWAN_MM_EXTRA_STATE_MEASURED,
++  PHOSH_WWAN_MM_EXTRA_STATE_REGISTERED,
+ } PhoshWWanMMExtraState;
+
+ guint                 phosh_wwan_mm_get_n_extra_modems (PhoshWWanMM  *self);
+@@ -42,4 +44,11 @@
+                                                         const char  **access_tec,
+                                                         const char  **operator_name);
+
++PhoshWWanMMExtraState phosh_wwan_mm_get_line           (PhoshWWanMM  *self,
++                                                        guint         index,
++                                                        guint        *quality,
++                                                        const char  **access_tec,
++                                                        const char  **operator_name,
++                                                        gboolean     *roaming);
++
+ G_END_DECLS
+--- a/src/wwan-info.c
++++ b/src/wwan-info.c
+@@ -143,9 +143,49 @@
+
+ typedef struct {
+   const char *icon_name;
+-  const char *label;
++  char        label[36];
+   const char *operator_name;
+ } PhoshWWanInfoExtra;
++
++
++static gboolean
++line_status (PhoshWWanMM        *mm,
++             guint               index,
++             gboolean            data_enabled,
++             PhoshWWanInfoExtra *line)
++{
++  const char *tech = NULL;
++  guint quality;
++  gboolean roaming;
++  PhoshWWanMMExtraState state;
++
++  state = phosh_wwan_mm_get_line (mm, index, &quality, &tech, &line->operator_name, &roaming);
++  switch (state) {
++  case PHOSH_WWAN_MM_EXTRA_STATE_LOCKED:
++    line->icon_name = "auth-sim-locked-symbolic";
++    break;
++  case PHOSH_WWAN_MM_EXTRA_STATE_OFFLINE:
++    line->icon_name = "network-cellular-offline-symbolic";
++    g_strlcpy (line->label, "×", sizeof line->label);
++    break;
++  case PHOSH_WWAN_MM_EXTRA_STATE_UNKNOWN:
++    line->icon_name = "network-cellular-symbolic";
++    g_strlcpy (line->label, "?", sizeof line->label);
++    break;
++  case PHOSH_WWAN_MM_EXTRA_STATE_REGISTERED:
++  case PHOSH_WWAN_MM_EXTRA_STATE_MEASURED:
++    line->icon_name = state == PHOSH_WWAN_MM_EXTRA_STATE_MEASURED
++                        ? signal_quality_icon_name (quality, data_enabled)
++                        : "network-cellular-symbolic";
++    g_snprintf (line->label, sizeof line->label, "%s%s%s",
++                roaming ? "R" : "", roaming && tech ? " " : "", tech ?: "");
++    break;
++  case PHOSH_WWAN_MM_EXTRA_STATE_ABSENT:
++  default:
++    return FALSE;
++  }
++  return TRUE;
++}
+
+
+ /*
+@@ -167,30 +207,10 @@
+   mm = PHOSH_WWAN_MM (self->wwan);
+   n = phosh_wwan_mm_get_n_extra_modems (mm);
+   for (guint i = 0; i < n; i++) {
+-    PhoshWWanInfoExtra extra = { NULL, "", NULL };
+-    const char *access_tec;
+-    guint quality;
+-
+-    switch (phosh_wwan_mm_get_extra_modem (mm, i, &quality, &access_tec, &extra.operator_name)) {
+-    case PHOSH_WWAN_MM_EXTRA_STATE_LOCKED:
+-      extra.icon_name = "auth-sim-locked-symbolic";
+-      break;
+-    case PHOSH_WWAN_MM_EXTRA_STATE_OFFLINE:
+-      extra.icon_name = quality_data[QUALITY_NONE];
+-      extra.label = "×";
+-      break;
+-    case PHOSH_WWAN_MM_EXTRA_STATE_UNKNOWN:
+-      extra.icon_name = quality_data[QUALITY_NONE];
+-      extra.label = "?";
+-      break;
+-    case PHOSH_WWAN_MM_EXTRA_STATE_MEASURED:
+-      extra.icon_name = signal_quality_icon_name (quality, TRUE);
+-      extra.label = access_tec ?: "";
+-      break;
+-    case PHOSH_WWAN_MM_EXTRA_STATE_ABSENT:
+-    default:
++    PhoshWWanInfoExtra extra = { 0 };
++
++    if (!line_status (mm, i + 1, TRUE, &extra))
+       continue;
+-    }
+     g_array_append_val (extras, extra);
+   }
+
+@@ -242,6 +262,7 @@
+   const char *access_tec = NULL;
+   gboolean present, enabled, data_enabled, promote_extra;
+   g_autoptr (GArray) extras = NULL;
++  PhoshWWanInfoExtra primary = { 0 };
+
+   g_return_if_fail (PHOSH_IS_WWAN_INFO (self));
+   extras = get_extra_modems (self);
+@@ -277,13 +298,18 @@
+   }
+
+   if (!icon_name) {
+-    /* Signal quality */
+-    quality = phosh_wwan_get_signal_quality (self->wwan);
+     data_enabled = phosh_wwan_manager_get_data_enabled (PHOSH_WWAN_MANAGER (self->wwan));
+-    icon_name = signal_quality_icon_name (quality, data_enabled);
+-    /* Access technology */
+-    if (self->show_detail)
+-      access_tec = phosh_wwan_get_access_tec (self->wwan);
++    if (PHOSH_IS_WWAN_MM (self->wwan) &&
++        line_status (PHOSH_WWAN_MM (self->wwan), 0, data_enabled, &primary)) {
++      icon_name = primary.icon_name;
++      if (self->show_detail && primary.label[0])
++        access_tec = primary.label;
++    } else {
++      quality = phosh_wwan_get_signal_quality (self->wwan);
++      icon_name = signal_quality_icon_name (quality, data_enabled);
++      if (self->show_detail)
++        access_tec = phosh_wwan_get_access_tec (self->wwan);
++    }
+   }
+   phosh_status_icon_set_icon_name (PHOSH_STATUS_ICON (self), icon_name);
+
+@@ -297,8 +323,7 @@
+ static void
+ on_extra_modems_changed (PhoshWWanInfo *self)
+ {
+-  if (self->show_detail)
+-    update_icon_data (self, NULL, NULL);
++  update_icon_data (self, NULL, NULL);
+ }
+
+ static void

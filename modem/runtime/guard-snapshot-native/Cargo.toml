@@ -1,0 +1,19 @@
+[package]
+name = "a22x-guard-snapshot-native"
+version = "0.1.0"
+license = "GPL-2.0-or-later"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+description = "Read-only Linux guard observations for A22x R1 admission"
+
+[dependencies]
+a22x-admission-native = { path = "../admission-native", default-features = false }
+libc = "=0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

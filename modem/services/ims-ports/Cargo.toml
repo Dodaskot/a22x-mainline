@@ -1,0 +1,18 @@
+[package]
+name = "a22x-ims-ports"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Typed, generation-bound synchronous ports for the A22x IMS dispatcher"
+exclude = ["tests"]
+
+[dependencies]
+a22x-ims-dispatch = { path = "../ims-dispatch", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

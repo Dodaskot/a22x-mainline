@@ -1,0 +1,34 @@
+{
+  "include": [
+    {
+      "target": "debian-13-arm64",
+      "runner": "ubuntu-24.04-arm",
+      "image": "debian:trixie"
+    },
+    {
+      "target": "mobian-13-arm64",
+      "runner": "ubuntu-24.04-arm",
+      "image": "debian:trixie"
+    },
+    {
+      "target": "ubuntu-26.04-arm64",
+      "runner": "ubuntu-24.04-arm",
+      "image": "ubuntu:26.04"
+    },
+    {
+      "target": "fedora-45-arm64",
+      "runner": "ubuntu-24.04-arm",
+      "image": "registry.fedoraproject.org/fedora:45"
+    },
+    {
+      "target": "archlinuxarm-arm64",
+      "runner": "ubuntu-24.04-arm",
+      "rootfs": "archlinuxarm"
+    },
+    {
+      "target": "manjaro-arm64",
+      "runner": "ubuntu-24.04-arm",
+      "rootfs": "manjaro"
+    }
+  ]
+}

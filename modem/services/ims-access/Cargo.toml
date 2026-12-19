@@ -1,0 +1,25 @@
+[package]
+name = "a22x-ims-access"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "GPL-2.0-or-later"
+description = "The IMS access side of one SIM: AKA, sec-agree, userspace ESP and REGISTER"
+exclude = ["tests"]
+
+[features]
+# A registrar and a SIM in memory, for tests of the embedding service.
+lab = []
+
+[dependencies]
+a22x-ims-core = { path = "../ims-core", default-features = false }
+a22x-ims-worker = { path = "../ims-worker", default-features = false }
+libc = "=0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

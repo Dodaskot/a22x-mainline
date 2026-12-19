@@ -1,0 +1,27 @@
+[package]
+name = "a22x-ims-adapters"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "In-process adapters between the A22x IMS owner and sibling Rust engines"
+exclude = ["tests"]
+
+[dependencies]
+a22x-ims-worker = { path = "..", default-features = false }
+a22x-ims-core = { path = "../../ims-core", default-features = false }
+a22x-ims-reg-event = { path = "../../ims-reg-event", default-features = false }
+ims-reginfo = { path = "../../ims-reginfo", default-features = false }
+a22x-ims-ussi = { path = "../../ims-ussi", default-features = false }
+ims-call-out = { path = "../../ims-call-out", default-features = false }
+ims-dialplan = { path = "../../ims-dialplan", default-features = false }
+a22x-ims-volte-in = { path = "../../ims-volte-in", default-features = false }
+a22x-ims-volte-call = { path = "../../ims-volte-call", default-features = false }
+a22x-ims-multi = { path = "../../ims-multi", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

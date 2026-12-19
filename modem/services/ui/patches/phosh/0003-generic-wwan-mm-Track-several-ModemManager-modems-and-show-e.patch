@@ -1,0 +1,773 @@
+From f529bafe8552449695f717ec3c83b9134a0d28b2 Mon Sep 17 00:00:00 2001
+From: Dodaskot <Dodaskot@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 09:00:00 +0100
+Subject: [PATCH 3/4] wwan-mm: Track several ModemManager modems and show extra
+ SIMs in the top bar
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Description: Some devices expose every SIM as an own ModemManager modem
+ (dual SIM dual standby). Phosh so far tracked whatever modem happened to
+ be enumerated first and ignored all others.
+ .
+ PhoshWWanMM now keeps all modems that have a Modem interface from the
+ ObjectManager, dynamically for any number of modems, ordered
+ deterministically by the modem's PrimarySimSlot (when it reports SIM
+ slots) and then by the index ModemManager assigned on export. The first
+ modem is tracked as before (status, quick setting, cell broadcasts); the
+ others are exposed read-only via phosh_wwan_mm_get_n_extra_modems () /
+ phosh_wwan_mm_get_extra_modem () and the "extra-modems-changed" signal,
+ using only the existing object manager cache. Modems appearing,
+ disappearing, ModemManager restarts and PrimarySimSlot changes re-run
+ the selection, so a removed first modem is replaced by the next one.
+ .
+ The top bar (show-detail) PhoshWWanInfo shows one extra signal icon per
+ additional modem with a SIM: its access technology (e.g. "4G"), "×" when
+ idle/searching/denied, "?" when unknown and a lock icon when locked; the
+ operator name is the tooltip. No slot numbers are shown. When the first
+ modem has no SIM, the first extra one takes the main icon. Quick
+ settings stay on the first modem. With a single modem the behavior is
+ unchanged.
+ .
+ Generalized from the A22x patch a22x-0003-wwan-dual-sim-status-bar.patch
+ (0.46.0-3+deb13u1+a22x1), which hardcoded Modem/0, Modem/1 and SIM/1.
+ The per-SIM states, icons and labels are unchanged.
+Author: Dodaskot <Dodaskot@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-15
+---
+ src/wwan-info.c          | 178 ++++++++++++++++----
+ src/wwan/phosh-wwan-mm.c | 349 ++++++++++++++++++++++++++++++++++++---
+ src/wwan/phosh-wwan-mm.h |  25 +++
+ 3 files changed, 492 insertions(+), 60 deletions(-)
+
+diff --git a/src/wwan-info.c b/src/wwan-info.c
+index cbc3270..886cf95 100644
+--- a/src/wwan-info.c
++++ b/src/wwan-info.c
+@@ -13,6 +13,7 @@
+ #include "phosh-config.h"
+ #include "wwan-info.h"
+ #include "wwan/wwan-manager.h"
++#include "wwan/phosh-wwan-mm.h"
+ 
+ #include "shell-priv.h"
+ 
+@@ -43,6 +44,11 @@ struct _PhoshWWanInfo
+   gboolean         present;
+   gboolean         enabled;
+   gboolean         show_detail;
++
++  GtkWidget       *details;
++  GtkWidget       *access_tec;
++  /* One box with an icon and a label per shown extra modem */
++  GPtrArray       *extra_boxes;
+ };
+ 
+ G_DEFINE_TYPE (PhoshWWanInfo, phosh_wwan_info, PHOSH_TYPE_STATUS_ICON)
+@@ -135,27 +141,127 @@ signal_quality_icon_name (guint quality, gboolean data_enabled)
+ }
+ 
+ 
++typedef struct {
++  const char *icon_name;
++  const char *label;
++  const char *operator_name;
++} PhoshWWanInfoExtra;
++
++
++/*
++ * Status of the modems besides the tracked one (e.g. one modem per SIM).
++ * No slot numbers are shown, just signal and access technology, "×"
++ * when not registered and "?" when unknown.
++ */
++static GArray *
++get_extra_modems (PhoshWWanInfo *self)
++{
++  GArray *extras = g_array_new (FALSE, TRUE, sizeof (PhoshWWanInfoExtra));
++  PhoshWWanMM *mm;
++  guint n;
++
++  /* Only the top bar shows details. Quick settings stay on the tracked modem. */
++  if (!self->show_detail || !PHOSH_IS_WWAN_MM (self->wwan))
++    return extras;
++
++  mm = PHOSH_WWAN_MM (self->wwan);
++  n = phosh_wwan_mm_get_n_extra_modems (mm);
++  for (guint i = 0; i < n; i++) {
++    PhoshWWanInfoExtra extra = { NULL, "", NULL };
++    const char *access_tec;
++    guint quality;
++
++    switch (phosh_wwan_mm_get_extra_modem (mm, i, &quality, &access_tec, &extra.operator_name)) {
++    case PHOSH_WWAN_MM_EXTRA_STATE_LOCKED:
++      extra.icon_name = "auth-sim-locked-symbolic";
++      break;
++    case PHOSH_WWAN_MM_EXTRA_STATE_OFFLINE:
++      extra.icon_name = quality_data[QUALITY_NONE];
++      extra.label = "×";
++      break;
++    case PHOSH_WWAN_MM_EXTRA_STATE_UNKNOWN:
++      extra.icon_name = quality_data[QUALITY_NONE];
++      extra.label = "?";
++      break;
++    case PHOSH_WWAN_MM_EXTRA_STATE_MEASURED:
++      extra.icon_name = signal_quality_icon_name (quality, TRUE);
++      extra.label = access_tec ?: "";
++      break;
++    case PHOSH_WWAN_MM_EXTRA_STATE_ABSENT:
++    default:
++      continue;
++    }
++    g_array_append_val (extras, extra);
++  }
++
++  return extras;
++}
++
++
++static void
++update_extra_widgets (PhoshWWanInfo *self, GArray *extras, guint first)
++{
++  guint shown = extras->len > first ? extras->len - first : 0;
++
++  while (self->extra_boxes->len < shown) {
++    GtkWidget *box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
++    GtkWidget *icon = gtk_image_new ();
++
++    gtk_widget_set_margin_start (icon, 4);
++    gtk_box_pack_start (GTK_BOX (box), icon, FALSE, FALSE, 0);
++    gtk_box_pack_start (GTK_BOX (box), gtk_label_new (NULL), FALSE, FALSE, 0);
++    gtk_widget_show_all (box);
++    gtk_box_pack_start (GTK_BOX (self->details), box, FALSE, FALSE, 0);
++    g_ptr_array_add (self->extra_boxes, box);
++  }
++
++  for (guint i = 0; i < self->extra_boxes->len; i++) {
++    GtkWidget *box = g_ptr_array_index (self->extra_boxes, i);
++    g_autoptr (GList) children = gtk_container_get_children (GTK_CONTAINER (box));
++    PhoshWWanInfoExtra *extra;
++
++    if (i >= shown) {
++      gtk_widget_set_visible (box, FALSE);
++      continue;
++    }
++
++    extra = &g_array_index (extras, PhoshWWanInfoExtra, first + i);
++    gtk_image_set_from_icon_name (GTK_IMAGE (children->data), extra->icon_name, GTK_ICON_SIZE_MENU);
++    gtk_label_set_text (GTK_LABEL (children->next->data), extra->label);
++    gtk_widget_set_tooltip_text (box, extra->operator_name);
++    gtk_widget_set_visible (box, TRUE);
++  }
++}
++
++
+ static void
+ update_icon_data(PhoshWWanInfo *self, GParamSpec *psepc, PhoshWWan *wwan)
+ {
+-  GtkWidget *access_tec_widget;
+   guint quality;
+   const char *icon_name = NULL;
+-  const char *access_tec;
+-  gboolean present, enabled, data_enabled;
++  const char *access_tec = NULL;
++  gboolean present, enabled, data_enabled, promote_extra;
++  g_autoptr (GArray) extras = NULL;
+ 
+   g_return_if_fail (PHOSH_IS_WWAN_INFO (self));
++  extras = get_extra_modems (self);
+   present = phosh_wwan_is_present (self->wwan);
++  /* When the tracked modem has no usable SIM show the first extra one instead */
++  promote_extra = extras->len && (!present || !phosh_wwan_has_sim (self->wwan));
++  present = present || extras->len;
+   g_debug ("Updating wwan present: %d", present);
+   if (present != self->present) {
+     self->present = present;
+     g_object_notify_by_pspec (G_OBJECT (self), props[PROP_PRESENT]);
+   }
+ 
+-  access_tec_widget = phosh_status_icon_get_extra_widget (PHOSH_STATUS_ICON (self));
+-
+   enabled = phosh_wwan_is_enabled (self->wwan);
+-  if (!present) {
++  if (promote_extra) {
++    PhoshWWanInfoExtra *extra = &g_array_index (extras, PhoshWWanInfoExtra, 0);
++
++    icon_name = extra->icon_name;
++    access_tec = extra->label;
++  } else if (!present) {
+     icon_name = "network-cellular-disabled-symbolic";
+   } else if (!phosh_wwan_has_sim (self->wwan)) {
+     icon_name = "auth-sim-missing-symbolic";
+@@ -170,32 +276,29 @@ update_icon_data(PhoshWWanInfo *self, GParamSpec *psepc, PhoshWWan *wwan)
+     g_object_notify_by_pspec (G_OBJECT (self), props[PROP_ENABLED]);
+   }
+ 
+-  if (icon_name) {
+-    phosh_status_icon_set_icon_name (PHOSH_STATUS_ICON (self), icon_name);
+-    gtk_widget_set_visible (access_tec_widget, FALSE);
+-    return;
++  if (!icon_name) {
++    /* Signal quality */
++    quality = phosh_wwan_get_signal_quality (self->wwan);
++    data_enabled = phosh_wwan_manager_get_data_enabled (PHOSH_WWAN_MANAGER (self->wwan));
++    icon_name = signal_quality_icon_name (quality, data_enabled);
++    /* Access technology */
++    if (self->show_detail)
++      access_tec = phosh_wwan_get_access_tec (self->wwan);
+   }
+-
+-  /* Signal quality */
+-  quality = phosh_wwan_get_signal_quality (self->wwan);
+-  data_enabled = phosh_wwan_manager_get_data_enabled (PHOSH_WWAN_MANAGER (self->wwan));
+-  icon_name = signal_quality_icon_name (quality, data_enabled);
+   phosh_status_icon_set_icon_name (PHOSH_STATUS_ICON (self), icon_name);
+ 
+-  if (!self->show_detail) {
+-    gtk_widget_set_visible (access_tec_widget, FALSE);
+-    return;
+-  }
++  gtk_label_set_text (GTK_LABEL (self->access_tec), access_tec ?: "");
++  gtk_widget_set_visible (self->access_tec, !!access_tec);
++  update_extra_widgets (self, extras, promote_extra ? 1 : 0);
++  gtk_widget_set_visible (self->details, access_tec || extras->len > (promote_extra ? 1 : 0));
++}
+ 
+-  /* Access technology */
+-  access_tec = phosh_wwan_get_access_tec (self->wwan);
+-  if (access_tec == NULL) {
+-    gtk_widget_set_visible (access_tec_widget, FALSE);
+-    return;
+-  }
+ 
+-  gtk_label_set_text (GTK_LABEL (access_tec_widget), access_tec);
+-  gtk_widget_set_visible (access_tec_widget, TRUE);
++static void
++on_extra_modems_changed (PhoshWWanInfo *self)
++{
++  if (self->show_detail)
++    update_icon_data (self, NULL, NULL);
+ }
+ 
+ static void
+@@ -242,6 +345,11 @@ phosh_wwan_info_constructed (GObject *object)
+ 
+   self->wwan = g_object_ref (phosh_shell_get_wwan (phosh_shell_get_default ()));
+ 
++  if (PHOSH_IS_WWAN_MM (self->wwan)) {
++    g_signal_connect_swapped (self->wwan, "extra-modems-changed",
++                              G_CALLBACK (on_extra_modems_changed), self);
++  }
++
+   for (int i = 0; i < g_strv_length(signals); i++) {
+     g_signal_connect_swapped (self->wwan, signals[i],
+                               G_CALLBACK (update_icon_data),
+@@ -264,6 +372,8 @@ phosh_wwan_info_dispose (GObject *object)
+     g_signal_handlers_disconnect_by_data (self->wwan, self);
+     g_clear_object (&self->wwan);
+   }
++  /* The widgets are owned by the details box */
++  g_clear_pointer (&self->extra_boxes, g_ptr_array_unref);
+ 
+   G_OBJECT_CLASS (phosh_wwan_info_parent_class)->dispose (object);
+ }
+@@ -322,8 +432,11 @@ phosh_wwan_info_class_init (PhoshWWanInfoClass *klass)
+ static void
+ phosh_wwan_info_init (PhoshWWanInfo *self)
+ {
+-  GtkWidget *access_tec = gtk_label_new (NULL);
+-  phosh_status_icon_set_extra_widget (PHOSH_STATUS_ICON (self), access_tec);
++  self->details = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
++  self->access_tec = gtk_label_new (NULL);
++  gtk_box_pack_start (GTK_BOX (self->details), self->access_tec, FALSE, FALSE, 0);
++  self->extra_boxes = g_ptr_array_new ();
++  phosh_status_icon_set_extra_widget (PHOSH_STATUS_ICON (self), self->details);
+ }
+ 
+ 
+@@ -337,8 +450,6 @@ phosh_wwan_info_new (void)
+ void
+ phosh_wwan_info_set_show_detail (PhoshWWanInfo *self, gboolean show)
+ {
+-  GtkWidget *access_tec;
+-
+   g_return_if_fail (PHOSH_IS_WWAN_INFO (self));
+ 
+   if (self->show_detail == show)
+@@ -346,8 +457,9 @@ phosh_wwan_info_set_show_detail (PhoshWWanInfo *self, gboolean show)
+ 
+   self->show_detail = !!show;
+ 
+-  access_tec = phosh_status_icon_get_extra_widget (PHOSH_STATUS_ICON (self));
+-  gtk_widget_set_visible (access_tec, show);
++  /* Access technology and extra modems depend on it */
++  if (self->wwan)
++    update_icon_data (self, NULL, NULL);
+ 
+   g_object_notify_by_pspec (G_OBJECT (self), props[PROP_SHOW_DETAIL]);
+ }
+diff --git a/src/wwan/phosh-wwan-mm.c b/src/wwan/phosh-wwan-mm.c
+index ac9b5ab..69c526a 100644
+--- a/src/wwan/phosh-wwan-mm.c
++++ b/src/wwan/phosh-wwan-mm.c
+@@ -18,8 +18,16 @@
+ #include <libmm-glib.h>
+ #include <ModemManager.h>
+ 
++#include <string.h>
++
+ #define BUS_NAME "org.freedesktop.ModemManager1"
+ 
++enum {
++  EXTRA_MODEMS_CHANGED,
++  N_SIGNALS
++};
++static guint signals[N_SIGNALS];
++
+ /**
+  * PhoshWWanMM:
+  *
+@@ -62,6 +70,9 @@ typedef struct _PhoshWWanMM {
+   char                           *operator;
+ 
+   GListStore                     *cbms;
++
++  /* All other modems with a Modem interface, in display order */
++  GPtrArray                      *extra_modems;
+ } PhoshWWanMM;
+ 
+ 
+@@ -521,29 +532,134 @@ on_mm_object_interface_added (PhoshWWanMM *self, GDBusInterface* interface, MMOb
+ }
+ 
+ 
++/*
++ * Several modems can be present, e.g. one per SIM on devices exposing
++ * each SIM as an own modem. Order them deterministically: first by the
++ * SIM slot the modem uses (PrimarySimSlot, 0 when the modem has no
++ * slot information), then by the index ModemManager assigned when
++ * exporting the modem (last component of its object path). The order
++ * neither depends on D-Bus enumeration order nor on SIM or registration
++ * state, so the tracked modem does not flip when a SIM goes away.
++ */
++static guint
++modem_get_sim_slot (MMObject *object)
++{
++  MMModem *modem = mm_object_peek_modem (object);
++  guint slot = modem ? mm_modem_get_primary_sim_slot (modem) : 0;
++
++  return slot ?: G_MAXUINT;
++}
++
++
++static guint64
++modem_get_index (MMObject *object)
++{
++  const char *path = g_dbus_object_get_object_path (G_DBUS_OBJECT (object));
++  const char *index_str = path ? strrchr (path, '/') : NULL;
++  guint64 index;
++
++  if (!index_str ||
++      !g_ascii_string_to_unsigned (index_str + 1, 10, 0, G_MAXUINT64, &index, NULL))
++    return G_MAXUINT64;
++
++  return index;
++}
++
++
++static int
++modem_compare (gconstpointer a, gconstpointer b)
++{
++  MMObject *object_a = *(MMObject **)a;
++  MMObject *object_b = *(MMObject **)b;
++  guint slot_a = modem_get_sim_slot (object_a);
++  guint slot_b = modem_get_sim_slot (object_b);
++  guint64 index_a, index_b;
++
++  if (slot_a != slot_b)
++    return slot_a < slot_b ? -1 : 1;
++
++  index_a = modem_get_index (object_a);
++  index_b = modem_get_index (object_b);
++  if (index_a != index_b)
++    return index_a < index_b ? -1 : 1;
++
++  return g_strcmp0 (g_dbus_object_get_object_path (G_DBUS_OBJECT (object_a)),
++                    g_dbus_object_get_object_path (G_DBUS_OBJECT (object_b)));
++}
++
++
+ static void
+-on_mm_object_added (PhoshWWanMM *self, GDBusObject *object, MMManager *manager)
++phosh_wwan_mm_track_modem (PhoshWWanMM *self, MMObject *object)
+ {
+-  g_debug ("Modem added at path: %s", g_dbus_object_get_object_path (object));
++  g_debug ("Tracking modem at: %s", g_dbus_object_get_object_path (G_DBUS_OBJECT (object)));
++
++  self->object = g_object_ref (object);
++  /* Modem interface is always present */
++  modem_init_modem (self, object);
++
++  g_signal_connect_swapped (object,
++                            "interface-added",
++                            G_CALLBACK (on_mm_object_interface_added),
++                            self);
++
++  /* Coldplug interfaces */
++  if (mm_object_peek_modem_3gpp (object))
++    modem_init_3gpp (self, object);
++  if (mm_object_peek_modem_cell_broadcast (object))
++    modem_init_cellbroadcast (self, object);
++}
++
++
++/*
++ * Re-evaluate the set of modems. The first modem in display order is
++ * tracked as before (status, quick setting, cell broadcasts), all others
++ * are exposed read-only as extra modems. With a single modem this is the
++ * same as tracking that modem.
++ */
++static void
++phosh_wwan_mm_sync_modems (PhoshWWanMM *self, GDBusObject *removed)
++{
++  g_autolist (GDBusObject) objects = NULL;
++  g_autoptr (MMObject) primary = NULL;
+ 
+-  if (!self->object) {
+-    g_debug ("Tracking modem at: %s", g_dbus_object_get_object_path (object));
++  g_ptr_array_set_size (self->extra_modems, 0);
++  if (self->manager)
++    objects = g_dbus_object_manager_get_objects (G_DBUS_OBJECT_MANAGER (self->manager));
+ 
+-    self->object = g_object_ref (MM_OBJECT (object));
+-    /* Modem interface is always present */
+-    modem_init_modem (self, MM_OBJECT (object));
++  for (GList *l = objects; l; l = l->next) {
++    if (l->data == removed || !MM_IS_OBJECT (l->data) || !mm_object_peek_modem (MM_OBJECT (l->data)))
++      continue;
+ 
+-    g_signal_connect_swapped (object,
+-                              "interface-added",
+-                              G_CALLBACK (on_mm_object_interface_added),
+-                              self);
++    g_ptr_array_add (self->extra_modems, g_object_ref (l->data));
++  }
+ 
+-    /* Coldplug interfaces */
+-    if (mm_object_peek_modem_3gpp (MM_OBJECT (object)))
+-      modem_init_3gpp (self, MM_OBJECT (object));
+-    if (mm_object_peek_modem_cell_broadcast (MM_OBJECT (object)))
+-      modem_init_cellbroadcast (self, MM_OBJECT (object));
++  if (self->extra_modems->len) {
++    g_ptr_array_sort (self->extra_modems, modem_compare);
++    primary = g_ptr_array_steal_index (self->extra_modems, 0);
++  } else {
++    g_debug ("No modem found");
+   }
++
++  if (primary != self->object) {
++    if (self->object) {
++      g_debug ("Dropping modem at: %s",
++               g_dbus_object_get_object_path (G_DBUS_OBJECT (self->object)));
++      phosh_wwan_mm_destroy_modem (self);
++    }
++    if (primary)
++      phosh_wwan_mm_track_modem (self, primary);
++  }
++
++  g_signal_emit (self, signals[EXTRA_MODEMS_CHANGED], 0);
++}
++
++
++static void
++on_mm_object_added (PhoshWWanMM *self, GDBusObject *object, MMManager *manager)
++{
++  g_debug ("Modem added at path: %s", g_dbus_object_get_object_path (object));
++
++  phosh_wwan_mm_sync_modems (self, NULL);
+ }
+ 
+ 
+@@ -552,10 +668,53 @@ on_mm_object_removed (PhoshWWanMM *self, GDBusObject *object, MMManager *manager
+ {
+   g_debug ("Modem removed at path: %s", g_dbus_object_get_object_path (object));
+ 
+-  if (self->object == MM_OBJECT (object)) {
+-    g_debug ("Dropping modem at: %s", g_dbus_object_get_object_path (object));
+-    phosh_wwan_mm_destroy_modem (self);
++  phosh_wwan_mm_sync_modems (self, object);
++}
++
++
++static void
++on_mm_interface_added_or_removed (PhoshWWanMM    *self,
++                                  GDBusObject    *object,
++                                  GDBusInterface *iface,
++                                  MMManager      *manager)
++{
++  if (MM_IS_MODEM (iface))
++    phosh_wwan_mm_sync_modems (self, NULL);
++  else if (G_OBJECT (object) != G_OBJECT (self->object))
++    g_signal_emit (self, signals[EXTRA_MODEMS_CHANGED], 0);
++}
++
++
++static void
++on_mm_interface_properties_changed (PhoshWWanMM      *self,
++                                    GDBusObjectProxy *object,
++                                    GDBusProxy       *iface,
++                                    GVariant         *changed,
++                                    GStrv             invalidated,
++                                    MMManager        *manager)
++{
++  if (MM_IS_MODEM (iface)) {
++    g_autoptr (GVariant) slot = g_variant_lookup_value (changed, "PrimarySimSlot", NULL);
++
++    /* The display order depends on it */
++    if (slot) {
++      phosh_wwan_mm_sync_modems (self, NULL);
++      return;
++    }
+   }
++
++  if (G_OBJECT (object) == G_OBJECT (self->object))
++    return;
++
++  if (MM_IS_MODEM (iface) || MM_IS_MODEM_3GPP (iface))
++    g_signal_emit (self, signals[EXTRA_MODEMS_CHANGED], 0);
++}
++
++
++static void
++on_mm_name_owner_changed (PhoshWWanMM *self, GParamSpec *pspec, MMManager *manager)
++{
++  phosh_wwan_mm_sync_modems (self, NULL);
+ }
+ 
+ 
+@@ -564,7 +723,6 @@ on_mm_manager_ready (GObject *source_object, GAsyncResult *res, gpointer user_da
+ {
+   PhoshWWanMM *self = PHOSH_WWAN_MM (user_data);
+   g_autoptr (GError) err = NULL;
+-  g_autolist (GDBusObject) modems = NULL;
+   MMManager *manager;
+ 
+   manager = mm_manager_new_finish (res, &err);
+@@ -585,13 +743,28 @@ on_mm_manager_ready (GObject *source_object, GAsyncResult *res, gpointer user_da
+                             G_CALLBACK (on_mm_object_removed),
+                             self);
+ 
+-  modems = g_dbus_object_manager_get_objects (G_DBUS_OBJECT_MANAGER (self->manager));
+-  if (modems) {
+-    /* Cold plug first modem */
+-    on_mm_object_added (self, modems->data, self->manager);
+-  } else {
+-    g_debug ("No modem found");
+-  }
++  g_signal_connect_swapped (self->manager,
++                            "interface-added",
++                            G_CALLBACK (on_mm_interface_added_or_removed),
++                            self);
++
++  g_signal_connect_swapped (self->manager,
++                            "interface-removed",
++                            G_CALLBACK (on_mm_interface_added_or_removed),
++                            self);
++
++  g_signal_connect_swapped (self->manager,
++                            "interface-proxy-properties-changed",
++                            G_CALLBACK (on_mm_interface_properties_changed),
++                            self);
++
++  g_signal_connect_swapped (self->manager,
++                            "notify::name-owner",
++                            G_CALLBACK (on_mm_name_owner_changed),
++                            self);
++
++  /* Cold plug modems */
++  phosh_wwan_mm_sync_modems (self, NULL);
+ }
+ 
+ 
+@@ -611,6 +784,7 @@ phosh_wwan_mm_dispose (GObject *object)
+   }
+ 
+   g_clear_object (&self->connection);
++  g_clear_pointer (&self->extra_modems, g_ptr_array_unref);
+ 
+   G_OBJECT_CLASS (phosh_wwan_mm_parent_class)->dispose (object);
+ }
+@@ -624,6 +798,18 @@ phosh_wwan_mm_class_init (PhoshWWanMMClass *klass)
+   object_class->dispose = phosh_wwan_mm_dispose;
+   object_class->get_property = phosh_wwan_mm_get_property;
+ 
++  /**
++   * PhoshWWanMM::extra-modems-changed:
++   *
++   * The set, order or state of the extra modems (see
++   * phosh_wwan_mm_get_extra_modem()) might have changed.
++   */
++  signals[EXTRA_MODEMS_CHANGED] = g_signal_new ("extra-modems-changed",
++                                                G_TYPE_FROM_CLASS (klass),
++                                                G_SIGNAL_RUN_LAST,
++                                                0, NULL, NULL, NULL,
++                                                G_TYPE_NONE, 0);
++
+   g_object_class_override_property (object_class, PROP_SIGNAL_QUALITY, "signal-quality");
+   props[PROP_SIGNAL_QUALITY] = g_object_class_find_property (object_class, "signal-quality");
+ 
+@@ -777,6 +963,7 @@ static void
+ phosh_wwan_mm_init (PhoshWWanMM *self)
+ {
+   self->cancel = g_cancellable_new ();
++  self->extra_modems = g_ptr_array_new_with_free_func (g_object_unref);
+ 
+   g_bus_get (G_BUS_TYPE_SYSTEM,
+              self->cancel,
+@@ -790,3 +977,111 @@ phosh_wwan_mm_new (void)
+ {
+   return g_object_new (PHOSH_TYPE_WWAN_MM, NULL);
+ }
++
++
++/**
++ * phosh_wwan_mm_get_n_extra_modems:
++ * @self: The ModemManager wwan
++ *
++ * Get the number of modems besides the tracked one, e.g. on devices that
++ * expose every SIM as an own modem.
++ *
++ * Returns: The number of extra modems
++ */
++guint
++phosh_wwan_mm_get_n_extra_modems (PhoshWWanMM *self)
++{
++  g_return_val_if_fail (PHOSH_IS_WWAN_MM (self), 0);
++
++  return self->extra_modems ? self->extra_modems->len : 0;
++}
++
++
++/**
++ * phosh_wwan_mm_get_extra_modem:
++ * @self: The ModemManager wwan
++ * @index: The index of the extra modem, in display order
++ * @quality:(out): The signal quality, only valid when measured
++ * @access_tec:(out)(transfer none)(nullable): The user friendly access
++ *    technology, only set when measured
++ * @operator_name:(out)(transfer none)(nullable): The operator name if known
++ *
++ * Get the read-only status of an extra modem. This only uses the existing
++ * ModemManager object manager cache and never triggers D-Bus calls.
++ *
++ * Returns: The modem's SIM state, %PHOSH_WWAN_MM_EXTRA_STATE_ABSENT if the
++ *    modem has no SIM or doesn't exist
++ */
++PhoshWWanMMExtraState
++phosh_wwan_mm_get_extra_modem (PhoshWWanMM  *self,
++                               guint         index,
++                               guint        *quality,
++                               const char  **access_tec,
++                               const char  **operator_name)
++{
++  g_autoptr (GVariant) registration = NULL;
++  MMObject *object;
++  MMModem *modem;
++  MMModem3gpp *modem_3gpp;
++  MMModemState state;
++  MMModem3gppRegistrationState reg;
++  const char *sim;
++  gboolean recent = FALSE;
++  guint value;
++
++  g_return_val_if_fail (PHOSH_IS_WWAN_MM (self), PHOSH_WWAN_MM_EXTRA_STATE_ABSENT);
++  g_return_val_if_fail (quality && access_tec && operator_name, PHOSH_WWAN_MM_EXTRA_STATE_ABSENT);
++
++  *quality = 0;
++  *access_tec = NULL;
++  *operator_name = NULL;
++
++  if (!self->extra_modems || index >= self->extra_modems->len)
++    return PHOSH_WWAN_MM_EXTRA_STATE_ABSENT;
++
++  object = g_ptr_array_index (self->extra_modems, index);
++  modem = mm_object_peek_modem (object);
++  if (!modem)
++    return PHOSH_WWAN_MM_EXTRA_STATE_ABSENT;
++
++  sim = mm_modem_get_sim_path (modem);
++  if (!sim || g_str_equal (sim, "/"))
++    return PHOSH_WWAN_MM_EXTRA_STATE_ABSENT;
++
++  modem_3gpp = mm_object_peek_modem_3gpp (object);
++  if (modem_3gpp)
++    *operator_name = mm_modem_3gpp_get_operator_name (modem_3gpp);
++
++  state = mm_modem_get_state (modem);
++  if (state == MM_MODEM_STATE_LOCKED)
++    return PHOSH_WWAN_MM_EXTRA_STATE_LOCKED;
++  if (mm_modem_get_unlock_required (modem) != MM_MODEM_LOCK_NONE)
++    return PHOSH_WWAN_MM_EXTRA_STATE_UNKNOWN;
++  if (!modem_3gpp)
++    return PHOSH_WWAN_MM_EXTRA_STATE_UNKNOWN;
++
++  /* A missing property must not be mistaken for "idle" */
++  registration = g_dbus_proxy_get_cached_property (G_DBUS_PROXY (modem_3gpp), "RegistrationState");
++  if (!registration || !g_variant_is_of_type (registration, G_VARIANT_TYPE_UINT32))
++    return PHOSH_WWAN_MM_EXTRA_STATE_UNKNOWN;
++
++  reg = g_variant_get_uint32 (registration);
++  if (reg == MM_MODEM_3GPP_REGISTRATION_STATE_IDLE ||
++      reg == MM_MODEM_3GPP_REGISTRATION_STATE_SEARCHING ||
++      reg == MM_MODEM_3GPP_REGISTRATION_STATE_DENIED)
++    return PHOSH_WWAN_MM_EXTRA_STATE_OFFLINE;
++
++  if (state < MM_MODEM_STATE_REGISTERED || state > MM_MODEM_STATE_CONNECTED ||
++      (reg != MM_MODEM_3GPP_REGISTRATION_STATE_HOME &&
++       reg != MM_MODEM_3GPP_REGISTRATION_STATE_ROAMING))
++    return PHOSH_WWAN_MM_EXTRA_STATE_UNKNOWN;
++
++  value = mm_modem_get_signal_quality (modem, &recent);
++  if (!recent || value > 100)
++    return PHOSH_WWAN_MM_EXTRA_STATE_UNKNOWN;
++
++  *quality = value;
++  *access_tec = phosh_wwan_mm_user_friendly_access_tec (mm_modem_get_access_technologies (modem));
++
++  return PHOSH_WWAN_MM_EXTRA_STATE_MEASURED;
++}
+diff --git a/src/wwan/phosh-wwan-mm.h b/src/wwan/phosh-wwan-mm.h
+index b24be2a..d8f230f 100644
+--- a/src/wwan/phosh-wwan-mm.h
++++ b/src/wwan/phosh-wwan-mm.h
+@@ -17,4 +17,29 @@ G_DECLARE_FINAL_TYPE (PhoshWWanMM, phosh_wwan_mm, PHOSH, WWAN_MM, PhoshWWanManag
+ 
+ PhoshWWanMM * phosh_wwan_mm_new                (void);
+ 
++/**
++ * PhoshWWanMMExtraState:
++ * @PHOSH_WWAN_MM_EXTRA_STATE_ABSENT: No such modem or it has no SIM
++ * @PHOSH_WWAN_MM_EXTRA_STATE_LOCKED: The SIM is locked
++ * @PHOSH_WWAN_MM_EXTRA_STATE_OFFLINE: Not registered (idle, searching or denied)
++ * @PHOSH_WWAN_MM_EXTRA_STATE_UNKNOWN: The state is not (yet) known
++ * @PHOSH_WWAN_MM_EXTRA_STATE_MEASURED: Registered with a recent signal quality
++ *
++ * The read-only state of a modem besides the tracked one.
++ */
++typedef enum {
++  PHOSH_WWAN_MM_EXTRA_STATE_ABSENT,
++  PHOSH_WWAN_MM_EXTRA_STATE_LOCKED,
++  PHOSH_WWAN_MM_EXTRA_STATE_OFFLINE,
++  PHOSH_WWAN_MM_EXTRA_STATE_UNKNOWN,
++  PHOSH_WWAN_MM_EXTRA_STATE_MEASURED,
++} PhoshWWanMMExtraState;
++
++guint                 phosh_wwan_mm_get_n_extra_modems (PhoshWWanMM  *self);
++PhoshWWanMMExtraState phosh_wwan_mm_get_extra_modem    (PhoshWWanMM  *self,
++                                                        guint         index,
++                                                        guint        *quality,
++                                                        const char  **access_tec,
++                                                        const char  **operator_name);
++
+ G_END_DECLS

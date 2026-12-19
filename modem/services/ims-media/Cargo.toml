@@ -1,0 +1,21 @@
+[package]
+name = "a22x-ims-media"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+exclude = ["/tests/**"]
+description = "IMS audio descriptions and synchronous group media and SIP ports"
+
+[dependencies]
+a22x-ims-dispatch = { path = "../ims-dispatch", default-features = false }
+
+[dev-dependencies]
+ims-call-out = { path = "../ims-call-out", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

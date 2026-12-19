@@ -1,0 +1,24 @@
+[package]
+name = "a22x-profile-io"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "MIT"
+description = "Descriptor-bound MM profile inputs, one-shot markers and two-pass settings"
+include = ["src/**", "tests/reference.py", "README.md", "Cargo.toml", "Cargo.lock"]
+
+[dependencies]
+a22x-profile-service = { path = "../profile-service" }
+a22x-profile-policy = { path = "../profile-policy" }
+a22x-profile-home = { path = "../profile-home" }
+a22x-profile-index = { path = "../profile-index" }
+dbus = "=0.9.12"
+libc = "0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

@@ -1,0 +1,181 @@
+{
+  "target": "debian-13",
+  "image": "debian:trixie",
+  "extra_sources": [
+    "deb http://deb.debian.org/debian trixie-backports main"
+  ],
+  "build_dep_release": "trixie-backports",
+  "note": "Use the target GTK on Ubuntu. Debian backports GTK and libadwaita for Phosh Mobile Settings while retaining the distribution GLib and GdkPixbuf. Both build the Phosh 0.59 portal and file selector with their upstream Cargo locks.",
+  "chain": [
+    {
+      "source": "gnome-pkg-tools",
+      "version": "0.22.13",
+      "archive": "debian",
+      "dsc_sha256": "7ec700edf2fb40cabacfd6e4fef6b462f8514623da94abe9ce4dc6c7eedad342"
+    },
+    {
+      "source": "gmobile",
+      "version": "0.7.5-1",
+      "archive": "debian",
+      "dsc_sha256": "fd750fd2b1f7eb7ee2533b725304027dd0a8b58c5541c14dc439ce690a41dfe0"
+    },
+    {
+      "source": "cellbroadcastd",
+      "version": "0.0.3-2",
+      "archive": "debian",
+      "dsc_sha256": "f83468919e4b69d0afd2ff1b9a9fcda1261ff37ae628604710bc282cde348914"
+    },
+    {
+      "source": "dconf",
+      "version": "51.0-2",
+      "archive": "debian",
+      "dsc_sha256": "310115ceac1594c043df3fd95325279b1834c84a408e34cb27a3a70a9920321f"
+    },
+    {
+      "source": "chatty",
+      "version": "0.8.9-2",
+      "archive": "ubuntu",
+      "dsc_sha256": "42c6d8853c85a410ee5d141aa422e940eed9fea3e877513ac84e0cbafc055d34",
+      "component": "universe"
+    },
+    {
+      "source": "gnome-calls",
+      "version": "51.1-1",
+      "archive": "debian",
+      "dsc_sha256": "b1136ea5fbf86f95834b5760c5c9c3dff57791cdbd29bea45828dd96d97f6d14",
+      "adapters": [
+        "a22x"
+      ]
+    },
+    {
+      "source": "libnotify",
+      "version": "0.8.9-1",
+      "archive": "debian",
+      "dsc_sha256": "af102a17d08d93db7f5c85371a6197e2729c67cb43c065f7cd1609d1d211425b"
+    },
+    {
+      "source": "gnome-settings-daemon",
+      "version": "51.0-2",
+      "archive": "debian",
+      "dsc_sha256": "c3afba85e98344be52a5bb001431242ade75035309e49493cc23228d717e0421"
+    },
+    {
+      "source": "libdrm",
+      "version": "2.4.134-3",
+      "archive": "debian",
+      "dsc_sha256": "14a47b201d672e1c3a4c13b105fb4c70d7265aab84948310ee5d1a30374171d5"
+    },
+    {
+      "source": "pixman",
+      "version": "0.46.4-1",
+      "archive": "debian",
+      "dsc_sha256": "cb83e2f57bff31103db1d6248cacf07862cf060fcbd651b03bdd4cafb61df62c"
+    },
+    {
+      "source": "wayland-protocols",
+      "version": "1.50-1",
+      "archive": "debian",
+      "dsc_sha256": "ecb8e5ffa8de72c27d3c9659f61c7583bcc843bb58f3cde33a1db2c1436e415e"
+    },
+    {
+      "source": "phoc",
+      "version": "0.59.0-1",
+      "archive": "debian",
+      "dsc_sha256": "0d6ad2dd6922963ce46301aa5388df5b6ad1744b2fbc904cbaab808af7ab099f",
+      "patches": "phoc-trixie"
+    },
+    {
+      "source": "phosh",
+      "version": "0.59.0-1",
+      "archive": "debian",
+      "dsc_sha256": "07c2e232cc8708de48b56d91e9e7daf515bf0d07b6d2e3deafd5df9cb8ba755c",
+      "adapters": [
+        "a22x"
+      ]
+    },
+    {
+      "source": "libsoup3",
+      "version": "3.6.6-1ubuntu0.3",
+      "archive": "ubuntu",
+      "component": "main",
+      "dsc_sha256": "00dccd45294b3211b4c92fddcf90cbe3509efb0678ea43efb2e57f1745dabb9a"
+    },
+    {
+      "source": "phosh-osk-stevia",
+      "version": "0.59.0-1",
+      "archive": "debian",
+      "dsc_sha256": "a22dd1f25a5034f9b0dafe7f06ac6424fa1284a244493e29a71c45bcdc8a37d6"
+    },
+    {
+      "source": "gtk4",
+      "version": "4.22.4+ds-0ubuntu0.2",
+      "archive": "ubuntu",
+      "dsc_sha256": "9ae5960dc91d51c6b9d3e2ffe497d92dad839c7535b0fbf8c6d8d22b66830f52",
+      "component": "main",
+      "build_dep_versions": {
+        "libgstreamer-plugins-bad1.0-dev": [
+          "1.28",
+          "1.26"
+        ]
+      }
+    },
+    {
+      "source": "libadwaita-1",
+      "version": "1.9.1-0ubuntu0.2",
+      "archive": "ubuntu",
+      "dsc_sha256": "0c1800bcab6f00d339cdf03ad563e6c7588671cdf6f7363a94dd2a7fa5fcdf2d",
+      "component": "main"
+    },
+    {
+      "source": "phosh-file-selector",
+      "version": "0.2.1-1",
+      "archive": "debian",
+      "dsc_sha256": "590fe2987ddecdb9ac4c1aac454dab2d22c8102462ee5b77d8508a1948a1aa45",
+      "cargo_locks": [
+        "Cargo.lock"
+      ]
+    },
+    {
+      "source": "xdg-desktop-portal-phosh",
+      "version": "0.59.0-1",
+      "archive": "debian",
+      "dsc_sha256": "2e802dc407888fffc2039cfc8d5c611f01019faa496c8c111ba0131778e46144",
+      "cargo_locks": [
+        "Cargo.lock",
+        "subprojects/pfs/Cargo.lock"
+      ],
+      "patches": "xdg-desktop-portal-phosh-trixie"
+    },
+    {
+      "source": "phosh-mobile-settings",
+      "version": "0.59.0-1",
+      "archive": "debian",
+      "dsc_sha256": "5bc1b79ca9d1762a84b8d9b957204adf1af5278f131dda9618e8d33a5f1574e6"
+    }
+  ],
+  "bd_rename": {
+    "libhandy-dev": "libhandy-1-dev",
+    "libevince-gtk3-dev": "libevince-dev",
+    "gir1.2-gcr-3-dev": "gir1.2-gcr-3"
+  },
+  "install": [
+    "libwayland-client0/trixie-backports",
+    "libwayland-egl1/trixie-backports",
+    "libwayland-server0/trixie-backports",
+    "libxkbcommon0/trixie-backports",
+    "libxkbregistry0/trixie-backports",
+    "libxkbcommon-x11-0/trixie-backports",
+    "chatty",
+    "gnome-calls",
+    "phoc",
+    "phosh",
+    "phosh-plugins",
+    "phosh-osk-stevia",
+    "libsoup-3.0-0",
+    "phosh-mobile-settings",
+    "xdg-desktop-portal-phosh",
+    "pfs-common",
+    "gnome-settings-daemon"
+  ],
+  "revision": 3
+}

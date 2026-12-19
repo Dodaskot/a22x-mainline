@@ -1,0 +1,21 @@
+Description: Allow unit tests to link the notification replacement code in
+ builds without a running shell.
+Forwarded: no
+Last-Update: 2026-12-15
+
+--- a/tests/stubs/phosh.c
++++ b/tests/stubs/phosh.c
+@@ -150,6 +150,13 @@
+ }
+
+
++PhoshCallsManager *
++phosh_shell_get_calls_manager (PhoshShell *self)
++{
++  return NULL;
++}
++
++
+ gboolean
+ phosh_shell_get_blanked (PhoshShell *self)
+ {

@@ -1,0 +1,93 @@
+From 395c6e8ebe64068383e55bf93e2aa53f493ed5b9 Mon Sep 17 00:00:00 2001
+From: Dodaskot <Dodaskot@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 08:51:59 +0100
+Subject: [PATCH 02/12] mm: ignore disconnected calls pending deletion when
+ checking for secondary calls
+
+Description: A disconnected call can stay in the call table while its
+ asynchronous DeleteCall waits for CallDeleted. It must not cause a new
+ incoming call to be hung up as an unsupported secondary call.
+ .
+ Port to 51.1: upstream 51.1 added a similar guard to dial()
+ ("FIXME: remove once add_call doesn't hang up secondary calls") which
+ refuses to create a call whenever the table is non-empty. Both checks now
+ share calls_mm_origin_has_live_call(), so a disconnected call awaiting
+ deletion no longer silently blocks redialling right after a hang-up.
+Author: Dodaskot <Dodaskot@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-15
+---
+ plugins/provider/mm/calls-mm-origin.c | 41 +++++++++++++++++++++------
+ 1 file changed, 32 insertions(+), 9 deletions(-)
+
+diff --git a/plugins/provider/mm/calls-mm-origin.c b/plugins/provider/mm/calls-mm-origin.c
+index 1cdf01b..a38b93f 100644
+--- a/plugins/provider/mm/calls-mm-origin.c
++++ b/plugins/provider/mm/calls-mm-origin.c
+@@ -328,6 +328,26 @@ dial_cb (MMModemVoice  *voice,
+ }
+ 
+ 
++/* Secondary calls are unsupported. A disconnected call can remain in
++ * self->calls while its asynchronous DeleteCall is waiting for CallDeleted. */
++static gboolean
++calls_mm_origin_has_live_call (CallsMMOrigin *self,
++                               CallsMMCall   *except)
++{
++  GHashTableIter iter;
++  gpointer other_call;
++
++  g_hash_table_iter_init (&iter, self->calls);
++  while (g_hash_table_iter_next (&iter, NULL, &other_call)) {
++    if (other_call != except &&
++        calls_call_get_state (CALLS_CALL (other_call)) != CALLS_CALL_STATE_DISCONNECTED)
++      return TRUE;
++  }
++
++  return FALSE;
++}
++
++
+ static void
+ dial (CallsOrigin *origin,
+       const char  *number)
+@@ -337,9 +357,12 @@ dial (CallsOrigin *origin,
+ 
+   g_assert (self->voice != NULL);
+ 
+-  /* FIXME: remove once add_call doesn't hang up secondary calls */
+-  if (g_hash_table_size (self->calls) >= 1)
++  /* FIXME: remove once add_call doesn't hang up secondary calls.
++   * Disconnected calls waiting for CallDeleted do not count. */
++  if (calls_mm_origin_has_live_call (self, NULL)) {
++    g_debug ("Not dialing on `%s': another call is in progress", self->name);
+     return;
++  }
+ 
+   call_props = mm_call_properties_new ();
+   mm_call_properties_set_number (call_props, number);
+@@ -485,17 +508,17 @@ add_call (CallsMMOrigin *self,
+   g_signal_emit_by_name (CALLS_ORIGIN (self), "call-added",
+                          CALLS_CALL (call));
+ 
++  g_debug ("Call `%s' added", path);
++
+   if (mm_call_get_state (mm_call) == MM_CALL_STATE_TERMINATED) {
+-    /* Delete any remnant disconnected call */
++    /* Delete any remnant disconnected call. */
+     delete_call (self, call);
++    return;
+   }
+ 
+-  g_debug ("Call `%s' added", path);
+-
+-  /* FIXME: Hang up the call, since accepting a secondary call does not currently work.
+-   * CallsMMCall[28822]: WARNING: Error accepting ModemManager call to `+4916XXXXXXXX': GDBus.Error:org.freedesktop.ModemManager1.Error.Core.Failed: This call was not ringing, cannot accept
+-   */
+-  if (g_hash_table_size (self->calls) > 1)
++  /* Secondary calls are unsupported. A disconnected call can remain here
++   * while its asynchronous DeleteCall is waiting for CallDeleted. */
++  if (calls_mm_origin_has_live_call (self, call))
+     calls_call_hang_up (CALLS_CALL (call));
+ }
+ 

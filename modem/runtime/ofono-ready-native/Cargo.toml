@@ -1,0 +1,22 @@
+[package]
+name = "a22x-ofono-ready"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "GPL-2.0-or-later"
+description = "Read-only startup check for the supervised A22x oFono owner"
+
+[dependencies]
+dbus = "0.9.12"
+libc = "0.2"
+
+# W10: a static musl build carries its own libdbus (built from the crate's
+# vendored sources); glibc builds keep the system's libdbus-1.so.3.
+[target.'cfg(target_env = "musl")'.dependencies]
+libdbus-sys = { version = "=0.2.7", features = ["vendored"] }
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+strip = "symbols"

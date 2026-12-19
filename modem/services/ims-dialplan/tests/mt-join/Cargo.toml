@@ -1,0 +1,27 @@
+[package]
+name = "ims-dialplan-mt-tests"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "MIT"
+description = "In-memory incoming INVITE and MM voice composition tests"
+
+[[test]]
+name = "compose"
+path = "compose.rs"
+
+[dev-dependencies]
+ims-dialplan = { path = "../.." }
+a22x-ims-dispatch = { path = "../../../ims-dispatch", default-features = false }
+a22x-ims-incoming = { path = "../../../ims-incoming", default-features = false }
+a22x-ims-ports = { path = "../../../ims-ports", default-features = false }
+a22x-ims-worker = { path = "../../../ims-worker", default-features = false }
+a22x-voice-service = { path = "../../../voice-service", default-features = false }
+a22x-telephony = { path = "../../../native", default-features = false }
+
+[profile.test]
+debug = 0
+incremental = false
+opt-level = "s"
+overflow-checks = true

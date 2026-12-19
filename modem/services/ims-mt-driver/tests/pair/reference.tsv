@@ -1,0 +1,256 @@
+1	cancel_codes	none	none none
+1	cancel_codes	bounds	100 127
+1	cancel_codes	bounds_reverse	699 1
+1	cancel_codes	duplicates	488 19
+1	cancel_codes	conflict	multiple multiple
+1	cancel_codes	invalid	none none
+1	cancel_codes	ignore_text	487 none
+1	cancel_codes	folded	503 16
+1	cancel_codes	unterminated	486 none
+1	cancel_codes	quoted_cause	none 31
+1	cancel_codes	body_only	none none
+1	cancel_codes	before_body	none 16
+1	cancel_relation	exact	same
+1	cancel_relation	case_host	same
+1	cancel_relation	cseq_padding	same
+1	cancel_relation	seq	cseq-differs
+1	cancel_relation	method_case	unknown
+1	cancel_relation	too_long	unknown
+1	cancel_relation	bad_top	unknown
+1	cancel_relation	malformed_protocol	unknown
+1	cancel_relation	missing_branch	unknown
+1	cancel_relation	duplicate_branch	unknown
+1	cancel_relation	bad_cookie	unknown
+1	cancel_relation	foreign	via-differs
+1	cancel_relation	compact	same
+1	cancel_relation	long_precedence	same
+1	cancel_relation	quoted_via	same
+1	cancel_relation	second_via	same
+1	cancel_relation	quoted_unfinished	unknown
+1	elapsed	zero	seconds=0.000000000
+1	mt_clock	zero	0
+1	elapsed	subsecond	seconds=0.123456789
+1	mt_clock	subsecond	123456789
+1	elapsed	suspend	seconds=95.125000000
+1	mt_clock	suspend	95125000000
+1	elapsed	large	seconds=4000000.000000000
+1	mt_clock	large	4000000000000000
+1	elapsed	os	error=OSError
+1	mt_clock	os	None
+1	elapsed	absent	error=AttributeError
+1	mt_clock	absent	None
+1	elapsed	type	error=TypeError
+1	mt_clock	type	None
+1	elapsed	value	error=ValueError
+1	mt_clock	value	None
+1	elapsed	overflow	error=OverflowError
+1	mt_clock	overflow	None
+1	offer_age	future	future
+1	offer_age	skew	lt3
+1	offer_age	now	lt3
+1	offer_age	short	lt3
+1	offer_age	three	lt15
+1	offer_age	recent	lt15
+1	offer_age	fifteen	lt46
+1	offer_age	late	lt46
+1	offer_age	old	older
+1	offer_age	leap	lt3
+1	offer_age	non_leap	invalid
+1	offer_age	prior	lt3
+1	offer_age	zero_year	lt3
+1	offer_age	short_year	lt3
+1	offer_age	bad_month	invalid
+1	offer_age	bad_day	invalid
+1	offer_age	bad_second	invalid
+1	offer_age	bad_time	invalid
+1	offer_age	bad_shape	invalid
+1	offer_age	two_parts	lt3
+1	offer_age	not_ascii	invalid
+1	offer_age	absent	absent
+1	offer_age	wall_lost	invalid
+1	offer_age	duplicate	invalid
+1	offer_age	body	absent
+1	arrival	absent	None
+1	arrival	unknown	None
+1	arrival	zero	0
+1	arrival	age_equal	0
+1	arrival	valid	455
+1	arrival	negative_age	None
+1	arrival	negative_rx	None
+1	arrival	older_than_boot	None
+1	report_mt_timing	normal	MT timing ms invite_rx 10 invite_dispatch 50 ring 350 notify 10 cancel_rx 40 cancel_dispatch 230
+1	report_mt_timing	sink_failure	MT timing ms invite_rx 10 invite_dispatch 50 ring 350 notify 10 cancel_rx 40 cancel_dispatch 230
+1	report_mt_timing	missing	MT timing ms invite_rx unknown invite_dispatch unknown ring unknown notify unknown cancel_rx unknown cancel_dispatch unknown
+1	report_mt_timing	missing_dispatch	MT timing ms invite_rx unknown invite_dispatch unknown ring unknown notify 10 cancel_rx unknown cancel_dispatch unknown
+1	report_mt_timing	no_ring	MT timing ms invite_rx 10 invite_dispatch 50 ring unknown notify unknown cancel_rx 40 cancel_dispatch 230
+1	report_mt_timing	unknown_age	MT timing ms invite_rx unknown invite_dispatch 50 ring 350 notify 10 cancel_rx 40 cancel_dispatch 230
+1	report_mt_timing	late	MT timing ms invite_rx unknown invite_dispatch unknown ring unknown notify unknown cancel_rx 40 cancel_dispatch unknown
+1	report_mt_timing	near_limit	MT timing ms invite_rx 59999 invite_dispatch 59999 ring 59999 notify 59999 cancel_rx unknown cancel_dispatch unknown
+1	report_mt_timing	negative	MT timing ms invite_rx 10 invite_dispatch unknown ring unknown notify unknown cancel_rx 40 cancel_dispatch unknown
+1	report_mt_timing	floor	MT timing ms invite_rx 10 invite_dispatch 0 ring 1 notify 1 cancel_rx 40 cancel_dispatch 0
+1	report_offer	sink_failure	MT offer ms trying 20 prepare 130 rx_to_ring 410 rx_to_cancel 990 reliable 0 preconditions 0 history 0 date lt15
+1	report_offer	normal	MT offer ms trying 20 prepare 130 rx_to_ring 410 rx_to_cancel 990 reliable 0 preconditions 0 history 0 date lt15
+1	report_offer	history	MT offer ms trying 20 prepare 130 rx_to_ring 410 rx_to_cancel 990 reliable 1 preconditions 0 history 1 date absent
+1	report_offer	diversion	MT offer ms trying 20 prepare 130 rx_to_ring 410 rx_to_cancel 990 reliable 1 preconditions 1 history 1 date absent
+1	report_offer	unknown	MT offer ms trying unknown prepare unknown rx_to_ring unknown rx_to_cancel unknown reliable 0 preconditions 1 history 0 date invalid
+1	report_offer	late	MT offer ms trying unknown prepare 59999 rx_to_ring unknown rx_to_cancel 59999 reliable 1 preconditions 1 history 0 date older
+1	report_offer	negative	MT offer ms trying unknown prepare unknown rx_to_ring unknown rx_to_cancel unknown reliable 1 preconditions 0 history 0 date absent
+1	report_offer	early_cancel	MT offer ms trying 20 prepare unknown rx_to_ring unknown rx_to_cancel 990 reliable 0 preconditions 0 history 0 date lt15
+1	report_offer	invalid_age	MT offer ms trying unknown prepare 130 rx_to_ring unknown rx_to_cancel unknown reliable 0 preconditions 0 history 0 date future
+1	Ims.queued_cancel	first	selected=Some(0) pending=[1] reads=0 unread=1
+1	Ims.queued_cancel	pending_middle	selected=Some(2) pending=[0, 1, 3] reads=0 unread=1
+1	Ims.queued_cancel	network	selected=Some(5) pending=[0, 1, 2, 3, 4] reads=5 unread=1
+1	Ims.queued_cancel	late	selected=None pending=[0, 1] reads=3 unread=0
+1	Ims.queued_cancel	empty	selected=None pending=[] reads=1 unread=0
+1	Ims.queued_cancel	full	selected=None pending=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] reads=0 unread=1
+1	Ims.queued_cancel	full_match	selected=Some(31) pending=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30] reads=0 unread=1
+1	Ims.queued_cancel	one_space	selected=None pending=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] reads=1 unread=1
+1	Ims.queued_cancel	eighth	selected=Some(7) pending=[0, 1, 2, 3, 4, 5, 6] reads=8 unread=0
+1	Ims.queued_cancel	ninth	selected=None pending=[0, 1, 2, 3, 4, 5, 6, 7, 8] reads=8 unread=1
+1	Ims.queued_cancel	padded	selected=Some(0) pending=[] reads=0 unread=0
+1	Ims.queued_cancel	ten_digits	selected=Some(0) pending=[] reads=0 unread=0
+1	Ims.queued_cancel	zero	selected=Some(0) pending=[] reads=0 unread=0
+1	Ims.queued_cancel	missing_branch	selected=None pending=[0] reads=0 unread=1
+1	Ims.queued_cancel	missing_id	selected=None pending=[0] reads=0 unread=1
+1	Ims.queued_cancel	malformed_cseq	selected=None pending=[0] reads=0 unread=1
+1	Ims.queued_cancel	compact	selected=None pending=[0] reads=0 unread=0
+1	Ims.queued_cancel	compact_invite	selected=None pending=[0] reads=0 unread=0
+1	Ims.queued_cancel	compact_cancel	selected=None pending=[0] reads=1 unread=0
+1	Ims.queued_cancel	short_id	selected=None pending=[0] reads=1 unread=0
+1	Ims.queued_cancel	short_via	selected=None pending=[0] reads=1 unread=0
+1	Ims.queued_cancel	top_via_invite	selected=Some(0) pending=[] reads=0 unread=0
+1	Ims.queued_cancel	top_via_cancel	selected=Some(0) pending=[] reads=0 unread=0
+1	Ims.queued_cancel	multiple_call_id_invite	selected=Some(0) pending=[] reads=0 unread=0
+1	Ims.queued_cancel	multiple_call_id_cancel	selected=Some(0) pending=[] reads=0 unread=0
+1	Ims.queued_cancel	multiple_id_mixed	selected=Some(0) pending=[] reads=0 unread=1
+1	Ims.queued_cancel	multiple_cseq_invite	selected=Some(0) pending=[] reads=0 unread=0
+1	Ims.queued_cancel	multiple_cseq_cancel	selected=Some(0) pending=[] reads=0 unread=0
+1	Ims.queued_cancel	ambiguous_network	selected=Some(1) pending=[0] reads=1 unread=1
+2	cancel_codes	none	none none
+2	cancel_codes	bounds	100 127
+2	cancel_codes	bounds_reverse	699 1
+2	cancel_codes	duplicates	488 19
+2	cancel_codes	conflict	multiple multiple
+2	cancel_codes	invalid	none none
+2	cancel_codes	ignore_text	487 none
+2	cancel_codes	folded	503 16
+2	cancel_codes	unterminated	486 none
+2	cancel_codes	quoted_cause	none 31
+2	cancel_codes	body_only	none none
+2	cancel_codes	before_body	none 16
+2	cancel_relation	exact	same
+2	cancel_relation	case_host	same
+2	cancel_relation	cseq_padding	same
+2	cancel_relation	seq	cseq-differs
+2	cancel_relation	method_case	unknown
+2	cancel_relation	too_long	unknown
+2	cancel_relation	bad_top	unknown
+2	cancel_relation	malformed_protocol	unknown
+2	cancel_relation	missing_branch	unknown
+2	cancel_relation	duplicate_branch	unknown
+2	cancel_relation	bad_cookie	unknown
+2	cancel_relation	foreign	via-differs
+2	cancel_relation	compact	same
+2	cancel_relation	long_precedence	same
+2	cancel_relation	quoted_via	same
+2	cancel_relation	second_via	same
+2	cancel_relation	quoted_unfinished	unknown
+2	elapsed	zero	seconds=0.000000000
+2	mt_clock	zero	0
+2	elapsed	subsecond	seconds=0.123456789
+2	mt_clock	subsecond	123456789
+2	elapsed	suspend	seconds=95.125000000
+2	mt_clock	suspend	95125000000
+2	elapsed	large	seconds=4000000.000000000
+2	mt_clock	large	4000000000000000
+2	elapsed	os	error=OSError
+2	mt_clock	os	None
+2	elapsed	absent	error=AttributeError
+2	mt_clock	absent	None
+2	elapsed	type	error=TypeError
+2	mt_clock	type	None
+2	elapsed	value	error=ValueError
+2	mt_clock	value	None
+2	elapsed	overflow	error=OverflowError
+2	mt_clock	overflow	None
+2	offer_age	future	future
+2	offer_age	skew	lt3
+2	offer_age	now	lt3
+2	offer_age	short	lt3
+2	offer_age	three	lt15
+2	offer_age	recent	lt15
+2	offer_age	fifteen	lt46
+2	offer_age	late	lt46
+2	offer_age	old	older
+2	offer_age	leap	lt3
+2	offer_age	non_leap	invalid
+2	offer_age	prior	lt3
+2	offer_age	zero_year	lt3
+2	offer_age	short_year	lt3
+2	offer_age	bad_month	invalid
+2	offer_age	bad_day	invalid
+2	offer_age	bad_second	invalid
+2	offer_age	bad_time	invalid
+2	offer_age	bad_shape	invalid
+2	offer_age	two_parts	lt3
+2	offer_age	not_ascii	invalid
+2	offer_age	absent	absent
+2	offer_age	wall_lost	invalid
+2	offer_age	duplicate	invalid
+2	offer_age	body	absent
+2	arrival	absent	None
+2	arrival	unknown	None
+2	arrival	zero	0
+2	arrival	age_equal	0
+2	arrival	valid	455
+2	arrival	negative_age	None
+2	arrival	negative_rx	None
+2	arrival	older_than_boot	None
+2	report_mt_timing	normal	MT timing ms invite_rx 10 invite_dispatch 50 ring 350 notify 10 cancel_rx 40 cancel_dispatch 230
+2	report_mt_timing	sink_failure	MT timing ms invite_rx 10 invite_dispatch 50 ring 350 notify 10 cancel_rx 40 cancel_dispatch 230
+2	report_mt_timing	missing	MT timing ms invite_rx unknown invite_dispatch unknown ring unknown notify unknown cancel_rx unknown cancel_dispatch unknown
+2	report_mt_timing	missing_dispatch	MT timing ms invite_rx unknown invite_dispatch unknown ring unknown notify 10 cancel_rx unknown cancel_dispatch unknown
+2	report_mt_timing	no_ring	MT timing ms invite_rx 10 invite_dispatch 50 ring unknown notify unknown cancel_rx 40 cancel_dispatch 230
+2	report_mt_timing	unknown_age	MT timing ms invite_rx unknown invite_dispatch 50 ring 350 notify 10 cancel_rx 40 cancel_dispatch 230
+2	report_mt_timing	late	MT timing ms invite_rx unknown invite_dispatch unknown ring unknown notify unknown cancel_rx 40 cancel_dispatch unknown
+2	report_mt_timing	near_limit	MT timing ms invite_rx 59999 invite_dispatch 59999 ring 59999 notify 59999 cancel_rx unknown cancel_dispatch unknown
+2	report_mt_timing	negative	MT timing ms invite_rx 10 invite_dispatch unknown ring unknown notify unknown cancel_rx 40 cancel_dispatch unknown
+2	report_mt_timing	floor	MT timing ms invite_rx 10 invite_dispatch 0 ring 1 notify 1 cancel_rx 40 cancel_dispatch 0
+2	report_offer	sink_failure	MT offer ms trying 20 prepare 130 rx_to_ring 410 rx_to_cancel 990 reliable 0 preconditions 0 history 0 date lt15
+2	report_offer	normal	MT offer ms trying 20 prepare 130 rx_to_ring 410 rx_to_cancel 990 reliable 0 preconditions 0 history 0 date lt15
+2	report_offer	history	MT offer ms trying 20 prepare 130 rx_to_ring 410 rx_to_cancel 990 reliable 1 preconditions 0 history 1 date absent
+2	report_offer	diversion	MT offer ms trying 20 prepare 130 rx_to_ring 410 rx_to_cancel 990 reliable 1 preconditions 1 history 1 date absent
+2	report_offer	unknown	MT offer ms trying unknown prepare unknown rx_to_ring unknown rx_to_cancel unknown reliable 0 preconditions 1 history 0 date invalid
+2	report_offer	late	MT offer ms trying unknown prepare 59999 rx_to_ring unknown rx_to_cancel 59999 reliable 1 preconditions 1 history 0 date older
+2	report_offer	negative	MT offer ms trying unknown prepare unknown rx_to_ring unknown rx_to_cancel unknown reliable 1 preconditions 0 history 0 date absent
+2	report_offer	early_cancel	MT offer ms trying 20 prepare unknown rx_to_ring unknown rx_to_cancel 990 reliable 0 preconditions 0 history 0 date lt15
+2	report_offer	invalid_age	MT offer ms trying unknown prepare 130 rx_to_ring unknown rx_to_cancel unknown reliable 0 preconditions 0 history 0 date future
+2	Ims.queued_cancel	first	selected=Some(0) pending=[1] reads=0 unread=1
+2	Ims.queued_cancel	pending_middle	selected=Some(2) pending=[0, 1, 3] reads=0 unread=1
+2	Ims.queued_cancel	network	selected=Some(5) pending=[0, 1, 2, 3, 4] reads=5 unread=1
+2	Ims.queued_cancel	late	selected=None pending=[0, 1] reads=3 unread=0
+2	Ims.queued_cancel	empty	selected=None pending=[] reads=1 unread=0
+2	Ims.queued_cancel	full	selected=None pending=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] reads=0 unread=1
+2	Ims.queued_cancel	full_match	selected=Some(31) pending=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30] reads=0 unread=1
+2	Ims.queued_cancel	one_space	selected=None pending=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] reads=1 unread=1
+2	Ims.queued_cancel	eighth	selected=Some(7) pending=[0, 1, 2, 3, 4, 5, 6] reads=8 unread=0
+2	Ims.queued_cancel	ninth	selected=None pending=[0, 1, 2, 3, 4, 5, 6, 7, 8] reads=8 unread=1
+2	Ims.queued_cancel	padded	selected=Some(0) pending=[] reads=0 unread=0
+2	Ims.queued_cancel	ten_digits	selected=Some(0) pending=[] reads=0 unread=0
+2	Ims.queued_cancel	zero	selected=Some(0) pending=[] reads=0 unread=0
+2	Ims.queued_cancel	missing_branch	selected=None pending=[0] reads=0 unread=1
+2	Ims.queued_cancel	missing_id	selected=None pending=[0] reads=0 unread=1
+2	Ims.queued_cancel	malformed_cseq	selected=None pending=[0] reads=0 unread=1
+2	Ims.queued_cancel	compact	selected=None pending=[0] reads=0 unread=0
+2	Ims.queued_cancel	compact_invite	selected=None pending=[0] reads=0 unread=0
+2	Ims.queued_cancel	compact_cancel	selected=None pending=[0] reads=1 unread=0
+2	Ims.queued_cancel	short_id	selected=None pending=[0] reads=1 unread=0
+2	Ims.queued_cancel	short_via	selected=None pending=[0] reads=1 unread=0
+2	Ims.queued_cancel	top_via_invite	selected=Some(0) pending=[] reads=0 unread=0
+2	Ims.queued_cancel	top_via_cancel	selected=Some(0) pending=[] reads=0 unread=0
+2	Ims.queued_cancel	multiple_call_id_invite	selected=Some(0) pending=[] reads=0 unread=0
+2	Ims.queued_cancel	multiple_call_id_cancel	selected=Some(0) pending=[] reads=0 unread=0
+2	Ims.queued_cancel	multiple_id_mixed	selected=Some(0) pending=[] reads=0 unread=1
+2	Ims.queued_cancel	multiple_cseq_invite	selected=Some(0) pending=[] reads=0 unread=0
+2	Ims.queued_cancel	multiple_cseq_cancel	selected=Some(0) pending=[] reads=0 unread=0
+2	Ims.queued_cancel	ambiguous_network	selected=Some(1) pending=[0] reads=1 unread=1

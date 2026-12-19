@@ -1,0 +1,20 @@
+[package]
+name = "a22x-n084-io"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "GPL-2.0-or-later"
+description = "Bounded n084 snapshots and single-writer transactions for A22x MM"
+
+[dependencies]
+a22x-telephony = { path = "../native", default-features = false }
+a22x-mm-core = { path = "../native/mm-core" }
+libc = "0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true

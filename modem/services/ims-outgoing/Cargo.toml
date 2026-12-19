@@ -1,0 +1,27 @@
+[package]
+name = "a22x-ims-outgoing"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+exclude = ["tests"]
+description = "Typed, generation-bound outgoing configuration for the A22x IMS service"
+
+[dependencies]
+a22x-ims-ports = { path = "../ims-ports", default-features = false }
+
+[dev-dependencies]
+a22x-ims-adapters = { path = "../ims-worker/adapters", default-features = false }
+a22x-ims-mo-driver = { path = "../ims-mo-driver", default-features = false }
+a22x-ims-media = { path = "../ims-media", default-features = false }
+ims-call-out = { path = "../ims-call-out", default-features = false }
+a22x-ims-dispatch = { path = "../ims-dispatch", default-features = false }
+a22x-ims-service = { path = "../ims-service", default-features = false }
+libc = "=0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

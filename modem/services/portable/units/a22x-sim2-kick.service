@@ -1,0 +1,9 @@
+[Unit]
+Description=A22x one bounded SIM2 startup check
+After=a22x-modemd.service
+Requisite=a22x-modemd.service
+
+[Service]
+Type=oneshot
+Environment=A22X_RUNTIME=/run/a22x-selected
+ExecStart=/usr/bin/python3 -IB /run/a22x/libexec/a22x-runtime.py sim2-kick

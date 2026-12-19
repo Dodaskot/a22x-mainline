@@ -11,6 +11,11 @@ attached to the GitHub releases).
 > [docs/PROVENANCE.md](docs/PROVENANCE.md) for the published baseline.
 
 Linux 7.2 port for the Samsung Galaxy A22 5G, MediaTek MT6833 (Dimensity 700).
+
+**Modem (19.12.2026):** mobile data, VoLTE calls, SMS and dual-SIM standby work on mainline
+Linux with the driver in [modem/](modem/README.md) ([українською](modem/README.uk.md)): one
+BOOT for Debian, Arch Linux ARM, Mobian, Fedora, Ubuntu and Manjaro installed side by side by
+Mainline Recovery, with Phosh, Plasma Mobile or Lomiri.
 It boots from the stock Samsung LK bootloader as an ordinary `boot.img`:
 no bootloader, modem or other partition is replaced. The userspace used
 for the published setup is Arch Linux ARM with Phosh. The latest modem

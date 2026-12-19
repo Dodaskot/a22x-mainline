@@ -1,0 +1,6 @@
+0001-generic-notify-manager-Update-the-category-when-replacing-a-.patch
+0002-generic-notify-Wake-the-screen-once-for-a-replaced-Chatty-SM.patch
+0003-generic-wwan-mm-Track-several-ModemManager-modems-and-show-e.patch
+0005-call-show-the-origin-label-from-Calls.patch
+0006-wwan-separate-registration-roaming-and-signal-quality.patch
+0007-tests-provide-the-notification-call-manager-stub.patch

@@ -1,0 +1,7 @@
+bin/a22x-sim
+lib/a22x-modem/a22x-callaudio
+lib/a22x-modem/a22x-notify
+lib/a22x-modem/a22x-sim2-kick
+lib/a22x-modem/a22x-voice
+libexec/a22x-hfp/a22x-hfp-bridge
+libexec/a22x-hfp/hfp-select

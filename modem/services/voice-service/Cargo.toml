@@ -1,0 +1,27 @@
+[package]
+name = "a22x-voice-service"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "MM voice admission, CS events and IMS call publication over a shared backend"
+exclude = ["tests"]
+
+[dependencies]
+a22x-telephony = { path = "../native", default-features = false }
+a22x-voice-core = { path = "../voice-core", default-features = false }
+a22x-audio-core = { path = "../audio-core", default-features = false }
+a22x-ims-service = { path = "../ims-service", default-features = false }
+
+[dev-dependencies]
+a22x-ims-channel-native = { path = "../ims-channel-native", default-features = false }
+a22x-ims-runtime = { path = "../ims-runtime", default-features = false }
+a22x-ims-dispatch = { path = "../ims-dispatch", default-features = false }
+a22x-ussd-service = { path = "../ussd-service", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true

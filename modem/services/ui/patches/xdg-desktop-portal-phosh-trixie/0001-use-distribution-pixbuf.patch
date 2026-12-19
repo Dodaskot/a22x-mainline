@@ -1,0 +1,18 @@
+Description: Build the 0.59 portal on the Debian 13 GdkPixbuf API
+ The C notification backend uses the stream constructor and pixel access
+ available in Debian 13. Keep the system's maintained GdkPixbuf packages.
+ Check the API at build time to prevent accidentally using 2.44 additions.
+ Upstream change b629b09e85c35425724f758a6bdc4991b8aae147 switched this
+ backend from GDK to GdkPixbuf. No other C portal uses GdkPixbuf.
+Forwarded: not-needed
+--- a/meson.build
++++ b/meson.build
+@@ -114,5 +114,7 @@
+ fontconfig_dep = dependency('fontconfig')
+-gdk_pixbuf_dep = dependency('gdk-pixbuf-2.0', version: '>= 2.44')
++gdk_pixbuf_dep = dependency('gdk-pixbuf-2.0', version: '>= 2.42')
++add_project_arguments('-DGDK_PIXBUF_VERSION_MIN_REQUIRED=GDK_PIXBUF_VERSION_2_40',
++                      '-DGDK_PIXBUF_VERSION_MAX_ALLOWED=GDK_PIXBUF_VERSION_2_40', language: 'c')
+ gio_dep = dependency('gio-2.0', version: glib_ver_cmp)
+ gio_unix_dep = dependency('gio-unix-2.0', version: glib_ver_cmp)
+ glib_dep = dependency('glib-2.0', version: glib_ver_cmp)

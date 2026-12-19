@@ -1,0 +1,26 @@
+[package]
+name = "a22x-inbox-comparison"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[[bin]]
+name = "inbox-receive"
+path = "driver.rs"
+
+[dependencies]
+a22x-inbox-service = { path = "../.." }
+a22x-sms-service = { path = "../../../sms-service" }
+a22x-telephony = { path = "../../../native", default-features = false, features = ["sms-store"] }
+dbus = "0.9.12"
+
+[dev-dependencies]
+a22x-sms-service = { path = "../../../sms-service", features = ["d18-records"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

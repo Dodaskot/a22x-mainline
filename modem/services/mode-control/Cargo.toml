@@ -1,0 +1,22 @@
+[package]
+name = "a22x-mode-control"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "GPL-2.0-or-later"
+description = "Verified DDS radio modes within a single A22x controller transaction"
+
+[dependencies]
+a22x-network-core = { path = "../network-core" }
+a22x-radio-core = { path = "../radio-core" }
+a22x-profile-home = { path = "../profile-home" }
+a22x-n084-io = { path = "../n084-io" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true
+panic = "abort"

@@ -1,0 +1,94 @@
+[package]
+name = "a22x-telephony"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+publish = false
+description = "Typed A22x telephony state and offline protocol replay"
+
+[lib]
+name = "a22x_telephony"
+
+[[bin]]
+name = "a22x-replay"
+path = "src/bin/replay.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true
+
+[features]
+# Optional store uses stable std::fs::File::try_lock (Rust 1.89+).
+sms-store = ["dep:libc"]
+passive = ["dep:libc"]
+# Collector ownership uses File::try_lock on Rust 1.89+.
+sim-collector = ["dep:libc"]
+ofono-adapter = ["dep:dbus", "dep:libc"]
+ofono-bridge = ["dep:dbus"]
+# The opt-in profile holds the state directory lock with Rust 1.89+.
+ofono-owner = ["dep:dbus"]
+mm-check = ["dep:dbus", "dep:libc"]
+private-bus = ["dep:dbus", "dep:libc"]
+call-audio = ["dep:dbus", "dep:libc"]
+
+[dependencies]
+libc = { version = "0.2", optional = true }
+dbus = { version = "0.9.12", optional = true }
+
+[[bin]]
+name = "a22x-replay-bus"
+path = "src/bin/private_bus/main.rs"
+required-features = ["private-bus"]
+
+[[example]]
+name = "sim_oracle"
+path = "examples/sim_oracle.rs"
+required-features = ["sim-collector"]
+
+[[example]]
+name = "store_oracle"
+path = "examples/store_oracle.rs"
+required-features = ["sms-store"]
+
+[[bin]]
+name = "a22x-sim"
+path = "src/bin/sim/main.rs"
+required-features = ["sim-collector"]
+
+[[bin]]
+name = "a22x-observe"
+path = "src/bin/observe.rs"
+required-features = ["passive"]
+
+[[bin]]
+name = "a22x-ofono-view"
+path = "src/bin/ofono/main.rs"
+required-features = ["ofono-adapter"]
+
+[[bin]]
+name = "a22x-callaudio"
+path = "src/bin/callaudio/main.rs"
+required-features = ["call-audio"]
+
+[[bin]]
+name = "a22x-mm-check"
+path = "src/bin/mm_check/main.rs"
+required-features = ["mm-check"]
+
+[[bin]]
+name = "a22x-ofono-owner"
+path = "src/bin/ofono_owner/main.rs"
+required-features = ["ofono-owner"]
+
+[[bin]]
+name = "a22x-ofono-trial"
+path = "src/bin/ofono_owner/trial.rs"
+required-features = ["ofono-owner"]
+
+[[bin]]
+name = "a22x-ofono-bridge"
+path = "src/bin/ofono_bridge/main.rs"
+required-features = ["ofono-bridge"]

@@ -1,0 +1,14 @@
+[package]
+name = "a22x-ims-volte-call"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Pure outgoing IMS call transaction and dialog state for A22x"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true

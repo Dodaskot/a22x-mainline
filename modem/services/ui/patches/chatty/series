@@ -1,0 +1,7 @@
+0001-contact-provider-Correct-vCard-attributes-fetch-for-.patch
+0002-mm-Mark-received-text-SMS-for-the-x-phosh.sms.receiv.patch
+0003-mm-Let-the-user-choose-the-SIM-card-when-several-mod.patch
+0004-mm-a22x-Offer-a-modem-for-SMS-only-if-its-Messaging-.patch
+0005-history-remember-the-origin-of-each-SMS.patch
+0006-notifications-disambiguate-identical-senders-on-different-SIMs.patch
+0007-mm-revalidate-discovered-lines-and-prefer-SMS-independently.patch

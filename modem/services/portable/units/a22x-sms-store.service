@@ -1,0 +1,13 @@
+[Unit]
+Description=A22x incoming SMS storage
+Requires=a22x-uapi.service
+After=a22x-uapi.service
+
+[Service]
+Environment=A22X_RUNTIME=/run/a22x-selected
+ExecStart=/bin/sh /run/a22x-selected/lib/a22x-modem/sms_store.sh
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

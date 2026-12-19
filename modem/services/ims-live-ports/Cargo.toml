@@ -1,0 +1,30 @@
+[package]
+name = "a22x-ims-live-ports"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Two-slot IMS runtime ports for the A22x MM owner"
+exclude = ["tests"]
+
+[dependencies]
+a22x-ims-incoming = { path = "../ims-incoming", default-features = false }
+a22x-ims-media = { path = "../ims-media", default-features = false }
+a22x-ims-outgoing = { path = "../ims-outgoing", default-features = false }
+a22x-ims-ports = { path = "../ims-ports", default-features = false }
+a22x-ims-registration = { path = "../ims-registration", default-features = false }
+ims-dialplan = { path = "../ims-dialplan", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.191"
+
+[dev-dependencies]
+a22x-ims-runtime = { path = "../ims-runtime", default-features = false }
+ims-call-out = { path = "../ims-call-out", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

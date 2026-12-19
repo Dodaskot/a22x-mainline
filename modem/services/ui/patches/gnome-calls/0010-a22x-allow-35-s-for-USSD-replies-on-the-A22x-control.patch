@@ -1,0 +1,31 @@
+Description: Allow longer USSD replies only with the A22x modem plugin. Based on b7e44da.
+Forwarded: not-needed
+Last-Update: 2026-12-15
+
+--- a/plugins/provider/mm/calls-mm-origin.c
++++ b/plugins/provider/mm/calls-mm-origin.c
+@@ -1102,12 +1102,24 @@
+ static void
+ call_mm_ussd_changed_cb (CallsMMOrigin *self)
+ {
++  g_autoptr (MMModem) modem = NULL;
++
+   g_assert (CALLS_IS_MM_ORIGIN (self));
+
+   g_clear_signal_handler (&self->ussd_handle_id, self->ussd);
+
+   g_clear_object (&self->ussd);
+   self->ussd = mm_object_get_modem_3gpp_ussd (self->mm_obj);
++
++  /* The A22x controller allows up to 30 s before returning its own
++   * refusal. Leave longer timeouts and other modem plugins untouched. */
++  modem = mm_object_get_modem (self->mm_obj);
++  if (self->ussd && modem && g_strcmp0 (mm_modem_get_plugin (modem), "a22x") == 0) {
++    GDBusProxy *proxy = G_DBUS_PROXY (self->ussd);
++
++    if (g_dbus_proxy_get_default_timeout (proxy) < 35000)
++      g_dbus_proxy_set_default_timeout (proxy, 35000);
++  }
+
+   /* XXX: We hook to dbus properties changed because the regular signal emission is inconsistent  */
+   if (self->ussd)

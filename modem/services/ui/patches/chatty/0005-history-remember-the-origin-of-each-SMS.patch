@@ -1,0 +1,511 @@
+Description: Store the original SMS line as a local tag and display label
+ Keep the v4 database readable by existing clients. Legacy messages are
+ unassigned. A row is attributed once and a conflicting update rolls back
+ together with its status change. Use a random per-database key to avoid
+ storing the SIM or hardware identifiers in the extension.
+ .
+ Include persistence and migration coverage. Join the closing worker
+ before asserting immediate finalization in the upstream history test.
+Forwarded: no
+Last-Update: 2026-12-15
+
+diff --git a/src/chatty-history.c b/src/chatty-history.c
+index 0f23a9a..6f3990b 100644
+--- a/src/chatty-history.c
++++ b/src/chatty-history.c
+@@ -116,6 +116,8 @@ struct _ChattyHistory
+   GThread     *worker_thread;
+   sqlite3     *db;
+   char        *db_path;
++  GMutex       sms_line_lock;
++  GBytes      *sms_line_key;
+ };
+
+ /*
+@@ -1938,6 +1940,64 @@ chatty_history_migrate (ChattyHistory *self,
+   return TRUE;
+ }
+
++/* The extension is additive. Older Chatty 0.8.9 clients can still open the
++ * v4 database, and their deletes clean up the extension even if foreign
++ * keys were disabled. Existing rows have no line and stay unassigned. */
++static GBytes *
++history_init_sms_lines (sqlite3 *db)
++{
++  sqlite3_stmt *stmt = NULL;
++  GBytes *key = NULL;
++
++  if (sqlite3_exec (db,
++                    "CREATE TABLE IF NOT EXISTS chatty_sms_lines_v1 ("
++                    "message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,"
++                    "line_id TEXT NOT NULL, label TEXT NOT NULL);"
++                    "CREATE TRIGGER IF NOT EXISTS chatty_sms_lines_delete_v1 "
++                    "AFTER DELETE ON messages BEGIN "
++                    "DELETE FROM chatty_sms_lines_v1 WHERE message_id=OLD.id; END;"
++                    "CREATE TABLE IF NOT EXISTS chatty_sms_key_v1 ("
++                    "id INTEGER PRIMARY KEY CHECK(id=1), seed BLOB NOT NULL);"
++                    "INSERT OR IGNORE INTO chatty_sms_key_v1 VALUES(1, randomblob(32));",
++                    NULL, NULL, NULL) != SQLITE_OK)
++    return NULL;
++
++  if (sqlite3_prepare_v2 (db, "SELECT seed FROM chatty_sms_key_v1 WHERE id=1",
++                          -1, &stmt, NULL) != SQLITE_OK)
++    return NULL;
++  if (sqlite3_step (stmt) == SQLITE_ROW && sqlite3_column_bytes (stmt, 0) == 32)
++    key = g_bytes_new (sqlite3_column_blob (stmt, 0), 32);
++  sqlite3_finalize (stmt);
++
++  return key;
++}
++
++/* This opaque local tag is for history and notification grouping only. Never
++ * use a label, hardware id or display number as a routing authorization. */
++char *
++chatty_history_sms_line_id (ChattyHistory *self,
++                            const char    *device,
++                            const char    *sim,
++                            guint          slot)
++{
++  g_autofree char *data = NULL;
++  g_autoptr(GBytes) key = NULL;
++
++  g_return_val_if_fail (CHATTY_IS_HISTORY (self), NULL);
++
++  g_mutex_lock (&self->sms_line_lock);
++  if (self->sms_line_key)
++    key = g_bytes_ref (self->sms_line_key);
++  g_mutex_unlock (&self->sms_line_lock);
++  if (!key || !sim || !*sim)
++    return NULL;
++  if (!device)
++    device = "";
++  data = g_strdup_printf ("%u:%" G_GSIZE_FORMAT ":%s:%s", slot, strlen (device), device, sim);
++  return g_compute_hmac_for_string (G_CHECKSUM_SHA256, g_bytes_get_data (key, NULL),
++                                    g_bytes_get_size (key), data, -1);
++}
++
+ static void
+ history_open_db (ChattyHistory *self,
+                  GTask         *task)
+@@ -1980,8 +2040,22 @@ history_open_db (ChattyHistory *self,
+       }
+     }
+
++    {
++      g_autoptr(GBytes) key = history_init_sms_lines (db);
++
++      if (!key || sqlite3_exec (db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
++        sqlite3_exec (db, "ROLLBACK", NULL, NULL, NULL);
++        self->db = NULL;
++        sqlite3_close (db);
++        g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
++                                 "Could not initialize SMS line history");
++        return;
++      }
++      g_mutex_lock (&self->sms_line_lock);
++      self->sms_line_key = g_steal_pointer (&key);
++      g_mutex_unlock (&self->sms_line_lock);
++    }
+     sqlite3_exec (self->db, "PRAGMA foreign_keys = ON;", NULL, NULL, NULL);
+-    sqlite3_exec (self->db, "END TRANSACTION;", NULL, NULL, NULL);
+     g_task_return_boolean (task, TRUE);
+   } else {
+     g_task_return_boolean (task, FALSE);
+@@ -2002,6 +2076,9 @@ history_close_db (ChattyHistory *self,
+
+   db = self->db;
+   status = sqlite3_close (db);
++  g_mutex_lock (&self->sms_line_lock);
++  g_clear_pointer (&self->sms_line_key, g_bytes_unref);
++  g_mutex_unlock (&self->sms_line_lock);
+   self->db = NULL;
+
+   if (status == SQLITE_OK) {
+@@ -2098,8 +2175,9 @@ get_messages_before_time (ChattyHistory *self,
+                                 /* 12      13       14      */
+                                "m.width,m.height,m.duration,"
+                                /*     15            16        17 */
+-                               "messages.status,messages.id,subject "
++                               "messages.status,messages.id,subject,sms.line_id,sms.label "
+                                "FROM messages "
++                               "LEFT JOIN chatty_sms_lines_v1 AS sms ON messages.id=sms.message_id "
+
+                                "LEFT JOIN files AS p_files ON messages.preview_id=p_files.id "
+                                "LEFT JOIN mime_type AS p_mime_type ON p_files.mime_type_id=p_mime_type.id "
+@@ -2187,6 +2265,9 @@ get_messages_before_time (ChattyHistory *self,
+     }
+
+     chatty_message_set_subject (message, subject);
++    if (sqlite3_column_type (stmt, 18) != SQLITE_NULL)
++      chatty_message_set_sms_line (message, (const char *)sqlite3_column_text (stmt, 18),
++                                   (const char *)sqlite3_column_text (stmt, 19));
+     g_ptr_array_insert (messages, 0, message);
+   }
+
+@@ -2503,7 +2584,11 @@ history_add_message (ChattyHistory *self,
+   if ((!who || !*who) && direction == CHATTY_DIRECTION_IN && chatty_chat_is_im (chat))
+     who = chatty_chat_get_chat_name (chat);
+
+-  sqlite3_exec (self->db, "BEGIN TRANSACTION;", NULL, NULL, NULL);
++  status = sqlite3_exec (self->db, "BEGIN TRANSACTION;", NULL, NULL, NULL);
++  if (status != SQLITE_OK) {
++    g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED, "Could not begin message transaction");
++    return;
++  }
+   thread_id = insert_or_ignore_thread (self, chat, task);
+   if (!thread_id) {
+     sqlite3_exec (self->db, "END TRANSACTION;", NULL, NULL, NULL);
+@@ -2596,26 +2681,59 @@ history_add_message (ChattyHistory *self,
+   status = sqlite3_step (stmt);
+   sqlite3_finalize (stmt);
+
+-  /* We can't use last_row_id as we may ignore the last insert */
+-  sqlite3_prepare_v2 (self->db,
+-                      "SELECT messages.id FROM messages "
+-                      "WHERE messages.uid=?;",
+-                      -1, &stmt, NULL);
+-  history_bind_text (stmt, 1, uid, "binding when getting message id");
++  if (status != SQLITE_DONE)
++    goto rollback;
++
++  /* Match the complete UNIQUE key, including when a status update reused
++   * an existing row. UID alone is not unique across threads. */
++  status = sqlite3_prepare_v2 (self->db,
++                               "SELECT id FROM messages WHERE uid=? AND thread_id=? AND body=? AND time=?",
++                               -1, &stmt, NULL);
++  if (status != SQLITE_OK)
++    goto rollback;
++  history_bind_text (stmt, 1, uid, "binding message uid");
++  history_bind_int (stmt, 2, thread_id, "binding message thread");
++  history_bind_text (stmt, 3, msg, "binding message body");
++  history_bind_int (stmt, 4, time_stamp, "binding message time");
+   status = sqlite3_step (stmt);
++  if (status != SQLITE_ROW) {
++    sqlite3_finalize (stmt);
++    goto rollback;
++  }
+
+-  if (status == SQLITE_ROW)
+-    history_add_files (self, message, sqlite3_column_int (stmt, 0));
+-  sqlite3_finalize (stmt);
+-  sqlite3_exec (self->db, "END TRANSACTION;", NULL, NULL, NULL);
++  {
++    int message_id = sqlite3_column_int (stmt, 0);
++    const char *line_id = chatty_message_get_sms_line_id (message);
+
+-  if (status == SQLITE_DONE || status == SQLITE_ROW)
++    sqlite3_finalize (stmt);
++    if (line_id) {
++      status = sqlite3_prepare_v2 (self->db,
++                                   "INSERT INTO chatty_sms_lines_v1(message_id,line_id,label) VALUES(?,?,?) "
++                                   "ON CONFLICT(message_id) DO UPDATE SET line_id=excluded.line_id "
++                                   "WHERE chatty_sms_lines_v1.line_id=excluded.line_id",
++                                   -1, &stmt, NULL);
++      if (status != SQLITE_OK)
++        goto rollback;
++      history_bind_int (stmt, 1, message_id, "binding line message id");
++      history_bind_text (stmt, 2, line_id, "binding line id");
++      history_bind_text (stmt, 3, chatty_message_get_sms_line_label (message), "binding line label");
++      status = sqlite3_step (stmt);
++      sqlite3_finalize (stmt);
++      if (status != SQLITE_DONE || sqlite3_changes (self->db) != 1)
++        goto rollback;
++    }
++    history_add_files (self, message, message_id);
++  }
++  status = sqlite3_exec (self->db, "COMMIT", NULL, NULL, NULL);
++  if (status == SQLITE_OK) {
+     g_task_return_boolean (task, TRUE);
+-  else
+-    g_task_return_new_error (task,
+-                             G_IO_ERROR, G_IO_ERROR_FAILED,
+-                             "Failed to save message. errno: %d, desc: %s",
+-                             status, sqlite3_errmsg (self->db));
++    return;
++  }
++
++rollback:
++  sqlite3_exec (self->db, "ROLLBACK", NULL, NULL, NULL);
++  g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
++                           "Failed to store message and original line (%d)", status);
+ }
+
+ static GPtrArray *
+@@ -3205,6 +3323,8 @@ chatty_history_finalize (GObject *object)
+
+   g_clear_pointer (&self->queue, g_async_queue_unref);
+   g_free (self->db_path);
++  g_clear_pointer (&self->sms_line_key, g_bytes_unref);
++  g_mutex_clear (&self->sms_line_lock);
+
+   G_OBJECT_CLASS (chatty_history_parent_class)->finalize (object);
+ }
+@@ -3221,6 +3341,7 @@ chatty_history_class_init (ChattyHistoryClass *klass)
+ static void
+ chatty_history_init (ChattyHistory *self)
+ {
++  g_mutex_init (&self->sms_line_lock);
+   self->queue = g_async_queue_new_full (g_object_unref);
+ }
+
+diff --git a/src/chatty-history.h b/src/chatty-history.h
+index 3e3a04c..3f2f59b 100644
+--- a/src/chatty-history.h
++++ b/src/chatty-history.h
+@@ -21,6 +21,10 @@ G_BEGIN_DECLS
+
+ G_DECLARE_FINAL_TYPE (ChattyHistory, chatty_history, CHATTY, HISTORY, GObject)
+
++char          *chatty_history_sms_line_id         (ChattyHistory        *self,
++                                                   const char           *device,
++                                                   const char           *sim,
++                                                   guint                 slot);
+ ChattyHistory *chatty_history_new                 (void);
+ void           chatty_history_open_async          (ChattyHistory        *self,
+                                                    const char           *dir,
+diff --git a/src/chatty-message.c b/src/chatty-message.c
+index 1aac061..47c9fac 100644
+--- a/src/chatty-message.c
++++ b/src/chatty-message.c
+@@ -38,6 +38,8 @@ struct _ChattyMessage
+   char            *subject;
+   char            *message;
+   char            *uid;
++  char            *sms_line_id;
++  char            *sms_line_label;
+   CmEvent         *cm_event;
+
+   GList           *files;
+@@ -71,6 +73,8 @@ chatty_message_finalize (GObject *object)
+   g_clear_object (&self->cm_event);
+   g_free (self->message);
+   g_free (self->subject);
++  g_free (self->sms_line_id);
++  g_free (self->sms_line_label);
+   g_free (self->uid);
+   g_free (self->user_name);
+
+@@ -259,6 +263,39 @@ chatty_message_get_cm_event (ChattyMessage *self)
+   return self->cm_event;
+ }
+
++const char *
++chatty_message_get_sms_line_id (ChattyMessage *self)
++{
++  g_return_val_if_fail (CHATTY_IS_MESSAGE (self), NULL);
++
++  return self->sms_line_id;
++}
++
++const char *
++chatty_message_get_sms_line_label (ChattyMessage *self)
++{
++  g_return_val_if_fail (CHATTY_IS_MESSAGE (self), NULL);
++
++  return self->sms_line_label;
++}
++
++gboolean
++chatty_message_set_sms_line (ChattyMessage *self,
++                             const char    *line_id,
++                             const char    *label)
++{
++  g_return_val_if_fail (CHATTY_IS_MESSAGE (self), FALSE);
++
++  if (!line_id || !*line_id || !label || !*label)
++    return FALSE;
++  if (self->sms_line_id)
++    return g_str_equal (self->sms_line_id, line_id);
++
++  self->sms_line_id = g_strdup (line_id);
++  self->sms_line_label = g_strdup (label);
++  return TRUE;
++}
++
+ const char *
+ chatty_message_get_subject (ChattyMessage *self)
+ {
+diff --git a/src/chatty-message.h b/src/chatty-message.h
+index 60a9403..efe5922 100644
+--- a/src/chatty-message.h
++++ b/src/chatty-message.h
+@@ -68,4 +68,11 @@ void                chatty_message_set_status      (ChattyMessage      *self,
+ ChattyMsgType       chatty_message_get_msg_type    (ChattyMessage      *self);
+ ChattyMsgDirection  chatty_message_get_msg_direction (ChattyMessage    *self);
+
++/* History metadata never selects the modem for a new message. */
++const char        *chatty_message_get_sms_line_id    (ChattyMessage *self);
++const char        *chatty_message_get_sms_line_label (ChattyMessage *self);
++gboolean           chatty_message_set_sms_line       (ChattyMessage *self,
++                                                     const char    *line_id,
++                                                     const char    *label);
++
+ G_END_DECLS
+diff --git a/tests/history.c b/tests/history.c
+index 31c7ce4..0500e69 100644
+--- a/tests/history.c
++++ b/tests/history.c
+@@ -476,6 +476,7 @@ test_history_new (void)
+   g_autoptr (GMainLoop) loop = NULL;
+   ChattyHistory *history;
+   GTask *task;
++  GThread *worker;
+   g_autofree char *dir = NULL;
+   const char *file_name;
+   gboolean status;
+@@ -502,6 +503,9 @@ test_history_new (void)
+   g_assert_finalize_object (task);
+
+   task = g_task_new (NULL, NULL, on_done_quit_loop, loop);
++  /* The async callback can run before the worker drops its final GTask
++   * reference. Join the worker before asserting immediate finalization. */
++  worker = g_thread_ref (history->worker_thread);
+   chatty_history_close_async (history, finish_bool_cb, task);
+
+   g_main_loop_run (loop);
+@@ -510,6 +514,7 @@ test_history_new (void)
+   g_assert_true (chatty_history_is_closed (history));
+   g_assert_true (status);
+   g_assert_finalize_object (task);
++  g_thread_join (worker);
+   g_assert_finalize_object (history);
+
+   g_remove (file_name);
+@@ -520,8 +525,10 @@ test_history_new (void)
+   g_assert_true (g_file_test (file_name, G_FILE_TEST_IS_REGULAR));
+   g_assert_false (chatty_history_is_closed (history));
+
++  worker = g_thread_ref (history->worker_thread);
+   chatty_history_close (history);
+   g_assert_true (chatty_history_is_closed (history));
++  g_thread_join (worker);
+   g_assert_finalize_object (history);
+ }
+
+@@ -1138,6 +1145,20 @@ test_history_migration_db (void)
+     chatty_history_close (history);
+     g_free (input_file);
+
++    /* Check the optional v4 extension against its own expected schema,
++     * without changing the existing upstream SQL fixtures. */
++    status = sqlite3_exec (db,
++                           "CREATE TABLE IF NOT EXISTS chatty_sms_lines_v1 ("
++                           "message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,"
++                           "line_id TEXT NOT NULL, label TEXT NOT NULL);"
++                           "CREATE TABLE IF NOT EXISTS chatty_sms_key_v1 ("
++                           "id INTEGER PRIMARY KEY CHECK(id=1), seed BLOB NOT NULL);"
++                           "CREATE TRIGGER IF NOT EXISTS chatty_sms_lines_delete_v1 "
++                           "AFTER DELETE ON messages BEGIN "
++                           "DELETE FROM chatty_sms_lines_v1 WHERE message_id=OLD.id; END;",
++                           NULL, NULL, NULL);
++    g_assert_cmpint (status, ==, SQLITE_OK);
++
+     /* Attach old (now migrated) db with expected migrated db */
+     input_file = g_test_build_filename (G_TEST_BUILT, name, NULL);
+     strcpy (input_file + strlen (input_file) - strlen ("sql"), "db");
+@@ -1151,6 +1172,97 @@ test_history_migration_db (void)
+   }
+ }
+
++static void
++expect_line_conflict (GObject      *object,
++                      GAsyncResult *result,
++                      gpointer      user_data)
++{
++  g_autoptr(GError) error = NULL;
++
++  g_assert_false (chatty_history_add_message_finish (CHATTY_HISTORY (object), result, &error));
++  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_FAILED);
++  g_main_loop_quit (user_data);
++}
++
++static void
++test_sms_lines (void)
++{
++  const char *path = g_test_get_filename (G_TEST_BUILT, "test-sms-lines.db", NULL);
++  g_autoptr(ChattyHistory) history = chatty_history_new ();
++  g_autoptr(ChattyChat) chat = chatty_chat_new ("SMS", "TestSender", TRUE);
++  g_autofree char *a = NULL, *b = NULL, *c = NULL, *again = NULL;
++  g_autoptr(GMainLoop) loop = g_main_loop_new (NULL, FALSE);
++  g_autoptr(GTask) task = g_task_new (NULL, NULL, on_done_quit_loop, loop);
++  g_autoptr(GPtrArray) rows = NULL;
++  sqlite3 *db;
++
++  g_remove (path);
++  g_object_set (chat, "protocols", CHATTY_PROTOCOL_MMS_SMS, NULL);
++  chatty_history_open (history, g_test_get_dir (G_TEST_BUILT), "test-sms-lines.db");
++  a = chatty_history_sms_line_id (history, "radio", "subscription a", 1);
++  b = chatty_history_sms_line_id (history, "radio", "subscription b", 1);
++  c = chatty_history_sms_line_id (history, "another radio", "subscription a", 1);
++  g_assert_nonnull (a);
++  g_assert_cmpstr (a, !=, b);
++  g_assert_cmpstr (a, !=, c);
++  g_assert_null (chatty_history_sms_line_id (history, "radio", "", 0));
++
++  for (guint i = 0; i < 3; i++) {
++    g_autofree char *uid = g_uuid_string_random ();
++    g_autoptr(ChattyMessage) msg = NULL;
++
++    msg = chatty_message_new (NULL, "identical", uid, 1000000000, CHATTY_MESSAGE_TEXT,
++                              i == 1 ? CHATTY_DIRECTION_OUT : CHATTY_DIRECTION_IN, 0);
++    if (i < 2) {
++      g_assert_true (chatty_message_set_sms_line (msg, i ? b : a, i ? "Line B" : "Line A"));
++      g_assert_false (chatty_message_set_sms_line (msg, c, "Replacement"));
++    }
++    g_assert_true (chatty_history_add_message (history, chat, msg));
++    /* Repeated status updates do not duplicate or change the source. */
++    g_assert_true (chatty_history_add_message (history, chat, msg));
++  }
++  chatty_history_close (history);
++  g_assert_null (chatty_history_sms_line_id (history, "radio", "subscription a", 1));
++  g_clear_object (&history);
++  history = chatty_history_new ();
++  chatty_history_open (history, g_test_get_dir (G_TEST_BUILT), "test-sms-lines.db");
++  again = chatty_history_sms_line_id (history, "radio", "subscription a", 1);
++  g_assert_cmpstr (a, ==, again);
++  chatty_history_get_messages_async (history, chat, NULL, -1, finish_pointer_cb, task);
++  g_main_loop_run (loop);
++  rows = g_task_propagate_pointer (task, NULL);
++  g_assert_nonnull (rows);
++  g_assert_cmpuint (rows->len, ==, 3);
++  g_assert_cmpstr (chatty_message_get_sms_line_id (rows->pdata[0]), ==, a);
++  g_assert_cmpstr (chatty_message_get_sms_line_id (rows->pdata[1]), ==, b);
++  g_assert_cmpstr (chatty_message_get_sms_line_label (rows->pdata[0]), ==, "Line A");
++  g_assert_cmpstr (chatty_message_get_sms_line_label (rows->pdata[1]), ==, "Line B");
++  g_assert_null (chatty_message_get_sms_line_label (rows->pdata[2]));
++
++  {
++    g_autoptr(ChattyMessage) conflicting = NULL;
++    const char *uid = chatty_message_get_uid (rows->pdata[0]);
++
++    conflicting = chatty_message_new (NULL, "identical", uid, 1000000000, CHATTY_MESSAGE_TEXT,
++                                       CHATTY_DIRECTION_IN, CHATTY_STATUS_DELIVERED);
++    g_assert_true (chatty_message_set_sms_line (conflicting, b, "Wrong"));
++    chatty_history_add_message_async (history, chat, conflicting, expect_line_conflict, loop);
++    g_main_loop_run (loop);
++  }
++
++  chatty_history_close (history);
++  g_assert_cmpint (sqlite3_open (path, &db), ==, SQLITE_OK);
++  g_assert_cmpint (history_db_get_int (db, "PRAGMA user_version"), ==, 4);
++  g_assert_cmpint (history_db_get_int (db, "SELECT COUNT(*) FROM chatty_sms_lines_v1"), ==, 2);
++  g_assert_cmpint (history_db_get_int (db, "SELECT COUNT(*) FROM messages WHERE status IS NOT NULL"), ==, 0);
++  /* A legacy client can remove rows without knowing about the extension. */
++  g_assert_cmpint (sqlite3_exec (db, "PRAGMA foreign_keys=OFF; DELETE FROM messages;",
++                                 NULL, NULL, NULL), ==, SQLITE_OK);
++  g_assert_cmpint (history_db_get_int (db, "SELECT COUNT(*) FROM chatty_sms_lines_v1"), ==, 0);
++  sqlite3_close (db);
++  g_remove (path);
++}
++
+ int
+ main (int   argc,
+       char *argv[])
+@@ -1158,6 +1270,7 @@ main (int   argc,
+   g_test_init (&argc, &argv, NULL);
+
+   g_test_add_func ("/history/new", test_history_new);
++  g_test_add_func ("/history/sms-lines", test_sms_lines);
+   g_test_add_func ("/history/message", test_history_message);
+   g_test_add_func ("/history/raw_message", test_history_raw_message);
+   g_test_add_func ("/history/db", test_history_db);

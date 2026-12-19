@@ -1,0 +1,135 @@
+From 4d15920140fa3c4552356f017065c967c8c38d7b Mon Sep 17 00:00:00 2001
+From: Dodaskot <Dodaskot@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 08:52:19 +0100
+Subject: [PATCH 06/12] ui: dial and send USSD through the selected line, fix
+ origin refcount
+
+Description: With several suitable origins (e.g. two ModemManager modems,
+ SIM1 and SIM2) the new-call box shows a line selector, but with the
+ default auto-use-default-origins=true get_origin() ignored it and always
+ used the first suitable origin, for calls and for USSD. Prefer the
+ visibly selected origin whenever it can handle the target and fall back
+ to the automatic choice only otherwise, so the package works without a
+ manual gsettings change.
+ .
+ Also fix a reference counting bug: get_selected_origin() returned a
+ borrowed pointer, but get_origin() callers (calls_new_call_box_dial() and
+ the USSD start path) unref the result, so with
+ auto-use-default-origins=false every dial or USSD request dropped one
+ reference of the selected origin. get_origin() now always returns a new
+ reference, the queued dial path releases it, and a missing protocol model
+ no longer reaches g_list_model_get_n_items(NULL).
+Author: Dodaskot <Dodaskot@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-15
+---
+ src/calls-new-call-box.c | 61 ++++++++++++++++++++++++----------------
+ 1 file changed, 37 insertions(+), 24 deletions(-)
+
+diff --git a/src/calls-new-call-box.c b/src/calls-new-call-box.c
+index 6829302..17d783d 100644
+--- a/src/calls-new-call-box.c
++++ b/src/calls-new-call-box.c
+@@ -63,6 +63,7 @@ struct _CallsNewCallBox {
+ G_DEFINE_TYPE (CallsNewCallBox, calls_new_call_box, ADW_TYPE_BIN);
+ 
+ 
++/* Returns: (transfer none) (nullable) */
+ static CallsOrigin *
+ get_selected_origin (CallsNewCallBox *self)
+ {
+@@ -80,43 +81,54 @@ get_selected_origin (CallsNewCallBox *self)
+ }
+ 
+ 
++static gboolean
++origin_is_usable (CallsOrigin *origin)
++{
++  return !CALLS_IS_ACCOUNT (origin) ||
++    calls_account_get_state (CALLS_ACCOUNT (origin)) == CALLS_ACCOUNT_STATE_ONLINE;
++}
++
++
++/* Returns: (transfer full) (nullable): the origin to use for @target */
+ static CallsOrigin *
+ get_origin (CallsNewCallBox *self,
+             const char      *target)
+ {
+   CallsManager *manager = calls_manager_get_default ();
+   CallsSettings *settings = calls_manager_get_settings (manager);
+-
++  CallsOrigin *selected = get_selected_origin (self);
+   GListModel *model;
+-  gboolean auto_use_def_origin =
+-    calls_settings_get_use_default_origins (settings);
++  guint n_items;
+ 
+-  if (auto_use_def_origin) {
+-    guint n_items;
++  model = calls_manager_get_suitable_origins (manager, target);
+ 
+-    model = calls_manager_get_suitable_origins (calls_manager_get_default (),
+-                                                target);
+-    n_items = g_list_model_get_n_items (model);
++  /* With several lines (e.g. two SIMs) the selector is shown, and an
++   * explicit choice there wins over the automatic default whenever the
++   * selected origin can handle @target. */
++  if (selected && model && calls_find_in_model (model, selected, NULL) &&
++      origin_is_usable (selected)) {
++    g_autofree char *origin_name = calls_origin_get_name (selected);
+ 
+-    if (n_items == 0)
+-      return NULL;
++    g_debug ("Using selected origin '%s' for call to '%s'", origin_name, target);
++    return g_object_ref (selected);
++  }
+ 
+-    for (guint i = 0; i < n_items; i++) {
+-      g_autoptr (CallsOrigin) origin = g_list_model_get_item (model, i);
+-      g_autofree char *origin_name = NULL;
++  if (!calls_settings_get_use_default_origins (settings))
++    return selected ? g_object_ref (selected) : NULL;
+ 
+-      if (CALLS_IS_ACCOUNT (origin) &&
+-          calls_account_get_state (CALLS_ACCOUNT (origin)) != CALLS_ACCOUNT_STATE_ONLINE)
+-        continue;
++  n_items = model ? g_list_model_get_n_items (model) : 0;
++  for (guint i = 0; i < n_items; i++) {
++    g_autoptr (CallsOrigin) origin = g_list_model_get_item (model, i);
++    g_autofree char *origin_name = NULL;
+ 
+-      origin_name = calls_origin_get_name (origin);
+-      g_debug ("Using origin '%s' for call to '%s'",
+-               origin_name, target);
++    if (!origin_is_usable (origin))
++      continue;
+ 
+-      return g_steal_pointer (&origin);
+-    }
+-  } else {
+-    return get_selected_origin (self);
++    origin_name = calls_origin_get_name (origin);
++    g_debug ("Using origin '%s' for call to '%s'",
++             origin_name, target);
++
++    return g_steal_pointer (&origin);
+   }
+ 
+   return NULL;
+@@ -233,7 +245,7 @@ static void
+ dial_queued_cb (gchar           *target,
+                 CallsNewCallBox *self)
+ {
+-  CallsOrigin *origin = NULL;
++  g_autoptr (CallsOrigin) origin = NULL;
+ 
+   g_debug ("Try dialing queued target `%s'", target);
+ 
+@@ -242,6 +254,7 @@ dial_queued_cb (gchar           *target,
+   if (origin) {
+     calls_origin_dial (origin, target);
+     self->dial_queue = g_list_remove (self->dial_queue, target);
++    g_free (target);
+   } else {
+     g_debug ("No suitable origin found");
+   }

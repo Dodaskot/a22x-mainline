@@ -1,0 +1,21 @@
+[package]
+name = "a22x-mm-scheduler"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "GPL-2.0-or-later"
+description = "Single-owner MM loop scheduling and per-generation deadline ordering"
+
+[dependencies]
+a22x-network-core = { path = "../network-core" }
+a22x-radio-core = { path = "../radio-core" }
+a22x-signal-core = { path = "../signal-core" }
+a22x-telephony = { path = "../native", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true

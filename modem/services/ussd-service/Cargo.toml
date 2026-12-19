@@ -1,0 +1,33 @@
+[package]
+name = "a22x-ussd-service"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "GPL-2.0-or-later"
+description = "MM USSD and USSI integration over typed n084 and IMS service ports"
+exclude = ["tests", "examples"]
+
+[dependencies]
+a22x-ussd-core = { path = "../ussd-core", default-features = false }
+a22x-n084-io = { path = "../n084-io", default-features = false }
+a22x-ims-service = { path = "../ims-service", default-features = false }
+a22x-mm-core = { path = "../native/mm-core" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true
+
+[dev-dependencies]
+a22x-ims-dispatch = { path = "../ims-dispatch", default-features = false }
+libc = "=0.2.191"
+
+[features]
+synthetic-worker = []
+
+[[example]]
+name = "paired"
+required-features = ["synthetic-worker"]

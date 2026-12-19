@@ -1,0 +1,22 @@
+[package]
+name = "a22x-mm-sim-state"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "MIT"
+description = "Generation-bound dual-SIM visibility and identity transitions for MM"
+
+[dependencies]
+a22x-telephony = { path = "../native", default-features = false }
+a22x-profile-native = { path = "../profile-native" }
+a22x-profile-auto = { path = "../profile-auto" }
+a22x-profile-home = { path = "../profile-home" }
+a22x-signal-core = { path = "../signal-core" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

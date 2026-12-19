@@ -1,0 +1,19 @@
+[package]
+name = "a22x-provider-native"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "GPL-2.0-or-later"
+description = "Read-only startup checks for stock MM and oFono conflicts"
+
+[dependencies]
+dbus = "=0.9.12"
+libc = "=0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

@@ -1,0 +1,15 @@
+[package]
+name = "a22x-profile-index"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "In-memory A22x home-network data and initial APN JSON index validation"
+include = ["src/**", "README.md", "Cargo.toml", "Cargo.lock"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true

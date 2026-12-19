@@ -1,0 +1,12 @@
+[package]
+name = "a22x-bus-policy-native"
+version = "0.1.0"
+license = "GPL-2.0-or-later"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+description = "Read-only verification of the A22x Debian system bus configuration"
+
+[dependencies]
+a22x-admission-native = { path = "../admission-native" }
+libc = "0.2"

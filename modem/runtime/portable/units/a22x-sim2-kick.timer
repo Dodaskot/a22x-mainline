@@ -1,0 +1,9 @@
+[Unit]
+Description=A22x: check SIM2 start 110 s after boot
+
+[Timer]
+OnBootSec=110
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target

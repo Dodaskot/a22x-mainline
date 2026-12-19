@@ -1,0 +1,22 @@
+[Unit]
+Description=A22x passive SIM status reader
+After=a22x-uapi.service
+Requires=a22x-uapi.service
+
+[Service]
+Type=simple
+Environment=A22X_RUNTIME=/run/a22x-selected
+ExecStart=/run/a22x-selected/bin/a22x-sim --collect
+Restart=on-failure
+RestartSec=1s
+StateDirectory=a22x-sim
+StateDirectoryMode=0755
+RuntimeDirectory=a22x-sim
+RuntimeDirectoryMode=0755
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

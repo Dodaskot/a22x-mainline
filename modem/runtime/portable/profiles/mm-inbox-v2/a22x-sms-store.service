@@ -1,0 +1,23 @@
+[Unit]
+Description=A22x incoming SMS storage
+Requires=a22x-uapi.service
+After=a22x-uapi.service
+Before=a22x-modemd.service
+ConditionPathExists=!/run/a22x-selected/mm.inbox.native
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=exec
+Environment=A22X_RUNTIME=/run/a22x-selected
+UMask=0077
+ExecStart=/run/a22x/libexec/a22x-sms-writer
+KillMode=control-group
+TimeoutStopSec=3s
+SendSIGKILL=yes
+Restart=always
+RestartSec=2
+RestartPreventExitStatus=73
+
+[Install]
+WantedBy=multi-user.target

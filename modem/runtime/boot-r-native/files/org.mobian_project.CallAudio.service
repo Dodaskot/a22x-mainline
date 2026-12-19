@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.mobian_project.CallAudio
+Exec=/run/a22x-selected/lib/a22x-modem/a22x-callaudio --session

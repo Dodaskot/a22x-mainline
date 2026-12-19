@@ -1,0 +1,46 @@
+From 83826376c20cde7def60e59f3d73c394a276bc5f Mon Sep 17 00:00:00 2001
+From: Dodaskot <Dodaskot@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 08:52:19 +0100
+Subject: [PATCH 07/12] ui: keep the call selector status in sync with the call
+ state
+
+Description: call_state_changed_cb() is connected to "notify::state" but
+ was declared with a CuiCallState second argument, so it received the
+ GParamSpec pointer and displayed a bogus state. Use the notify signature
+ and query the state from the call.
+ .
+ From the a22x stack (selector/0009-calls-selector); applies unchanged on
+ 51.1.
+Author: Dodaskot <Dodaskot@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-15
+---
+ src/calls-call-selector-item.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/src/calls-call-selector-item.c b/src/calls-call-selector-item.c
+index f4b80fe..0ed2c9b 100644
+--- a/src/calls-call-selector-item.c
++++ b/src/calls-call-selector-item.c
+@@ -54,9 +54,10 @@ static GParamSpec *props[PROP_LAST_PROP];
+ 
+ static void
+ call_state_changed_cb (CallsCallSelectorItem *self,
+-                       CuiCallState           state)
++                       GParamSpec            *pspec G_GNUC_UNUSED,
++                       CuiCall               *call)
+ {
+-  const char * state_str = cui_call_state_to_string (state);
++  const char *state_str = cui_call_state_to_string (cui_call_get_state (call));
+ 
+   gtk_label_set_text (self->status, state_str);
+ }
+@@ -94,7 +95,7 @@ set_call_display (CallsCallSelectorItem *self, CuiCallDisplay *display)
+                            self,
+                            G_CONNECT_SWAPPED);
+ 
+-  call_state_changed_cb (self, cui_call_get_state (call));
++  call_state_changed_cb (self, NULL, call);
+ 
+   g_set_object (&self->display, display);
+   set_party (self);

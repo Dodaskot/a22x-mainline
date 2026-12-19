@@ -1,0 +1,41 @@
+[package]
+name = "a22x-selector"
+version = "0.1.3"
+license = "GPL-2.0-or-later"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+autobins = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "selector-fixture"
+path = "src/fixture.rs"
+required-features = ["fixtures"]
+
+[[bin]]
+name = "a22x-selector"
+path = "src/main.rs"
+required-features = ["standalone"]
+
+[[bin]]
+name = "a22x-sms-writer"
+path = "src/store_main.rs"
+required-features = ["legacy-writer"]
+
+[features]
+fixtures = []
+standalone = []
+legacy-writer = []
+measure = ["fixtures"]
+
+[dependencies]
+libc = "=0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1

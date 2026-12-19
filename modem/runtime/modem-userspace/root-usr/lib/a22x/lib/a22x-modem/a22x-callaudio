@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Speaker and microphone buttons of GNOME Calls on the A22x.
+
+GNOME Calls asks the session bus service org.mobian_project.CallAudio (callaudiod's API) for the speaker and the
+microphone of a call. On the A22x the call's sound runs between the modem and the codec, switched by a22x-voice (root,
+started by a22x-modemd), so this service only passes the requests on to a22x-modemd (org.a22x.CallAudio on the system
+bus) and shows the state back. Started by D-Bus activation in the user's session.
+
+API (as callaudiod): SelectMode(u) -> b, EnableSpeaker(b) -> b, MuteMic(b) -> b;
+AudioMode, SpeakerState, MicState (u): 0/1, 255 unknown. MicState 0 means the microphone is off (muted).
+"""
+import sys
+from gi.repository import Gio, GLib
+
+NAME, PATH, IFACE = 'org.mobian_project.CallAudio', '/org/mobian_project/CallAudio', 'org.mobian_project.CallAudio'
+MM, MM_PATH, CA = 'org.freedesktop.ModemManager1', '/org/freedesktop/ModemManager1', 'org.a22x.CallAudio'
+UNKNOWN = 255
+XML = '''<node><interface name="org.mobian_project.CallAudio">
+  <method name="SelectMode"><arg name="mode" type="u" direction="in"/><arg name="success" type="b" direction="out"/></method>
+  <method name="EnableSpeaker"><arg name="enable" type="b" direction="in"/><arg name="success" type="b" direction="out"/></method>
+  <method name="MuteMic"><arg name="mute" type="b" direction="in"/><arg name="success" type="b" direction="out"/></method>
+  <property name="AudioMode" type="u" access="read"/>
+  <property name="SpeakerState" type="u" access="read"/>
+  <property name="MicState" type="u" access="read"/>
+</interface></node>'''
+V = GLib.Variant
+
+
+class CallAudio:
+    def __init__(self, system=None):
+        self.system = system
+        self.bus = None
+        self.state = {'AudioMode': 0, 'SpeakerState': 0, 'MicState': 1}
+
+    def modemd(self, method, on):
+        """True when a22x-modemd took the request."""
+        try:
+            system = self.system or Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            r = system.call_sync(MM, MM_PATH, CA, method, V('(b)', (on,)), V('(b)', (False,)).get_type(),
+                                 Gio.DBusCallFlags.NONE, 3000, None)
+            return bool(r.unpack()[0])
+        except GLib.Error as e:
+            print('a22x-modemd:', e.message, file=sys.stderr, flush=True)
+            return False
+
+    def set_state(self, **new):
+        changed = {k: V('u', v) for k, v in new.items() if self.state.get(k) != v}
+        self.state.update(new)
+        if changed and self.bus:
+            self.bus.emit_signal(None, PATH, 'org.freedesktop.DBus.Properties', 'PropertiesChanged',
+                                 V('(sa{sv}as)', (IFACE, changed, [])))
+
+    def handle(self, method, arg):
+        if method == 'SelectMode':
+            if arg not in (0, 1):
+                return False
+            if arg == 0:                                        # the call is over: earpiece and microphone again
+                self.modemd('SetSpeaker', False)
+                self.modemd('SetMute', False)
+                self.set_state(SpeakerState=0, MicState=1)
+            self.set_state(AudioMode=arg)
+            return True
+        if method == 'EnableSpeaker':
+            ok = self.modemd('SetSpeaker', bool(arg))
+            if ok:
+                self.set_state(SpeakerState=1 if arg else 0)
+            return ok
+        if method == 'MuteMic':
+            ok = self.modemd('SetMute', bool(arg))
+            if ok:
+                self.set_state(MicState=0 if arg else 1)
+            return ok
+        raise ValueError(method)
+
+    # -- D-Bus
+    def on_call(self, bus, sender, path, iface, method, args, inv):
+        try:
+            inv.return_value(V('(b)', (self.handle(method, args.unpack()[0]),)))
+        except Exception as e:
+            inv.return_dbus_error('org.freedesktop.DBus.Error.Failed', str(e))
+
+    def on_get(self, bus, sender, path, iface, name):
+        return V('u', self.state.get(name, UNKNOWN))
+
+    def acquired(self, bus, name):
+        self.bus = bus
+        info = Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0]
+        bus.register_object(PATH, info, self.on_call, self.on_get, None)
+
+    def run(self):
+        loop = GLib.MainLoop()
+        Gio.bus_own_name(Gio.BusType.SESSION, NAME, Gio.BusNameOwnerFlags.NONE, self.acquired, None,
+                         lambda *a: loop.quit())
+        loop.run()
+
+
+if __name__ == '__main__':
+    CallAudio().run()

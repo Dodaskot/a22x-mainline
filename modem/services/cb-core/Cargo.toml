@@ -1,0 +1,18 @@
+[package]
+name = "a22x-cb-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "A22x offline Cell Broadcast policy, response correlation and page reassembly"
+
+[dependencies]
+a22x-gsm-codec = { path = "../gsm-codec" }
+a22x-telephony = { path = "../native", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true

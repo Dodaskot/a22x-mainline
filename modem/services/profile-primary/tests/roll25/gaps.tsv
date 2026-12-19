@@ -1,0 +1,6 @@
+source	method	from	through	lines	prior_verdict
+lib/a22x-d17-auto-v1/a22x-modemd.py	AutomaticSecond.advance	2535	2615	81	NO_ORACLE
+lib/a22x-d17-auto-v1/a22x-modemd.py	Modemd.set_present	5271	5327	57	NO_ORACLE
+lib/a22x-d17-auto-v1/a22x-modemd.py	Modemd.sim_call	8214	8264	51	NO_ORACLE
+lib/a22x-d17-auto-v1/a22x-modemd.py	Modemd.sim_identity	8612	8697	86	NO_ORACLE
+lib/a22x-d17-auto-v1/a22x-modemd.py	Modemd.sync_primary_sim	8571	8610	40	NO_ORACLE

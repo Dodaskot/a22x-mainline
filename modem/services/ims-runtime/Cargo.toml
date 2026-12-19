@@ -1,0 +1,23 @@
+[package]
+name = "a22x-ims-runtime"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Linux IMS worker lifecycle, executable verification and BOOTTIME polling"
+exclude = ["tests"]
+
+[dependencies]
+a22x-ims-service = { path = "../ims-service", default-features = false }
+a22x-n084-io = { path = "../n084-io", default-features = false }
+libc = "=0.2.191"
+
+[dev-dependencies]
+a22x-ims-dispatch = { path = "../ims-dispatch", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

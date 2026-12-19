@@ -1,0 +1,23 @@
+[package]
+name = "a22x-profile-service"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Generation-bound MM profile orchestration and one-shot authorization"
+include = ["src/**", "README.md", "Cargo.toml", "Cargo.lock"]
+
+[dependencies]
+a22x-profile-auto = { path = "../profile-auto" }
+a22x-profile-policy = { path = "../profile-policy" }
+a22x-profile-home = { path = "../profile-home" }
+a22x-profile-index = { path = "../profile-index" }
+a22x-network-core = { path = "../network-core" }
+apn-core = { path = "../apn-core" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

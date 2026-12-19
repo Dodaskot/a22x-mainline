@@ -1,0 +1,33 @@
+From 5fc4254328f0a3d7fe0a8abfcdd320e0e58baa05 Mon Sep 17 00:00:00 2001
+From: Dodaskot <Dodaskot@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 09:00:00 +0100
+Subject: [PATCH 1/4] notify-manager: Update the category when replacing a
+ notification
+
+Description: When a client replaces a notification via replaces_id, the
+ new hints' category was dropped and the old category kept, so feedback
+ and screen-wakeup decisions used stale data (e.g. a notification that
+ changes into an SMS). Set the category together with the other updated
+ properties. Hardware independent.
+ .
+ Split out of the A22x patch a22x-0002-notify-sms-replace-wakeup.patch
+ (0.46.0-3+deb13u1+a22x1).
+Author: Dodaskot <Dodaskot@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-15
+---
+ src/notifications/notify-manager.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/notifications/notify-manager.c b/src/notifications/notify-manager.c
+index 91db7b2..2e8dfba 100644
+--- a/src/notifications/notify-manager.c
++++ b/src/notifications/notify-manager.c
+@@ -540,6 +540,7 @@ handle_notify (PhoshDBusNotifications *skeleton,
+                   "actions", actions,
+                   "timestamp", NULL,
+                   "sound-file", sound_file,
++                  "category", category,
+                   NULL);
+   } else {
+     g_autoptr (PhoshDBusNotification) dbus_notification = NULL;

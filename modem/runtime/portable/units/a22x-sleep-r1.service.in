@@ -1,0 +1,11 @@
+[Unit]
+Description=A22x deep sleep around a sleep that systemd starts
+DefaultDependencies=no
+Before=sleep.target
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/run/a22x/libexec/a22x-system sleep on
+ExecStop=/run/a22x/libexec/a22x-system sleep off

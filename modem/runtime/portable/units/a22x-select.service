@@ -1,0 +1,11 @@
+[Unit]
+Description=Validate and select one A22x userspace runtime for this boot
+Requires=a22x-provision.service dbus.service
+After=a22x-provision.service dbus.service
+Before=a22x-modem.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+UMask=0077
+ExecStart=/usr/bin/python3 -IB /run/a22x/libexec/a22x-runtime.py select

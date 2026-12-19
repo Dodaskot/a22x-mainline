@@ -1,0 +1,22 @@
+[package]
+name = "a22x-admission-native"
+version = "0.1.0"
+license = "GPL-2.0-or-later"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+description = "Offline evidence checks for A22x next-boot handover and the paired owner"
+
+[features]
+default = []
+# Match selector-native. No production pair, including --all-features.
+pair-fixture = []
+standalone = []
+legacy-writer = []
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

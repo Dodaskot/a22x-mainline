@@ -1,0 +1,20 @@
+[package]
+name = "a22x-inbox-service"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "MM-owned D18 SMS delivery, event scheduling and archive lifecycle"
+
+[dependencies]
+a22x-inbox-core = { path = "../inbox-core" }
+a22x-inbox-io = { path = "../inbox-io" }
+a22x-telephony = { path = "../native", default-features = false, features = ["sms-store"] }
+libc = "0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true

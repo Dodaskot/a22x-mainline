@@ -1,0 +1,13 @@
+[Unit]
+Description=A22x standalone policy and host prerequisites
+DefaultDependencies=no
+Requires=a22x-binding.service
+After=a22x-binding.service local-fs.target systemd-sysusers.service
+Before=sysinit.target dbus.socket dbus.service dbus-broker.service
+RequiresMountsFor=/etc /var/lib/a22x-modem
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+UMask=0077
+ExecStart=/usr/bin/python3 -IB /run/a22x/libexec/a22x-runtime.py prepare

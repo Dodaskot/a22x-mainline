@@ -1,0 +1,14 @@
+[package]
+name = "a22x-gsm-codec"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Shared D18 GSM default and extension alphabet and UTF-16BE decoders"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

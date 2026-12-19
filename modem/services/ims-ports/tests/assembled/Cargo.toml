@@ -1,0 +1,29 @@
+[package]
+name = "a22x-ims-ports-test"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[[test]]
+name = "composition"
+path = "check.rs"
+
+[dev-dependencies]
+ims-call-out = { path = "../../../ims-call-out", default-features = false }
+a22x-ims-ports = { path = "../..", default-features = false }
+a22x-ims-registration = { path = "../../../ims-registration", default-features = false }
+a22x-ims-media = { path = "../../../ims-media", default-features = false }
+a22x-ims-outgoing = { path = "../../../ims-outgoing", default-features = false }
+a22x-ims-incoming = { path = "../../../ims-incoming", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true
+
+[[test]]
+name = "inbound"
+path = "inbound.rs"

@@ -1,0 +1,15 @@
+[package]
+name = "a22x-mm-capi"
+edition = "2021"
+version = "0.1.0"
+rust-version = "1.74"
+publish = false
+
+[lib]
+name = "a22x_mm_core"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+engine = { package = "a22x-mm-core", path = ".." }

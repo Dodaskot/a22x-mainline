@@ -1,0 +1,20 @@
+[package]
+name = "a22x-ims-volte-in"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+exclude = ["/tests/**"]
+description = "Incoming VoLTE SDP and single-dialog call control for both A22x SIMs"
+
+[dependencies]
+a22x-telephony = { path = "../native", default-features = false }
+ims-call-out = { path = "../ims-call-out", default-features = false }
+a22x-ims-core = { path = "../ims-core", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

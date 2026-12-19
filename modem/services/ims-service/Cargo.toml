@@ -1,0 +1,21 @@
+[package]
+name = "a22x-ims-service"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Bounded dual-slot MM loop for private IMS workers and typed adapters"
+exclude = ["tests"]
+
+[dependencies]
+a22x-ims-dispatch = { path = "../ims-dispatch", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true
+
+[dev-dependencies]
+libc = "=0.2.191"

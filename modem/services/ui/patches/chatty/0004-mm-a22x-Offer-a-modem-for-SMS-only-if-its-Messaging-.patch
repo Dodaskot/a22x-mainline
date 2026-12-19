@@ -1,0 +1,109 @@
+From 05ef49933e0c58b48cc35ec15ae4fdff18044ecb Mon Sep 17 00:00:00 2001
+From: Dodaskot <Dodaskot@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 08:53:11 +0100
+Subject: [PATCH 4/4] mm: a22x: Offer a modem for SMS only if its Messaging
+ really has Create
+
+Description: a22x-only. On the SM-A226B prototype modem service the second
+ modem's org.freedesktop.ModemManager1.Modem.Messaging interface publishes
+ only List/Delete/Added/Deleted, without Create/Send. With stock
+ ModemManager every Messaging object implements Create, so this check is
+ not needed upstream.
+ .
+ When a Messaging device appears, Introspect is called on its current bus
+ owner (no auto-start, 3 s timeout); the modem is offered as an SMS route
+ in multi-modem mode only if Create(a{sv}) -> o is present. While the
+ answer is pending, a single known modem is still allowed; a bus owner
+ change marks the device unsupported until it is re-added.
+Author: Dodaskot <Dodaskot@users.noreply.github.com>
+Origin: vendor, a22x D17 (choice.patch sha256 1c9c7fb7...)
+Forwarded: not-needed
+Last-Update: 2026-12-15
+---
+ src/mm/chatty-mm-account.c | 42 +++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 41 insertions(+), 1 deletion(-)
+
+diff --git a/src/mm/chatty-mm-account.c b/src/mm/chatty-mm-account.c
+index 6e6a67a..1aece14 100644
+--- a/src/mm/chatty-mm-account.c
++++ b/src/mm/chatty-mm-account.c
+@@ -47,6 +47,7 @@ struct _ChattyMmDevice
+   MMSim     *sim;
+   GHashTable *pending_sms;
+   guint64 generation;
++  int create_supported;
+   gulong     modem_state_id;
+ };
+ 
+@@ -210,9 +211,39 @@ static void
+ mm_device_owner_changed (GDBusProxy *proxy, GParamSpec *pspec, ChattyMmDevice *device)
+ {
+   device->generation++;
++  device->create_supported = -1;
+   g_hash_table_remove_all (device->pending_sms);
+ }
+ 
++/* a22x: the prototype modem service exposes Messaging with only List and
++ * Delete for the second modem. Check the live owner's method signature,
++ * not the compiled proxy schema, before offering a modem for SMS. */
++static void
++mm_methods_cb (GObject *object, GAsyncResult *result, gpointer user_data)
++{
++  g_autoptr(ChattyMmDevice) device = user_data;
++  g_autoptr(GVariant) reply = NULL;
++  g_autoptr(GDBusNodeInfo) node = NULL;
++  GDBusInterfaceInfo *iface;
++  GDBusMethodInfo *method;
++  const char *xml;
++
++  reply = g_dbus_connection_call_finish (G_DBUS_CONNECTION (object), result, NULL);
++  if (!reply || device->create_supported < 0)
++    return;
++
++  g_variant_get (reply, "(&s)", &xml);
++  node = g_dbus_node_info_new_for_xml (xml, NULL);
++  iface = node ? g_dbus_node_info_lookup_interface (node, MM_DBUS_INTERFACE_MODEM_MESSAGING) : NULL;
++  if (!iface)
++    return;
++  method = g_dbus_interface_info_lookup_method (iface, "Create");
++  device->create_supported = method && method->in_args && method->in_args[0] &&
++    !method->in_args[1] && g_str_equal (method->in_args[0]->signature, "a{sv}") &&
++    method->out_args && method->out_args[0] && !method->out_args[1] &&
++    g_str_equal (method->out_args[0]->signature, "o") ? 1 : -1;
++}
++
+ static gboolean
+ mm_same_owner (GDBusProxy *proxy, const char *owner)
+ {
+@@ -251,7 +282,8 @@ mm_route_live (ChattyMmAccount *self, ChattyMmRoute *route)
+       return FALSE;
+   }
+ 
+-  return TRUE;
++  return device->create_supported > 0 ||
++    (!device->create_supported && count == 1 && !self->several_seen);
+ }
+ 
+ /* Human readable SIM label from what ModemManager publishes: SIM slot (if
+@@ -1269,6 +1301,7 @@ mm_object_added_cb (ChattyMmAccount *self,
+                     GDBusObject     *object)
+ {
+   g_autoptr(ChattyMmDevice) device = NULL;
++  g_autofree char *owner = NULL;
+   GListModel *chat_list;
+   MessagingData *data;
+   g_autoptr(MMSim) sim = NULL;
+@@ -1319,6 +1352,13 @@ mm_object_added_cb (ChattyMmAccount *self,
+                            G_CALLBACK (mm_device_owner_changed), device, 0);
+   g_signal_connect_object (device->messaging, "notify::g-name-owner",
+                            G_CALLBACK (mm_device_owner_changed), device, 0);
++  owner = g_dbus_proxy_get_name_owner (G_DBUS_PROXY (device->messaging));
++  if (owner && g_dbus_is_unique_name (owner))
++    g_dbus_connection_call (g_dbus_proxy_get_connection (G_DBUS_PROXY (device->messaging)),
++                            owner, mm_object_get_path (device->mm_object),
++                            "org.freedesktop.DBus.Introspectable", "Introspect",
++                            NULL, G_VARIANT_TYPE ("(s)"), G_DBUS_CALL_FLAGS_NO_AUTO_START,
++                            3000, self->cancellable, mm_methods_cb, g_object_ref (device));
+ 
+   device->modem_state_id = g_signal_connect_swapped (mm_object_peek_modem (device->mm_object),
+                                                      "notify::state",

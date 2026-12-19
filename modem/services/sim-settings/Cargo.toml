@@ -1,0 +1,22 @@
+[package]
+name = "a22x-sim-settings"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "GPL-2.0-or-later"
+description = "Passive SIM settings projection and MM response correlation"
+
+[dependencies]
+a22x-telephony = { path = "../native", default-features = false }
+a22x-profile-auto = { path = "../profile-auto" }
+
+[dev-dependencies]
+a22x-sim-observation = { path = "../sim-observation" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true

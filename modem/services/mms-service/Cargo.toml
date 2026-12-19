@@ -1,0 +1,22 @@
+[package]
+name = "a22x-mms-service"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Typed bridge between the A22x inbox owner and the dedicated MMS bearer"
+
+[dependencies]
+a22x-inbox-core = { path = "../inbox-core" }
+a22x-inbox-io = { path = "../inbox-io" }
+a22x-mms-core = { path = "../mms-core" }
+
+[dev-dependencies]
+a22x-telephony = { path = "../native", default-features = false, features = ["sms-store"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true

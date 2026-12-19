@@ -1,0 +1,352 @@
+From ae18b63e79c1bfaf3c7de8c6ca7b7918a2d84e34 Mon Sep 17 00:00:00 2001
+From: Dodaskot <Dodaskot@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 08:53:48 +0100
+Subject: [PATCH 08/12] mm: distinguishable line labels and unique ids for
+ several modems
+
+Description: Devices with more than one voice-capable ModemManager modem
+ (e.g. one modem object per SIM) showed identical line names, typically
+ the modem model, in the line selector and on incoming calls. Build the
+ label only from ModemManager properties: "SIM n" when a multi-slot modem
+ reports its primary slot (MM >= 1.16), the SIM's service provider name
+ or the registered 3GPP operator, and the own number when known. Fall
+ back to the previous model/manufacturer/... chain. The label follows
+ OwnNumbers, PrimarySimSlot, OperatorName and SIM changes.
+ .
+ If two origins still end up with the same label (same operator, no own
+ numbers) the provider appends " (1)", " (2)" in ModemManager object path
+ order. Nothing depends on specific object paths or a fixed modem count.
+ .
+ The origin id (used to attribute call history to a line) stays the IMEI.
+ When it is missing the equipment or device identifier is used, and when
+ it collides with an existing origin the primary port is appended, so two
+ modems can never share an id.
+Author: Dodaskot <Dodaskot@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-15
+---
+ plugins/provider/mm/calls-mm-origin.c   | 133 +++++++++++++++++++++++-
+ plugins/provider/mm/calls-mm-origin.h   |   4 +
+ plugins/provider/mm/calls-mm-provider.c |  89 +++++++++++++++-
+ 3 files changed, 223 insertions(+), 3 deletions(-)
+
+diff --git a/plugins/provider/mm/calls-mm-origin.c b/plugins/provider/mm/calls-mm-origin.c
+index fcc62f4..2af4c6b 100644
+--- a/plugins/provider/mm/calls-mm-origin.c
++++ b/plugins/provider/mm/calls-mm-origin.c
+@@ -55,6 +55,8 @@ struct _CallsMMOrigin {
+ 
+   char            *id;
+   char            *name;
++  char            *base_name;
++  guint            label_index;
+   GHashTable      *calls;
+   GHashTable      *pending_calls;
+   char            *country_code;
+@@ -822,6 +824,82 @@ modem_get_name (MMModem *modem)
+ }
+ 
+ 
++/* A label built only from ModemManager properties, so that several
++ * voice-capable modems (for example one per SIM) can be told apart on any
++ * device: "[SIM n · ]Operator (own number)". Falls back to modem_get_name(). */
++static char *
++compose_base_name (CallsMMOrigin *self,
++                   MMModem       *modem)
++{
++  g_autoptr (MMModem3gpp) modem_3gpp = mm_object_get_modem_3gpp (self->mm_obj);
++  g_autoptr (GString) label = g_string_new (NULL);
++  const char * const *numbers = mm_modem_get_own_numbers (modem);
++  const char *number = NULL;
++  const char *operator_name = NULL;
++
++  if (numbers && !STR_IS_NULL_OR_EMPTY (numbers[0]))
++    number = numbers[0];
++
++  if (self->sim && !STR_IS_NULL_OR_EMPTY (mm_sim_get_operator_name (self->sim)))
++    operator_name = mm_sim_get_operator_name (self->sim);
++  else if (modem_3gpp && !STR_IS_NULL_OR_EMPTY (mm_modem_3gpp_get_operator_name (modem_3gpp)))
++    operator_name = mm_modem_3gpp_get_operator_name (modem_3gpp);
++
++#if MM_CHECK_VERSION (1, 16, 0)
++  {
++    /* Only modems with several SIM slots report them; slots are 1-based. */
++    const char * const *slots = mm_modem_get_sim_slot_paths (modem);
++    guint primary = mm_modem_get_primary_sim_slot (modem);
++
++    if (slots && g_strv_length ((char **) slots) > 1 && primary > 0)
++      /* Translators: a SIM card slot number */
++      g_string_append_printf (label, _("SIM %u"), primary);
++  }
++#endif
++
++  if (operator_name) {
++    if (label->len > 0)
++      g_string_append (label, " · ");
++    g_string_append (label, operator_name);
++  }
++
++  if (number) {
++    if (label->len > 0)
++      g_string_append_printf (label, " (%s)", number);
++    else
++      g_string_append (label, number);
++  }
++
++  if (label->len > 0)
++    return g_string_free (g_steal_pointer (&label), FALSE);
++
++  return modem_get_name (modem);
++}
++
++
++static void
++update_name (CallsMMOrigin *self)
++{
++  g_autoptr (MMModem) modem = mm_object_get_modem (self->mm_obj);
++  g_autofree char *name = NULL;
++
++  g_free (self->base_name);
++  self->base_name = modem ? compose_base_name (self, modem) : NULL;
++
++  if (self->base_name && self->label_index > 0)
++    name = g_strdup_printf ("%s (%u)", self->base_name, self->label_index);
++  else
++    name = g_strdup (self->base_name);
++
++  if (g_strcmp0 (name, self->name) == 0)
++    return;
++
++  g_free (self->name);
++  self->name = g_steal_pointer (&name);
++  g_object_notify (G_OBJECT (self), "name");
++}
++
++
+ static void
+ ussd_properties_changed_cb (CallsMMOrigin *self,
+                             GVariant      *properties)
+@@ -914,6 +992,9 @@ get_sim_ready_cb (MMModem      *modem,
+   g_strfreev (self->emergency_numbers);
+   self->emergency_numbers = mm_sim_dup_emergency_numbers (self->sim);
+   g_object_notify_by_pspec (G_OBJECT (self), props[PROP_EMERGENCY_NUMBERS]);
++
++  /* The SIM's service provider name is the most specific line label. */
++  update_name (self);
+ }
+ 
+ 
+@@ -980,7 +1061,18 @@ constructed (GObject *object)
+   G_OBJECT_CLASS (calls_mm_origin_parent_class)->constructed (object);
+ 
+   modem = mm_object_get_modem (self->mm_obj);
+-  self->name = modem_get_name (modem);
++  update_name (self);
++  g_signal_connect_object (modem, "notify::own-numbers",
++                           G_CALLBACK (update_name), self, G_CONNECT_SWAPPED);
++  g_signal_connect_object (modem, "notify::primary-sim-slot",
++                           G_CALLBACK (update_name), self, G_CONNECT_SWAPPED);
++  {
++    g_autoptr (MMModem3gpp) modem_3gpp = mm_object_get_modem_3gpp (self->mm_obj);
++
++    if (modem_3gpp)
++      g_signal_connect_object (modem_3gpp, "notify::operator-name",
++                               G_CALLBACK (update_name), self, G_CONNECT_SWAPPED);
++  }
+ 
+   mm_modem_get_sim (modem,
+                     NULL,
+@@ -1044,6 +1136,7 @@ finalize (GObject *object)
+   g_hash_table_unref (self->pending_calls);
+   g_hash_table_unref (self->calls);
+   g_free (self->name);
++  g_free (self->base_name);
+   g_strfreev (self->emergency_numbers);
+ 
+   G_OBJECT_CLASS (calls_mm_origin_parent_class)->finalize (object);
+@@ -1132,6 +1225,44 @@ calls_mm_origin_new (MMObject   *mm_obj,
+                        NULL);
+ }
+ 
++/**
++ * calls_mm_origin_get_base_name:
++ *
++ * Returns: (transfer none) (nullable): the label without the index that
++ * the provider appends when several origins would otherwise look the same
++ */
++const char *
++calls_mm_origin_get_base_name (CallsMMOrigin *self)
++{
++  g_return_val_if_fail (CALLS_IS_MM_ORIGIN (self), NULL);
++
++  return self->base_name;
++}
++
++
++const char *
++calls_mm_origin_get_object_path (CallsMMOrigin *self)
++{
++  g_return_val_if_fail (CALLS_IS_MM_ORIGIN (self), NULL);
++
++  return g_dbus_object_get_object_path (G_DBUS_OBJECT (self->mm_obj));
++}
++
++
++void
++calls_mm_origin_set_label_index (CallsMMOrigin *self,
++                                 guint          index)
++{
++  g_return_if_fail (CALLS_IS_MM_ORIGIN (self));
++
++  if (self->label_index == index)
++    return;
++
++  self->label_index = index;
++  update_name (self);
++}
++
++
+ gboolean
+ calls_mm_origin_matches (CallsMMOrigin *self,
+                          MMObject      *mm_obj)
+diff --git a/plugins/provider/mm/calls-mm-origin.h b/plugins/provider/mm/calls-mm-origin.h
+index 939bd98..c1c72d9 100644
+--- a/plugins/provider/mm/calls-mm-origin.h
++++ b/plugins/provider/mm/calls-mm-origin.h
+@@ -37,5 +37,9 @@ CallsMMOrigin *calls_mm_origin_new (MMObject   *modem,
+                                     const char *id);
+ gboolean       calls_mm_origin_matches (CallsMMOrigin *self,
+                                         MMObject      *modem);
++const char    *calls_mm_origin_get_base_name   (CallsMMOrigin *self);
++const char    *calls_mm_origin_get_object_path (CallsMMOrigin *self);
++void           calls_mm_origin_set_label_index (CallsMMOrigin *self,
++                                                guint          index);
+ 
+ G_END_DECLS
+diff --git a/plugins/provider/mm/calls-mm-provider.c b/plugins/provider/mm/calls-mm-provider.c
+index 2264acb..524cf07 100644
+--- a/plugins/provider/mm/calls-mm-provider.c
++++ b/plugins/provider/mm/calls-mm-provider.c
+@@ -29,6 +29,7 @@
+ #include "calls-mm-origin.h"
+ #include "calls-message-source.h"
+ #include "calls-origin.h"
++#include "calls-util.h"
+ 
+ #include <libmm-glib.h>
+ #include <libpeas.h>
+@@ -117,10 +118,89 @@ mm_provider_contains (CallsMMProvider *self,
+   return FALSE;
+ }
+ 
++static int
++compare_origin_paths (gconstpointer a,
++                      gconstpointer b)
++{
++  g_autofree char *key_a =
++    g_utf8_collate_key_for_filename (calls_mm_origin_get_object_path (*(CallsMMOrigin **) a), -1);
++  g_autofree char *key_b =
++    g_utf8_collate_key_for_filename (calls_mm_origin_get_object_path (*(CallsMMOrigin **) b), -1);
++
++  return strcmp (key_a, key_b);
++}
++
++
++/* Origins whose labels are identical (e.g. two SIMs of the same operator
++ * without own numbers) get " (1)", " (2)" in ModemManager object order. */
++static void
++relabel_origins (CallsMMProvider *self)
++{
++  GListModel *model = G_LIST_MODEL (self->origins);
++  guint n_items = g_list_model_get_n_items (model);
++  g_autoptr (GPtrArray) origins = g_ptr_array_new_with_free_func (g_object_unref);
++
++  for (guint i = 0; i < n_items; i++)
++    g_ptr_array_add (origins, g_list_model_get_item (model, i));
++  g_ptr_array_sort (origins, compare_origin_paths);
++
++  for (guint i = 0; i < origins->len; i++) {
++    const char *base = calls_mm_origin_get_base_name (origins->pdata[i]);
++    guint same = 0, index = 0;
++
++    for (guint j = 0; j < origins->len; j++) {
++      if (g_strcmp0 (base, calls_mm_origin_get_base_name (origins->pdata[j])) == 0) {
++        same++;
++        if (j == i)
++          index = same;
++      }
++    }
++
++    calls_mm_origin_set_label_index (origins->pdata[i], same > 1 ? index : 0);
++  }
++}
++
++
++/* The IMEI identifies an origin in the call history. Modems sharing a
++ * device may report no or the same equipment identifier, so make the id
++ * unique without changing it for the common single-modem case. */
++static char *
++make_origin_id (CallsMMProvider *self,
++                MMObject        *mm_obj,
++                MMModem3gpp     *modem_3gpp)
++{
++  g_autoptr (MMModem) modem = mm_object_get_modem (mm_obj);
++  const char *base = modem_3gpp ? mm_modem_3gpp_get_imei (modem_3gpp) : NULL;
++  GListModel *model = G_LIST_MODEL (self->origins);
++  guint n_items = g_list_model_get_n_items (model);
++  gboolean taken = FALSE;
++
++  if (STR_IS_NULL_OR_EMPTY (base) && modem)
++    base = mm_modem_get_equipment_identifier (modem);
++  if (STR_IS_NULL_OR_EMPTY (base) && modem)
++    base = mm_modem_get_device_identifier (modem);
++  if (STR_IS_NULL_OR_EMPTY (base))
++    return NULL;
++
++  for (guint i = 0; i < n_items && !taken; i++) {
++    g_autoptr (CallsOrigin) origin = g_list_model_get_item (model, i);
++    g_autofree char *id = calls_origin_get_id (origin);
++
++    taken = g_strcmp0 (id, base) == 0;
++  }
++
++  if (taken && modem && !STR_IS_NULL_OR_EMPTY (mm_modem_get_primary_port (modem)))
++    return g_strdup_printf ("%s/%s", base, mm_modem_get_primary_port (modem));
++
++  return g_strdup (base);
++}
++
++
+ static void
+ add_origin (CallsMMProvider *self,
+             GDBusObject     *object)
+ {
++  g_autofree char *id = NULL;
+   MMObject *mm_obj;
+ 
+   g_autoptr (CallsMMOrigin) origin = NULL;
+@@ -142,9 +222,12 @@ add_origin (CallsMMProvider *self,
+ 
+   modem_3gpp = mm_object_get_modem_3gpp (mm_obj);
+ 
+-  origin = calls_mm_origin_new (mm_obj,
+-                                mm_modem_3gpp_get_imei (modem_3gpp));
++  id = make_origin_id (self, mm_obj, modem_3gpp);
++  origin = calls_mm_origin_new (mm_obj, id);
++  g_signal_connect_object (origin, "notify::name",
++                           G_CALLBACK (relabel_origins), self, G_CONNECT_SWAPPED);
+   g_list_store_append (self->origins, origin);
++  relabel_origins (self);
+ 
+   update_status (self);
+ }
+@@ -187,7 +270,9 @@ remove_modem_object (CallsMMProvider *self,
+     origin = g_list_model_get_item (model, i);
+ 
+     if (calls_mm_origin_matches (origin, MM_OBJECT (object))) {
++      g_signal_handlers_disconnect_by_data (origin, self);
+       g_list_store_remove (self->origins, i);
++      relabel_origins (self);
+       update_status (self);
+ 
+       break;

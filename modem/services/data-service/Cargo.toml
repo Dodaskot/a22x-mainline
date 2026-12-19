@@ -1,0 +1,23 @@
+[package]
+name = "a22x-data-service"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Single data-lane coordinator for two A22x MM subscriptions"
+
+[dependencies]
+a22x-bearer-core = { path = "../bearer-core" }
+a22x-network-core = { path = "../network-core" }
+a22x-nm-client = { path = "../nm-client" }
+dbus = "=0.9.12"
+
+[dev-dependencies]
+a22x-data-files = { path = "../data-files" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

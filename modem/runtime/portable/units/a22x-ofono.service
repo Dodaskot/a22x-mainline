@@ -1,0 +1,28 @@
+[Unit]
+Description=A22x oFono-compatible adapter over the selected MM facade
+Requires=a22x-modemd.service
+PartOf=a22x-modemd.service
+After=dbus.service a22x-modemd.service
+ConditionPathExists=/run/a22x-selected/ofono.enabled
+ConditionPathExists=!/run/a22x-selected/ofono.native
+ConditionPathExists=!/run/a22x-ofono-native/prepared.v1
+ConditionPathExists=!/var/lib/a22x-ofono-native/active.v1
+
+[Service]
+Type=dbus
+BusName=org.ofono
+Environment=A22X_RUNTIME=/run/a22x-selected
+ExecStart=/usr/bin/python3 -IBu /run/a22x-selected/lib/a22x-modem/a22x-ofono.py
+Restart=on-failure
+RestartPreventExitStatus=73
+RestartSec=3
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

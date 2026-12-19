@@ -1,0 +1,18 @@
+[package]
+name = "a22x-profile-native"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+publish = false
+license = "MIT"
+description = "Per-card registration and NetworkManager profile policy for A22x"
+
+[dependencies]
+a22x-telephony = { path = "../native", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+overflow-checks = true
+strip = "symbols"

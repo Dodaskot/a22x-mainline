@@ -1,0 +1,27 @@
+[package]
+name = "a22x-modem-start-native"
+version = "0.3.0+r.1"
+edition = "2024"
+rust-version = "1.89"
+license = "GPL-2.0-or-later"
+publish = false
+autobins = false
+
+[[bin]]
+name = "a22x-modem"
+path = "src/main.rs"
+
+[dependencies]
+a22x-platform-native = { path = "../platform-native" }
+a22x-boot-state-native = { path = "../boot-state-native" }
+a22x-attempts-native = { path = "../attempts-native" }
+a22x-kernel-set-native = { path = "../kernel-set-native" }
+a22x-nv-store = { path = "../nv-store" }
+libc = "=0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

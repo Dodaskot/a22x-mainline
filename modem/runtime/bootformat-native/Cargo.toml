@@ -1,0 +1,15 @@
+[package]
+name = "a22x-bootformat-native"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "GPL-2.0-or-later"
+publish = false
+description = "In-memory Android BOOT v2 and deterministic newc codec"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

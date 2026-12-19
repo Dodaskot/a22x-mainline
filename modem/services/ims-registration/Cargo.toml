@@ -1,0 +1,20 @@
+[package]
+name = "a22x-ims-registration"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Per-binding IMS registration, clock projection and transaction ownership"
+exclude = ["tests"]
+
+[dependencies]
+metadata = { package = "a22x-ims-ports", path = "../ims-core/ports", default-features = false }
+composition = { package = "a22x-ims-ports", path = "../ims-ports", default-features = false }
+a22x-ims-service = { path = "../ims-service", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

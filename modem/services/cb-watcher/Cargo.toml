@@ -1,0 +1,21 @@
+[package]
+name = "a22x-cb-watcher"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "GPL-2.0-or-later"
+description = "MM Cell Broadcast source selection and one-shot notification delivery"
+
+[dependencies]
+a22x-cb-core = { path = "../cb-core" }
+a22x-cb-service = { path = "../cb-service", default-features = false }
+a22x-mm-core = { path = "../native/mm-core" }
+libc = "0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true

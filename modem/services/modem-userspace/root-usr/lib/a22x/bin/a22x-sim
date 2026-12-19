@@ -1,0 +1,389 @@
+#!/usr/bin/python3 -I
+"""a22x-sim: sanitized Samsung Galaxy A22 SIM1 reader and passive collector."""
+import argparse
+import datetime
+import hashlib
+import stat
+import errno
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import time
+import uuid
+
+DRIVER = Path('/sys/kernel/debug/a22x_ccci_runtime_probe')
+CURRENT = Path('/run/a22x-sim/current.json')
+HISTORY = Path('/var/lib/a22x-sim/last-read.json')
+UICC_HISTORY = Path('/var/lib/a22x-sim/uicc-file.json')
+ATR_HISTORY = Path('/var/lib/a22x-sim/atr.json')
+CARD = set('NO_REPORT READY SIM_LOCK_REQUIRED INSIDE_PF_ERROR LOCK_SC PIN_REQUIRED PUK_REQUIRED CARD_BLOCKED LOCK_FD LOCK_PN LOCK_PU LOCK_PP LOCK_PC CARD_NOT_PRESENT CARD_ERROR'.split())
+LIFECYCLE = {'INIT_COMPLETE', 'PB_INIT_COMPLETE'}
+QUERY = (CARD - {'NO_REPORT'}) | LIFECYCLE | {'NOT_SENT', 'PENDING', 'RESET', 'RX_GAP', 'UNRECOGNIZED', 'GENERIC_RESPONSE'}
+IDLE_SECONDS = .25
+ACTIVE_SECONDS = .1
+FRESH_NS = 2_500_000_000
+HEARTBEAT_NS = 900_000_000
+
+def uptime():
+    return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+
+def utc():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds')
+
+def boot():
+    return str(uuid.UUID(Path('/proc/sys/kernel/random/boot_id').read_text().strip()))
+
+def read_label(fd, name):
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+    limit = 129 if name=='sim-atr' else 513
+    src=os.open(name,flags,dir_fd=fd)
+    try:
+        data=os.read(src,limit)
+        # A seq_file or a short ordinary read may split one record.
+        while data and len(data)<limit:
+            if name=='service-continuity' and b'\n' in data:
+                break
+            rest=os.read(src,limit-len(data))
+            if not rest:
+                break
+            data+=rest
+    finally:
+        os.close(src)
+    if name=='sim-atr' and len(data)>128:
+        raise ValueError('bad ATR endpoint length')
+    if not data or (len(data)>512 and name!='service-continuity'):
+        raise ValueError('bad endpoint length')
+    if name=='service-continuity':
+        if b'\n' not in data:
+            raise ValueError('truncated service header')
+        data=data.split(b'\n',1)[0]+b'\n'
+    return data.decode('ascii').splitlines(keepends=True)
+
+def parse_presence(lines):
+    if len(lines)!=2:
+        raise ValueError('bad slot count')
+    result=[]
+    for slot,line in enumerate(lines,1):
+        m=re.fullmatch(r'SIM([12]) card_type=(REPORTED|NO_REPORT) identifier=(READ|NO_REPORT)\n',line)
+        if not m or int(m[1])!=slot:
+            raise ValueError('bad presence')
+        result.append(dict(card_type=m[2],identifier=m[3]))
+    return result[0]
+
+def parse_status(lines):
+    if len(lines)!=2:
+        raise ValueError('bad slot count')
+    result=[]
+    for slot,line in enumerate(lines,1):
+        m=re.fullmatch(r'SIM([12]) ([A-Z_]+) events=(0|[1-9][0-9]{0,9}) latest=([A-Z_]+)(?: query=([A-Z_]+))?\n',line)
+        if not m or int(m[1])!=slot:
+            raise ValueError('bad status')
+        state,count,latest,query=m[2],int(m[3]),m[4],m[5]
+        if state not in CARD or latest not in CARD|LIFECYCLE or (query is not None and query not in QUERY):
+            raise ValueError('unknown status')
+        if count>0xffffffff or (count==0)!=(latest=='NO_REPORT') or (latest not in LIFECYCLE and latest!=state):
+            raise ValueError('inconsistent status')
+        result.append(dict(card_status=state,latest=latest,events=count,query=query))
+    return result[0]
+
+def parse_runtime(lines):
+    if not lines:
+        raise ValueError('missing runtime header')
+    values=dict(field.split('=',1) for field in lines[0].strip().split())
+    if values.get('enabled')!='1' or values.get('finished') not in ('0','1') or values.get('attempted') not in ('0','1'):
+        raise ValueError('invalid lifecycle')
+    if 'result' not in values:
+        raise ValueError('missing runtime result')
+    result=int(values['result'])
+    if values['finished']=='1':
+        return 'ENDED'
+    return 'RUNNING' if values['attempted']=='1' else 'STARTING'
+
+def parse_uicc(lines):
+    if len(lines)!=1:
+        raise ValueError('bad UICC receipt length')
+    pattern=(r'SIM1 state=([A-Z_]+) apps_sent=([01]) apps_reply=([01]) file_sent=([01]) '
+             r'file_reply=([01]) sw1=([0-9]{1,3}) sw2=([0-9]{1,3}) terminal=([01]) tx_attempted=([01])\n')
+    m=re.fullmatch(pattern,lines[0])
+    if not m or m[1] not in {'NOT_SENT','APPS_PENDING','USIM_APP','FILE_PENDING','FILE_READ',
+                             'GENERIC_RESPONSE','FILE_STATUS','UNSUPPORTED','RESET','NO_APPS','RX_GAP'}:
+        raise ValueError('unexpected UICC receipt')
+    sent,reply,file_sent,file_reply,sw1,sw2,terminal,attempted=map(int,m.groups()[1:])
+    direct = sent==reply==0 and file_sent==attempted==1
+    if max(sw1,sw2)>255 or reply>sent or (file_sent>reply and not direct) or file_reply>file_sent:
+        raise ValueError('inconsistent UICC receipt')
+    if m[1]=='FILE_READ' and ((sent,reply) not in ((0,0),(1,1)) or (file_sent,file_reply,sw1,sw2,attempted)!=(1,1,144,0,1)):
+        raise ValueError('unconfirmed UICC read')
+    return dict(result=m[1],apps_sent=bool(sent),apps_reply=bool(reply),file_sent=bool(file_sent),
+                file_reply=bool(file_reply),sw1=sw1,sw2=sw2,terminal=bool(terminal))
+
+def parse_atr(lines):
+    if len(lines)!=1:
+        raise ValueError('invalid ATR record count')
+    m=re.fullmatch(r'SIM1 state=(NOT_SENT|PENDING|VALID|GENERIC_RESPONSE|INVALID|RESET) bytes=(0|[1-9][0-9]?) convention=(NONE|DIRECT|INVERSE) source=(NONE|LIVE|TERMINAL)\n',lines[0])
+    if not m:
+        raise ValueError('invalid ATR report')
+    state=m[1];size=int(m[2]);convention=m[3];source=m[4]
+    valid=state=='VALID'
+    if valid:
+        if not (2<=size<=33 and convention in ('DIRECT','INVERSE') and source in ('LIVE','TERMINAL')):
+            raise ValueError('unconfirmed ATR')
+    elif size or convention!='NONE':
+        raise ValueError('unexpected ATR characteristics')
+    return dict(result=state,valid=valid,bytes=size,convention=convention,source=source)
+
+def read_endpoint(fd, name, parser, parsed=None):
+    try:
+        lines=read_label(fd,name)
+        # Always read the current file, including the second slot. Only skip
+        # re-parsing a previously validated, byte-identical diagnostic label.
+        if parsed is not None:
+            previous=parsed.get(name)
+            if previous is not None and previous[0]==lines and previous[1] is parser:
+                return previous[2]
+        value=parser(lines)
+        if parsed is not None:
+            parsed[name]=(lines,parser,value)
+        return value
+    except FileNotFoundError:
+        return None
+    except PermissionError:
+        return {'unreadable':True}
+    except (OSError,ValueError,UnicodeError):
+        return {'invalid':True}
+
+def sample(driver, boot_id, parsed=None):
+    common=dict(boot_id=boot_id,boottime_ns=uptime(),utc=utc())
+    try:
+        fd=os.open(driver,os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC|os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return dict(common,state=('NO_LIVE_MODEM' if driver!=DRIVER or os.path.ismount('/sys/kernel/debug') else 'UNAVAILABLE'))
+    except OSError:
+        return dict(common,state='UNAVAILABLE')
+    try:
+        try:st=os.stat('sim-card-presence',dir_fd=fd,follow_symlinks=False)
+        except FileNotFoundError:st=os.fstat(fd)
+        presence=read_endpoint(fd,'sim-card-presence',parse_presence,parsed)
+        status=read_endpoint(fd,'sim-card-status',parse_status,parsed)
+        uicc=read_endpoint(fd,'sim-uicc-file',parse_uicc,parsed)
+        atr=read_endpoint(fd,'sim-atr',parse_atr,parsed)
+        runtime=read_endpoint(fd,'service-continuity',parse_runtime,parsed)
+        if any((v or {}).get('unreadable') for v in (presence,status)):
+            return dict(common,state='UNAVAILABLE')
+        if presence is None and status is None:
+            return dict(common,state='NO_ENDPOINTS')
+        state='RUNTIME_ENDED' if runtime=='ENDED' else 'LIVE' if runtime in ('STARTING','RUNNING') else 'LIFECYCLE_UNKNOWN'
+        return dict(common,state=state,instance=f'{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}',presence=presence,status=status,uicc=uicc,atr=atr)
+    finally:
+        os.close(fd)
+
+def load(path):
+    try:
+        with path.open('rb') as f:
+            raw=f.read(4097)
+        if len(raw)>4096:
+            raise ValueError
+        return json.loads(raw)
+    except (OSError,ValueError,UnicodeError):
+        return None
+
+def atomic(path, data, durable=False):
+    mode=0o644
+    with tempfile.NamedTemporaryFile('w',dir=path.parent,delete=False) as f:
+        tmp=Path(f.name)
+        try:
+            os.fchmod(f.fileno(),mode)
+            f.write(json.dumps(data,separators=(',',':'))+'\n')
+            f.flush()
+            if durable:os.fsync(f.fileno())
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(tmp,path)
+        if durable:
+            fd=os.open(path.parent,os.O_DIRECTORY|os.O_RDONLY)
+            try:os.fsync(fd)
+            finally:os.close(fd)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+def preserve(s, old, destination):
+    if s.get('state') not in ('LIVE','RUNTIME_ENDED','LIFECYCLE_UNKNOWN') or (s.get('presence') or {}).get('identifier')!='READ':
+        return old
+    if old and (old.get('boot_id'),old.get('instance'))==(s['boot_id'],s['instance']):
+        return old
+    record={k:s[k] for k in ('boot_id','boottime_ns','utc','instance')}
+    record.update(slot=1,identifier='READ')
+    atomic(destination,record,durable=True)
+    return record
+
+def preserve_uicc(sample, history, destination):
+    report=sample.get('uicc') or {}
+    if not (report.get('apps_sent') or report.get('file_sent')) or 'instance' not in sample:
+        return history
+    previous=(history or {}).get('last_attempt') or {}
+    key=('boot_id','instance')
+    if all(previous.get(k)==sample.get(k) for k in key) and previous.get('report')==report:
+        return history
+    record={k:sample[k] for k in ('boot_id','instance','boottime_ns','utc')}
+    record['report']=report
+    success=record if report['result']=='FILE_READ' else (history or {}).get('last_success')
+    history=dict(last_attempt=record,last_success=success)
+    atomic(destination,history,durable=True)
+    return history
+
+def preserve_atr(sample, history, destination):
+    report=sample.get('atr') or {}
+    if 'instance' not in sample or report.get('result') in (None,'NOT_SENT'):
+        return history
+    previous=(history or {}).get('last_observation') or {}
+    if (previous.get('boot_id'),previous.get('instance'),previous.get('report'))==(sample['boot_id'],sample['instance'],report):
+        return history
+    record={k:sample[k] for k in ('boot_id','instance','boottime_ns','utc')}
+    record['report']=report
+    valid=record if report['valid'] else (history or {}).get('last_valid')
+    history=dict(last_observation=record,last_valid=valid)
+    atomic(destination,history,durable=True)
+    return history
+
+class LiveFile:
+    """Keep the original sampling rate. Limit only redundant tmpfs rewrites."""
+    def __init__(self,path):
+        self.path=path
+        self.data=self.stamp=None
+        self.written_ns=0
+
+    def version(self):
+        try:
+            st=self.path.stat(follow_symlinks=False)
+            return st.st_dev,st.st_ino,st.st_ctime_ns,st.st_size
+        except OSError:
+            return None
+
+    def update(self,s):
+        now=s['boottime_ns']
+        state={k:v for k,v in s.items() if k not in ('boottime_ns','utc')}
+        if (state==self.data and 0<=now-self.written_ns<HEARTBEAT_NS
+                and self.stamp is not None and self.version()==self.stamp):
+            return False
+        atomic(self.path,s)
+        self.stamp=self.version()
+        self.written_ns=now
+        self.data=state
+        return True
+
+def collect():
+    if os.geteuid()!=0:
+        raise SystemExit('Потрібні права системної служби.')
+    boot_id=boot()
+    last=load(HISTORY)
+    uicc_history=load(UICC_HISTORY)
+    atr_history=load(ATR_HISTORY)
+    parsed={}
+    current=LiveFile(CURRENT)
+    while True:
+        s=sample(DRIVER,boot_id,parsed)
+        last=preserve(s,last,HISTORY)
+        uicc_history=preserve_uicc(s,uicc_history,UICC_HISTORY)
+        atr_history=preserve_atr(s,atr_history,ATR_HISTORY)
+        current.update(s)
+        time.sleep(ACTIVE_SECONDS if s['state'] in ('LIVE','NO_ENDPOINTS','RUNTIME_ENDED','LIFECYCLE_UNKNOWN') else IDLE_SECONDS)
+
+PHYSICAL_HISTORY = Path('/var/lib/a22x-sim/physical-sim1.json')
+PHYSICAL_DIGEST = '549a254cc16d6c76995be615c54850e6cd716ad41a06b3c381ba8a452820789b'
+
+def verified_physical_read(path):
+    try:
+        dir_flags=os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        parent=os.open(path.parent,dir_flags)
+        try:
+            directory=os.fstat(parent)
+            if directory.st_uid!=0 or directory.st_mode & 0o022:
+                return None
+            fd=os.open(path.name,os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC,dir_fd=parent)
+            with os.fdopen(fd,'rb') as f:
+                info=os.fstat(f.fileno())
+                if info.st_uid!=0 or info.st_mode & 0o022 or not stat.S_ISREG(info.st_mode):
+                    return None
+                data=f.read(4097)
+        finally:
+            os.close(parent)
+        if len(data)>4096 or hashlib.sha256(data).hexdigest()!=PHYSICAL_DIGEST:
+            return None
+        return json.loads(data)
+    except (OSError,ValueError,UnicodeError):
+        return None
+
+def public(driver=DRIVER,current=CURRENT,history=HISTORY,uicc_history=UICC_HISTORY,atr_history=ATR_HISTORY,physical_history=PHYSICAL_HISTORY):
+    boot_id=boot()
+    direct=sample(driver,boot_id)
+    if direct['state']!='UNAVAILABLE':
+        live,source=direct,'debugfs'
+    else:
+        latest=load(current)
+        if (isinstance(latest,dict) and latest.get('boot_id')==boot_id and isinstance(latest.get('boottime_ns'),int)
+                and 0<=uptime()-latest['boottime_ns']<=FRESH_NS):
+            live,source=latest,'collector'
+        else:
+            live,source=direct,'UNAVAILABLE'
+    return dict(live=live,source=source,last_verified_identifier_read=load(history),uicc_file_history=load(uicc_history),atr_history=load(atr_history),physical_card_confirmation=verified_physical_read(physical_history))
+
+def render(result):
+    s=result['live'];state=s['state']
+    if state in ('LIVE','RUNTIME_ENDED','LIFECYCLE_UNKNOWN'):
+        if state=='RUNTIME_ENDED':
+            print('SIM1 · RUNTIME_ENDED · Сеанс модема завершено. Нижче — підсумок цього запуску.')
+        elif state=='LIFECYCLE_UNKNOWN':
+            print('SIM1 · LIFECYCLE_UNKNOWN · Тривалість роботи модема невідома. Нижче — показання драйвера.')
+        p=s.get('presence') or {};st=s.get('status') or {}
+        identifier=p.get('identifier','UNAVAILABLE')
+        msg='Модем повідомив ідентифікатор SIM1.' if identifier=='READ' else 'Модем ще не повідомив ідентифікатор SIM1.' if identifier=='NO_REPORT' else 'Стан ідентифікатора недоступний.'
+        print(f"SIM1 · {identifier} · {msg}")
+        print(f"Тип картки: {p.get('card_type','UNAVAILABLE')}. Стан із повідомлення модема: {st.get('card_status','UNAVAILABLE')}. Відповідь на запит стану: {st.get('query') or 'UNAVAILABLE'}.")
+    elif state=='NO_LIVE_MODEM':
+        print('SIM1 · NO_LIVE_MODEM · Активний модемний драйвер відсутній.')
+    elif state=='NO_ENDPOINTS':
+        print('SIM1 · NO_ENDPOINTS · Драйвер присутній, файли стану картки ще недоступні.')
+    else:
+        print('SIM1 · UNAVAILABLE · Свіже показання недоступне.')
+    if result['source']=='collector':
+        print(f"Служба зчитала стан {s['utc']} (UTC).")
+    atr=s.get('atr') or {}
+    if atr.get('valid') is True:
+        print(f"Модем підтвердив коректну відповідь ATR для SIM1 ({atr['bytes']} байт).")
+    elif 'result' in atr:
+        print('Стан запиту ATR у цьому сеансі — '+atr['result']+'.')
+    saved_atr=(result.get('atr_history') or {}).get('last_observation')
+    if saved_atr and not atr:
+        print(f"Останній збережений результат ATR для SIM1 — {saved_atr['report']['result']} ({saved_atr['utc']}).")
+    latest=(result.get('uicc_file_history') or {}).get('last_attempt')
+    if latest:
+        outcome=latest['report']['result']
+        if outcome=='FILE_READ':
+            print(f"Модем підтвердив читання файла EF_ICCID. Запис служби від {latest['utc']}.")
+        else:
+            print(f"Остання перевірка читання файла SIM: {outcome} ({latest['utc']}).")
+    physical=result.get('physical_card_confirmation')
+    if physical:
+        print(f"Перевірка фізичної SIM1 від {physical['verified_at_utc']}. Після заміни картки модем прочитав інший ідентифікатор і підтвердив його в наступному завантаженні Debian.")
+    old=result.get('last_verified_identifier_read')
+    if old:
+        print(f"Попереднє повідомлення модема про ідентифікатор SIM1 отримано {old['utc']} (UTC), boot {old['boot_id']}, {old['boottime_ns']/1e9:.3f} с після завантаження.")
+    else:
+        print('Збережених повідомлень модема про ідентифікатор SIM1 ще немає.')
+
+def main():
+    parser=argparse.ArgumentParser(description='Стан SIM1 з модемного драйвера Samsung A22 5G')
+    group=parser.add_mutually_exclusive_group()
+    group.add_argument('--json',action='store_true',help='вивести показання у JSON')
+    group.add_argument('--collect',action='store_true',help=argparse.SUPPRESS)
+    options=parser.parse_args()
+    if options.collect:collect();return
+    result=public()
+    if options.json:print(json.dumps(result,ensure_ascii=False))
+    else:render(result)
+if __name__=='__main__':main()
+

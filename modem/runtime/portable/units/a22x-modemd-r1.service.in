@@ -1,0 +1,25 @@
+[Unit]
+Description=A22x mobile network for the desktop (ModemManager-compatible API)
+Requires=a22x-uapi.service dbus.service
+Wants=a22x-sms-store.service a22x-ofono-start.service
+After=a22x-uapi.service dbus.service a22x-ims-net.service a22x-sms-store.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.ModemManager1
+Environment=A22X_RUNTIME=/run/a22x-selected
+Environment=A22X_SIM2_AUTOMATIC=1
+Environment=A22X_SIM2_PROFILES=initial
+Environment=A22X_SIM2_SIGNAL=1
+Environment=A22X_SIM2_NMDEV=1
+Environment=A22X_PERSIM=1
+ExecStart=/run/a22x/libexec/a22x-mm-launch
+Restart=on-failure
+RestartSec=1
+RestartSteps=5
+RestartMaxDelaySec=60
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=multi-user.target

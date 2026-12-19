@@ -1,0 +1,28 @@
+[package]
+name = "a22x-voice"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+license = "GPL-2.0-or-later"
+publish = false
+description = "A22x speech routing, local audio and exclusive Bluetooth transitions"
+
+# W10: a static musl build carries its own libdbus (built from the crate's
+# vendored sources); glibc builds keep the system's libdbus-1.so.3.
+[target.'cfg(target_env = "musl")'.dependencies]
+libdbus-sys = { version = "=0.2.7", features = ["vendored"] }
+
+[features]
+native-r = ["dep:a22x-release-pins"]
+
+[dependencies]
+a22x-release-pins = { path = "../release-pins", optional = true }
+dbus = "0.9.12"
+libc = "0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true

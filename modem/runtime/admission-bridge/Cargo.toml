@@ -1,0 +1,19 @@
+[package]
+name = "a22x-admission-bridge-tests"
+version = "0.1.0"
+license = "GPL-2.0-or-later"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+autobins = false
+autotests = false
+
+# No runtime dependency or executable. Place the two reviewed sibling crates
+# next to this directory before running cargo test --frozen --offline --locked.
+[dev-dependencies]
+a22x-selector = { path = "../selector-native", features = ["next-boot-fixture"] }
+a22x-admission-native = { path = "../admission-native", features = ["pair-fixture"] }
+
+[[test]]
+name = "bridge"
+path = "bridge.rs"

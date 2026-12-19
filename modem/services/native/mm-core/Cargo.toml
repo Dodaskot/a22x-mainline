@@ -1,0 +1,25 @@
+[workspace]
+members = ["capi"]
+resolver = "2"
+
+[package]
+name = "a22x-mm-core"
+edition = "2021"
+version = "0.1.0"
+rust-version = "1.74"
+publish = false
+description = "Bounded, transport-independent modem state processing"
+
+[lib]
+crate-type = ["rlib"]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+overflow-checks = true
+panic = "abort"
+strip = "symbols"

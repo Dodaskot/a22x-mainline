@@ -1,0 +1,24 @@
+[package]
+name = "a22x-system-native"
+version = "0.1.0"
+license = "GPL-2.0-or-later"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+description = "The small system jobs of the A22x BOOT: device check, sleep, USB network, restart markers"
+
+[[bin]]
+name = "a22x-system"
+path = "src/main.rs"
+
+[dependencies]
+libc = "=0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true
+
+# 63 MiB of modem firmware are hashed before the modem may start.

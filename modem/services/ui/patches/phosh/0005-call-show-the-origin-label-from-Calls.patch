@@ -1,0 +1,150 @@
+Description: Display a call-specific origin label in the notification. Older
+ Calls daemons may omit the hint. Never treat a label as a route.
+Forwarded: no
+Last-Update: 2026-12-15
+
+--- a/src/call.c
++++ b/src/call.c
+@@ -29,6 +29,7 @@
+ enum {
+   PROP_0,
+   PROP_DBUS_PROXY,
++  PROP_ORIGIN_LABEL,
+   PROP_NUM_OBJ_PROPS,
+   /* From the cui-call interface */
+   PROP_DISPLAY_NAME = PROP_NUM_OBJ_PROPS,
+@@ -145,16 +146,51 @@
+ }
+
+
++/**
++ * phosh_call_dup_origin_label:
++ * @self: A call
++ *
++ * Returns: (transfer full) (nullable): A display label for this call's line.
++ *   This optional hint is not an identifier and must never be used to route.
++ */
++char *
++phosh_call_dup_origin_label (PhoshCall *self)
++{
++  g_autoptr (GVariant) hints = NULL;
++  const char *label = NULL;
++  g_autofree char *short_label = NULL;
++
++  g_return_val_if_fail (PHOSH_IS_CALL (self), NULL);
++
++  if (!self->proxy)
++    return NULL;
++
++  hints = phosh_dbus_calls_call_dup_hints (self->proxy);
++  if (!hints || !g_variant_lookup (hints, "origin-label", "&s", &label) ||
++      gm_str_is_null_or_empty (label))
++    return NULL;
++
++  short_label = g_utf8_substring (label, 0, MIN (g_utf8_strlen (label, -1), 80));
++  g_strstrip (g_strdelimit (short_label, "\r\n\t", ' '));
++  return *short_label ? g_steal_pointer (&short_label) : NULL;
++}
++
++
+ static void
+ on_prop_changed (PhoshCall *self, GParamSpec *pspec)
+ {
+   const char *name = g_param_spec_get_name (pspec);
++
++  if (g_str_equal (name, "hints")) {
++    g_object_notify_by_pspec (G_OBJECT (self), props[PROP_ORIGIN_LABEL]);
++    return;
++  }
+
+   /* Just forward any property changes, we fetch them from the DBus proxy anyway */
+   if (g_strcmp0 (name, "encrypted") == 0 ||
+       g_strcmp0 (name, "id") == 0 ||
+       g_strcmp0 (name, "display-name") == 0 ||
+-      g_strcmp0 (name, "can-dtmf")) {
++      g_strcmp0 (name, "can-dtmf") == 0) {
+     g_object_notify (G_OBJECT (self), name);
+   }
+ }
+@@ -205,6 +241,7 @@
+                     "swapped-signal::notify::encrypted", G_CALLBACK (on_prop_changed), self,
+                     "swapped-signal::notify::id", G_CALLBACK (on_prop_changed), self,
+                     "swapped-signal::notify::display-name", G_CALLBACK (on_prop_changed), self,
++                    "swapped-signal::notify::hints", G_CALLBACK (on_prop_changed), self,
+                     "swapped-signal::notify::can-dtmf", G_CALLBACK (on_prop_changed), self,
+                     NULL);
+
+@@ -250,6 +287,9 @@
+     break;
+   case PROP_ID:
+     g_value_set_string (value, phosh_call_get_id (iface));
++    break;
++  case PROP_ORIGIN_LABEL:
++    g_value_take_string (value, phosh_call_dup_origin_label (self));
+     break;
+   case PROP_DISPLAY_NAME:
+     g_value_set_string (value, phosh_call_get_display_name (iface));
+@@ -332,6 +372,9 @@
+                                                 PHOSH_DBUS_TYPE_CALLS_CALL,
+                                                 G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
+                                                 G_PARAM_CONSTRUCT_ONLY);
++  props[PROP_ORIGIN_LABEL] = g_param_spec_string ("origin-label",
++                                                  "Origin label", "Line for this call", NULL,
++                                                  G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+   g_object_class_install_properties (object_class, PROP_NUM_OBJ_PROPS, props);
+
+   g_object_class_override_property (object_class,
+--- a/src/call.h
++++ b/src/call.h
+@@ -17,4 +17,6 @@
+
+ PhoshCall * phosh_call_new                (PhoshDBusCallsCall *proxy);
+
++char      * phosh_call_dup_origin_label   (PhoshCall *self);
++
+ G_END_DECLS
+--- a/src/call-notification.c
++++ b/src/call-notification.c
+@@ -57,7 +57,9 @@
+   const char *display_name = cui_call_get_display_name (CUI_CALL (call));
+   const char *id = cui_call_get_id (CUI_CALL (call));
+
+-  g_debug ("%s %s", display_name, id);
++  g_autofree char *line = phosh_call_dup_origin_label (call);
++  g_autofree char *detail = NULL;
++
+   if (gm_str_is_null_or_empty (display_name)) {
+     caller_detail = NULL;
+     caller = gm_str_is_null_or_empty (id) ? _("Unknown caller") : id;
+@@ -66,8 +68,11 @@
+     caller_detail = id;
+   }
+
+-  gtk_label_set_label (self->caller, caller);
+-  gtk_label_set_label (self->caller_detail, caller_detail);
++  if (line && !gm_str_is_null_or_empty (caller_detail))
++    detail = g_strdup_printf ("%s · %s", line, caller_detail);
++
++  gtk_label_set_text (self->caller, caller);
++  gtk_label_set_text (self->caller_detail, detail ?: line ?: caller_detail ?: "");
+ }
+
+
+@@ -142,6 +147,7 @@
+
+   g_set_object (&self->call, call);
+   g_object_connect (call,
++                    "swapped-object-signal::notify::origin-label", on_caller_info_changed, self,
+                     "swapped-object-signal::notify::display-name", on_caller_info_changed, self,
+                     "swapped-object-signal::notify::id", on_caller_info_changed, self,
+                     NULL);
+--- a/src/dbus/org.gnome.Calls.Call.xml
++++ b/src/dbus/org.gnome.Calls.Call.xml
+@@ -76,5 +76,7 @@
+         </doc:description>
+       </doc:doc>
+     </property>
++    <!-- Optional on older Calls. The origin-label hint is display-only. -->
++    <property name="Hints" type="a{sv}" access="read"/>
+   </interface>
+ </node>

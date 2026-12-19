@@ -1,0 +1,28 @@
+Name:           a22x-modem-userspace
+Version:        @VERSION@
+Release:        1%{?dist}
+Summary:        A22x (SM-A226B) dual-SIM modem userspace
+License:        GPL-2.0-or-later
+URL:            https://github.com/Dodaskot/mainline-shell
+Source0:        tree.tar.xz
+ExclusiveArch:  aarch64
+Requires:       python3 >= 3.12, python3-gobject, NetworkManager, systemd, alsa-lib, sbc, libsamplerate, pipewire-libs
+%global debug_package %{nil}
+# Stage already stripped. The signed package must preserve the sealed bytes.
+%global __brp_strip %{nil}
+%global __brp_mangle_shebangs %{nil}
+%global __brp_python_bytecompile %{nil}
+
+%description
+Per-SIM ModemManager-compatible API, automatic SIM2 start,
+Bluetooth HFP over MediaTek BTCVSD, SMS storage and an oFono adapter. Needs the A22x BOOT kernel modem kit.
+
+%prep
+%setup -q -c
+
+%install
+cp -a usr %{buildroot}/
+
+%files
+/usr/lib/a22x
+/usr/share/doc/a22x-modem-userspace

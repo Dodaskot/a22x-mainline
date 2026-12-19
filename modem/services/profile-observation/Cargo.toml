@@ -1,0 +1,15 @@
+[package]
+name = "a22x-profile-observation"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "MIT"
+description = "Typed projection of profile health and terminal read-only observation state"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

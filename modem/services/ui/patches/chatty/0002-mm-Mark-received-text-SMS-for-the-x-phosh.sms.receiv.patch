@@ -1,0 +1,93 @@
+From 96eb8f7f2d2ff0ae43537804cbf71604d78f4657 Mon Sep 17 00:00:00 2001
+From: Dodaskot <Dodaskot@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 08:44:44 +0100
+Subject: [PATCH 2/4] mm: Mark received text SMS for the x-phosh.sms.received
+ notification category
+
+Description: Received 3GPP DELIVER text SMS get the notification category
+ "x-phosh.sms.received"; everything else keeps "im.received". The origin is
+ stored per message (CHATTY_RECEIVED_SMS_KEY object data) at the point where
+ ModemManager delivers the SMS, so a text-only MMS in the same chat is never
+ classified as SMS. Because the GNotification is reused, the category is set
+ from the last displayed message instead of once in init.
+ .
+ Port to 0.8.9: the touched files (chatty-message.h, chatty-notification.c,
+ mm/chatty-mm-account.c) are byte-identical between upstream v0.8.7 and
+ v0.8.9; the patch applies with --fuzz=0 and no offset. API re-checked:
+ mm_sms_get_pdu_type/get_class/get_data (libmm-glib >= 1.12),
+ g_notification_set_category (GLib >= 2.70, still guarded).
+Author: Dodaskot <Dodaskot@users.noreply.github.com>
+Origin: vendor, a22x D3 (chatty-sms.patch sha256 8657d227...)
+Forwarded: no
+Last-Update: 2026-12-15
+---
+ src/chatty-message.h       |  3 +++
+ src/chatty-notification.c  | 11 +++++++----
+ src/mm/chatty-mm-account.c | 11 +++++++++++
+ 3 files changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/src/chatty-message.h b/src/chatty-message.h
+index da41e91..60a9403 100644
+--- a/src/chatty-message.h
++++ b/src/chatty-message.h
+@@ -21,6 +21,9 @@ G_BEGIN_DECLS
+ 
+ #define CHATTY_TYPE_MESSAGE (chatty_message_get_type ())
+ 
++/* Per-message origin for notifications, never inferred from chat type or history. */
++#define CHATTY_RECEIVED_SMS_KEY "chatty-received-sms"
++
+ G_DECLARE_FINAL_TYPE (ChattyMessage, chatty_message, CHATTY, MESSAGE, GObject)
+ 
+ ChattyMessage      *chatty_message_new             (ChattyItem         *user,
+diff --git a/src/chatty-notification.c b/src/chatty-notification.c
+index 4803b05..4cd413b 100644
+--- a/src/chatty-notification.c
++++ b/src/chatty-notification.c
+@@ -103,10 +103,6 @@ static void
+ chatty_notification_init (ChattyNotification *self)
+ {
+   self->notification = g_notification_new ("chatty");
+-
+-#if GLIB_CHECK_VERSION(2,70,0)
+-  g_notification_set_category (self->notification, "im.received");
+-#endif
+ }
+ 
+ ChattyNotification *
+@@ -212,6 +208,13 @@ chatty_notification_show_message (ChattyNotification *self,
+     g_notification_set_body (self->notification, message_unread);
+   }
+ 
++#if GLIB_CHECK_VERSION(2,70,0)
++  /* This notification is reused. The last displayed message determines its category. */
++  g_notification_set_category (self->notification,
++                               is_sms && g_object_get_data (G_OBJECT (message), CHATTY_RECEIVED_SMS_KEY)
++                               ? "x-phosh.sms.received" : "im.received");
++#endif
++
+   g_notification_set_title (self->notification, title);
+   g_notification_set_priority (self->notification, G_NOTIFICATION_PRIORITY_HIGH);
+ 
+diff --git a/src/mm/chatty-mm-account.c b/src/mm/chatty-mm-account.c
+index 2552afe..68163a4 100644
+--- a/src/mm/chatty-mm-account.c
++++ b/src/mm/chatty-mm-account.c
+@@ -662,6 +662,17 @@ mm_account_add_sms (ChattyMmAccount *self,
+   message = chatty_message_new (CHATTY_ITEM (senderbuddy),
+                                 msg, uuid, unix_time, CHATTY_MESSAGE_TEXT, direction, 0);
+ 
++  /* A text-only MMS and a received SMS can share a chat and message type. */
++  if (direction == CHATTY_DIRECTION_IN && *msg &&
++      mm_sms_get_pdu_type (sms) == MM_SMS_PDU_TYPE_DELIVER) {
++    gint sms_class = mm_sms_get_class (sms);
++    gsize data_len = 0;
++
++    mm_sms_get_data (sms, &data_len);
++    if (!data_len && (sms_class == -1 || sms_class == 1))
++      g_object_set_data (G_OBJECT (message), CHATTY_RECEIVED_SMS_KEY, GINT_TO_POINTER (1));
++  }
++
+   message_added = chatty_mm_account_append_message (self, message, chat);
+ 
+   if (message_added && direction == CHATTY_DIRECTION_IN)

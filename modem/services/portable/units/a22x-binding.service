@@ -1,0 +1,13 @@
+[Unit]
+Description=Validate the BOOT device binding and qualified MD firmware
+DefaultDependencies=no
+Requires=dev-disk-by\x2dpartlabel-md1img.device
+After=dev-disk-by\x2dpartlabel-md1img.device local-fs.target systemd-udev-trigger.service
+Before=a22x-provision.service a22x-modem.service a22x-conn.service
+JobTimeoutSec=30s
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=A22X_RUNTIME=/run/a22x
+ExecStart=/bin/sh /run/a22x/libexec/a22x-device-check.sh

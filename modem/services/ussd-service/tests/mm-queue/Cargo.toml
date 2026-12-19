@@ -1,0 +1,24 @@
+[package]
+name = "a22x-mm-ussd-queue-test"
+version = "0.1.0"
+edition = "2021"
+publish = false
+rust-version = "1.89"
+
+[features]
+default = ["service"]
+service = []
+guest = ["service"]
+
+[dependencies]
+a22x-ussd-service = { path = "../..", default-features = false }
+a22x-telephony = { path = "../../../native", default-features = false }
+a22x-audio-core = { path = "../../../audio-core", default-features = false }
+dbus = "=0.9.12"
+# MM's per_sim and sms_reply modules are also part of the replay binary.
+a22x-sms-core = { path = "../../../sms-core", default-features = false }
+a22x-voice-service = { path = "../../../voice-service", default-features = false }
+
+[[bin]]
+name = "mm-queue"
+path = "probe.rs"

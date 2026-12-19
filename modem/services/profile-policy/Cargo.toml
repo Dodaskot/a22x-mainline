@@ -1,0 +1,19 @@
+[package]
+name = "a22x-profile-policy"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Read-only Internet profile selection for A22x"
+include = ["src/**", "README.md", "Cargo.toml", "Cargo.lock"]
+
+[dependencies]
+a22x-network-core = { path = "../network-core" }
+ims-reginfo = { path = "../ims-reginfo" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

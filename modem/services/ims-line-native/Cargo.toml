@@ -1,0 +1,19 @@
+[package]
+name = "a22x-ims-line-native"
+version = "0.1.0"
+license = "GPL-2.0-or-later"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Typed MM projections for a single IMS binding"
+
+[dependencies]
+a22x-ims-registration = { path = "../ims-registration", default-features = false }
+a22x-telephony = { path = "../native", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

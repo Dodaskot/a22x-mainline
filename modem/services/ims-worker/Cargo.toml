@@ -1,0 +1,23 @@
+[package]
+name = "a22x-ims-worker"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+exclude = ["tests", "examples", "adapters"]
+description = "Single-owner A22x IMS controller and line protocol"
+
+[dependencies]
+a22x-telephony = { path = "../native", default-features = false }
+libc = "=0.2.191"
+
+[[bin]]
+name = "a22x-ims"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true

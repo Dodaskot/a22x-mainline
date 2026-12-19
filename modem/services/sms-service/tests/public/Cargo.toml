@@ -1,0 +1,43 @@
+[package]
+name = "a22x-mm-sms-public-test"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[[bin]]
+name = "sms-public-test"
+path = "public.rs"
+
+[dependencies]
+a22x-telephony = { path = "../../../native", default-features = false }
+a22x-inbox-core = { path = "../../../inbox-core" }
+a22x-sms-service = { path = "../..", features = ["d18-records"] }
+dbus = "0.9.12"
+a22x-sms-core = { path = "../../../sms-core" }
+a22x-inbox-service = { path = "../../../inbox-service" }
+
+[dev-dependencies]
+# The in-tree MM decoder's own tests exercise actual CS draft admission.
+a22x-voice-service = { path = "../../../voice-service", default-features = false }
+
+# Link the unchanged transcript drivers against the inspected checkout.
+[[bin]]
+name = "sms-queue-test"
+path = "../../../sms-core/examples/queue_oracle.rs"
+
+[[bin]]
+name = "sms-service-test"
+path = "../../examples/synthetic/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true
+
+# api.rs also supports the daemon's service build. This test compiles only
+# its in-memory fixture, with the extra voice selector explicitly set to false.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("service", "guest"))'] }

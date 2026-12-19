@@ -1,0 +1,22 @@
+[package]
+name = "hfp-select"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Select an explicit mSBC pair for the A22x HFP bridge"
+
+[dependencies]
+libc = "=0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true
+
+[[test]]
+name = "handoff"
+path = "tests/handoff.rs"
+harness = false

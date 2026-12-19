@@ -1,0 +1,21 @@
+[package]
+name = "a22x-link-io"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "GPL-2.0-or-later"
+description = "Single-owner, descriptor-bound setup of the shared A22x internet interface"
+exclude = ["tests"]
+
+[dependencies]
+a22x-bearer-core = { path = "../bearer-core", default-features = false }
+a22x-network-core = { path = "../network-core", default-features = false }
+libc = "0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

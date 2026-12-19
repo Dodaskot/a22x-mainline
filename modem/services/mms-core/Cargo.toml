@@ -1,0 +1,18 @@
+[package]
+name = "a22x-mms-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Offline MMS profiles, dedicated bearer admission and WAP push reassembly"
+
+[dependencies]
+a22x-telephony = { path = "../native", default-features = false }
+ims-reginfo = { path = "../ims-reginfo" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true

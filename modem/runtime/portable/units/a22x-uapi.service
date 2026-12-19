@@ -1,0 +1,9 @@
+[Unit]
+Description=Verify the running A22x modem module against the selected userspace
+Requires=a22x-select.service a22x-modem.service
+After=a22x-select.service a22x-modem.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -IB /run/a22x/libexec/a22x-runtime.py check-module

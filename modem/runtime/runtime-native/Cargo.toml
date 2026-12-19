@@ -1,0 +1,46 @@
+[package]
+name = "a22x-runtime-native"
+version = "0.3.0+r.1"
+edition = "2024"
+rust-version = "1.89"
+license = "GPL-2.0-or-later"
+publish = false
+autobins = false
+
+# W10: a static musl build carries its own libdbus (built from the crate's
+# vendored sources); glibc builds keep the system's libdbus-1.so.3.
+[target.'cfg(target_env = "musl")'.dependencies]
+libdbus-sys = { version = "=0.2.7", features = ["vendored"] }
+
+[[bin]]
+name = "a22x-runtime"
+path = "src/runtime.rs"
+
+[[bin]]
+name = "a22x-mm-launch"
+path = "src/launcher.rs"
+
+[dependencies]
+a22x-admission-native = { path = "../admission-native" }
+a22x-platform-native = { path = "../platform-native" }
+a22x-release-pins = { path = "../release-pins" }
+a22x-selector = { path = "../selector-native", default-features = false, features = ["native-r"] }
+a22x-mm-launch-native = { path = "../mm-launch-native" }
+a22x-ofono-prepare-native = { path = "../ofono-prepare-native" }
+a22x-provision-native = { path = "../provision-native" }
+a22x-provider-native = { path = "../provider-native" }
+a22x-layout-native = { path = "../layout-native" }
+a22x-bus-snapshot-native = { path = "../bus-snapshot-native" }
+a22x-bus-policy-native = { path = "../bus-policy-native" }
+a22x-stock-snapshot-native = { path = "../stock-snapshot-native" }
+a22x-unit-snapshot-native = { path = "../unit-snapshot-native" }
+a22x-guard-snapshot-native = { path = "../guard-snapshot-native" }
+a22x-launch-snapshot-native = { path = "../launch-snapshot-native" }
+libc = "=0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

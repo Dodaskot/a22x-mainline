@@ -1,0 +1,19 @@
+[package]
+name = "a22x-radio-service"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "GPL-2.0-or-later"
+description = "MM adapter for A22x radio policy and local markers"
+
+[dependencies]
+a22x-radio-core = { path = "../radio-core" }
+a22x-radio-files = { path = "../radio-files" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true
