@@ -13,8 +13,9 @@ image **`dw`** (19.12.2026), verified on the phone as described below.
 | BOOT runtime (Rust): selection, admission checks, unit set, shared state, packer | [`runtime/`](runtime/) | public, source of `dw` |
 | Build | [`build/`](build/) | `build-musl.sh` (all programs), `pack-boot.sh` (needs the private inputs) |
 
-Kernel: `7.2.0-a22x-camid-r1-e4bt`. Recovery that installs the systems below: Mainline Recovery
-beta with the "beside any A22x BOOT" fix (see `../recovery/`).
+Kernel: `7.2.0-a22x-camid-r1-e4bt` (branch `a22x-boot-k16609-camid-r1-e4bt` of linux-a22x). Recovery that installs the systems below:
+[Mainline Recovery 1.1.0-beta75](https://github.com/Dodaskot/mainline-recovery/releases/tag/v1.1.0-beta75)
+(installs beside any working A22x BOOT, brings the packages the modem stack needs).
 
 ## How it works
 
@@ -89,7 +90,7 @@ mobile data ≈30 s, to VoLTE ≈35–40 s.
 - The same RFC 5057 probe for a single **incoming** call and the renewal of the SIM2 P-CSCF routes
   (they expire after 3600 s; after that SIM2 cannot re-register or call until the next start)
   are implemented and tested offline, not yet in a verified BOOT.
-- Mainline Recovery without the "beside any A22x BOOT" fix refuses to start Linux with this kernel
+- Mainline Recovery older than 1.1.0-beta75 refuses to start Linux with this kernel
   (`BOOT_PROFILE_MISMATCH`).
 - The module is still five modules (W06) and still carries recorded values (W12).
 - VoWiFi: not yet.
