@@ -47,7 +47,7 @@ Use beta76 or newer: beta75 replaces this image with v148 when you install a cle
 - **Emergency calls (112, 911) have never been made for real, only on a simulated network. Do not rely on this phone for them.**
 - While one SIM is in a call, the other cannot make one; a call does not move between VoLTE and Wi-Fi.
 - An operator with special VoLTE or Wi-Fi calling settings may refuse the standard ones used here. Please report it.
-- **The camera does not work in this image yet.** It will come later.
+- **The camera is not in this image yet.** It works on the development phone with separate drivers, which will come later.
 - The three touch firmware files are Samsung's, proprietary, the same as in v148. Nine short command frames of the modem's
   media interface were recorded from the stock software; the modem needs them for call sound, and they hold no address,
   number or operator data.

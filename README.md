@@ -15,7 +15,8 @@ Linux 7.2 port for the Samsung Galaxy A22 5G, MediaTek MT6833 (Dimensity 700).
 **Everyday phone functions (26.12.2026):** mobile data, VoLTE and Wi-Fi calls, SMS and two SIM cards work with the
 published BOOT **[v149](releases/v149/README.md)** and the driver in [modem/](modem/README.md)
 ([українською](modem/README.uk.md)). The easy way: **[Mainline Recovery 1.1.0-beta76](https://github.com/Dodaskot/mainline-recovery/releases/tag/v1.1.0-beta76)**
-installs a distribution with everything it needs from one screen. **Phosh is recommended**; the camera does not work yet.
+installs a distribution with everything it needs from one screen. **Phosh is recommended**. The camera works too, but its
+drivers are not in the BOOT image yet.
 It boots from the stock Samsung LK bootloader as an ordinary `boot.img`:
 no bootloader, modem or other partition is replaced. The userspace used
 for the published setup is Arch Linux ARM with Phosh.
@@ -64,7 +65,8 @@ their USB-C/OTG and GPU watchdog fixes and the subsequent #102 Himax
 teardown fix. See [provenance](docs/PROVENANCE.md) for the release history.
 
 > **Status: experimental.** v149 is in daily use on the owner's phone. Emergency calls have never been
-> made for real: do not rely on this phone for them. The camera is still missing. Flashing anything may
+> made for real: do not rely on this phone for them. The camera is not in the published
+> image yet. Flashing anything may
 > brick your device. You need an unlocked bootloader. Keep a stock `boot.img` for rollback.
 
 ## What works
@@ -84,6 +86,8 @@ teardown fix. See [provenance](docs/PROVENANCE.md) for the release history.
 | Wi-Fi / Bluetooth | vendor gen4m Wi-Fi port and own HCI-over-STP Bluetooth driver (`conn/`) |
 | Battery | MT6359 fuel gauge (coulomb counter), MT6360 charger; v144 adds an initramfs-only power-off charging display; v147 starts the count from the percent kept in the PMIC and keeps it there, shared with the recovery and Android's gauge |
 | Sensors | ICM-40607 IMU, MMC5603 magnetometer, MN78911 light/proximity and auto-brightness; absolute lux scale uncalibrated |
+| Modem | **works, in the BOOT image since v149**: two SIM cards in standby, 4G and 5G NSA data, calls over VoLTE, Wi-Fi and 2G, hold and call waiting, SMS, PIN and PUK, hotspot, Bluetooth headsets for calls; calls and SMS wake the phone ([modem/](modem/README.md)) |
+| Camera | **works on the development phone, not in the BOOT image yet**: main, ultra-wide and front camera, autofocus, photos, 1080p video with sound, use as a webcam in other programs. The drivers are separate kernel modules and are not published yet; one freeze of the phone is still being looked into |
 | Misc | torch, vibration, volume/power keys, RTC |
 | Sleep | s2idle (CPU/cluster off, 26 MHz off) works in everyday use: installed systems suspend by themselves and with the Power key and wake with the Power key; display, Wi-Fi and USB come back. The earlier measurement without the modem was about 11.3 mA asleep (stock Android: about 7.3–7.9 mA); it is not a standby-current figure for the current modem stack. While a computer is attached (v146), its USB traffic keeps the phone awake and the link up |
 | NFC | Samsung S3NRN82: reading and writing tags/cards works (e.g. a PolygoCard transit card); no contactless payments; a tag cannot wake the phone from sleep yet |
@@ -98,7 +102,7 @@ development states and are kept for the record.
 
 Not working / not done:
 
-- Camera.
+- Camera in the published image (it works on the development phone, see the table).
 - GPS and fingerprint (deferred).
 
 Details: [docs/HARDWARE.md](docs/HARDWARE.md).
