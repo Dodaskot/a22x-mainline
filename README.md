@@ -14,7 +14,7 @@ Linux 7.2 port for the Samsung Galaxy A22 5G, MediaTek MT6833 (Dimensity 700).
 
 **Everyday phone functions (26.12.2026):** mobile data, VoLTE and Wi-Fi calls, SMS and two SIM cards work with the
 published BOOT **[v149](releases/v149/README.md)** and the driver in [modem/](modem/README.md)
-([українською](modem/README.uk.md)). The easy way: **[Mainline Recovery 1.1.0-beta76](https://github.com/Dodaskot/mainline-recovery/releases/tag/v1.1.0-beta76)**
+([українською](modem/README.uk.md)). The easy way: **[Mainline Recovery 1.1.0-beta78](https://github.com/Dodaskot/mainline-recovery/releases/tag/v1.1.0-beta78)**
 installs a distribution with everything it needs from one screen. **Phosh is recommended**. The camera works too, but its
 drivers are not in the BOOT image yet.
 It boots from the stock Samsung LK bootloader as an ordinary `boot.img`:

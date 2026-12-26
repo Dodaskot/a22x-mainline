@@ -13,16 +13,17 @@ calibration partition is written: the phone's own modem files are only read.
 
 ## The easy way: everything from one screen
 
-Install [Mainline Recovery 1.1.0-beta76](https://github.com/Dodaskot/mainline-recovery/releases/tag/v1.1.0-beta76), join
+Install [Mainline Recovery 1.1.0-beta78](https://github.com/Dodaskot/mainline-recovery/releases/tag/v1.1.0-beta78), join
 Wi-Fi there and choose **Install → Arch Linux ARM → Phosh**. It brings this BOOT, the programs the modem needs and the
-[two-SIM build of Phosh, Calls, Chatty and Settings](https://github.com/Dodaskot/mainline-recovery/releases/tag/phone-ui-a22x2)
+[two-SIM build of Phosh, Calls, Chatty and Settings](https://github.com/Dodaskot/mainline-recovery/releases/tag/phone-ui-a22x4)
 by itself. No terminal is needed.
 
 **Phosh is recommended:** calls, SMS and the settings of two SIM cards are made for it on this phone. Other desktops get
 the same mobile network through the ModemManager interface, with their own programs.
 
 System that is already there: **Install → Flash a partition → boot** with this file. The recovery keeps the previous BOOT.
-Use beta76 or newer: beta75 replaces this image with v148 when you install a clean system.
+Use beta78 or newer: before it, a clean Debian 13 or Mobian stays with its own old Phosh, and beta75
+replaces this image with v148 when you install a clean system.
 
 ## New since v148
 
