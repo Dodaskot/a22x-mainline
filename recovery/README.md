@@ -48,7 +48,7 @@ a computer.
 ### Linux systems
 
 - **Install** a distribution from the built-in **catalog** over Wi-Fi: Debian 13,
-  Ubuntu 24.04 and 26.04, Fedora 45, Arch Linux ARM, Manjaro ARM and Mobian 13.
+  Ubuntu 24.04 and 26.04, Fedora 45, Arch Linux ARM and Mobian 13.
   Every image is checked against its published checksum and signature.
 - **From a file** on microSD, a USB stick or the phone: rootfs `tar`, disk images
   (`.img`, `.img.xz`) and `qcow2`; postmarketOS images for other phones work too.
@@ -196,7 +196,6 @@ partition → recovery.
 | Ubuntu 24.04 | GNOME, Phosh | text |
 | Fedora 45 | GNOME, Plasma Mobile, Phosh | GDM, SDDM |
 | Arch Linux ARM | Phosh, Plasma Mobile | Phrog |
-| Manjaro ARM Phosh / Plasma Mobile | Phosh, Plasma Mobile, Xfce | as in the image, LightDM |
 | postmarketOS (PinePhone Pro image) | as in the image | its own |
 
 ## Limitations

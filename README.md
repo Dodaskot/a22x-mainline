@@ -41,7 +41,7 @@ is a Linux recovery for the RECOVERY partition, with its own kernel #139
 (branch [`a22x-recovery`](https://github.com/Dodaskot/linux-a22x/tree/a22x-recovery):
 the phone's kernel, branch `a22x`, trimmed for the recovery).
 From its touch interface it installs Debian, Ubuntu, Fedora, Arch Linux ARM,
-Manjaro, Mobian or postmarketOS from a catalog or a file. You choose the
+Mobian or postmarketOS from a catalog or a file. You choose the
 desktop and extra shells (Phosh, GNOME, Plasma Mobile, Xfce, Sxmo, Lomiri), the
 sign-in screen, the language, the account and the apps. Several systems can
 stay side by side with a shared `/home` and switch in both directions. The

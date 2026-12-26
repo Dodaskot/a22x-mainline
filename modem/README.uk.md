@@ -52,7 +52,6 @@ English: [README.md](README.md).
 | Mobian 13 · Phosh | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ ↓↑ | openssh-server |
 | Fedora 45 · Plasma Mobile | ✅ | ✅ IPv4+IPv6 | ✅ | ✅ | ✅ | ✅ ↓↑ | iptables-nft, pipewire-utils, mobile-broadband-provider-info, NetworkManager-wwan |
 | Ubuntu 26.04 · Lomiri | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ ↓↑ | alsa-utils, mobile-broadband-provider-info |
-| Manjaro ARM · Phosh | ✅ | ✅ | ✅ | ✅ | — | ↑ | openssh, alsa-utils |
 
 «—» — не перевірялось на цій системі. Перший старт після Recovery сам доставляє програми, потрібні
 стеку, і повторює спробу, доки їх не встановить. `a22x-modemd` у простої — ≈11 % одного ядра.

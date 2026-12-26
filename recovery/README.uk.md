@@ -47,7 +47,7 @@ Codex, а відтоді Claude — для написання й перевір�
 ### Системи Linux
 
 - **Встановлення** дистрибутива з вбудованого **каталогу** через Wi-Fi: Debian 13,
-  Ubuntu 24.04 і 26.04, Fedora 45, Arch Linux ARM, Manjaro ARM і Mobian 13. Кожен
+  Ubuntu 24.04 і 26.04, Fedora 45, Arch Linux ARM і Mobian 13. Кожен
   образ звіряється з опублікованою контрольною сумою й підписом.
 - **З файла** на microSD, USB-накопичувачі чи самому телефоні: rootfs `tar`, образи
   дисків (`.img`, `.img.xz`) і `qcow2`; працюють і образи postmarketOS для інших
@@ -194,7 +194,6 @@ Codex, а відтоді Claude — для написання й перевір�
 | Ubuntu 24.04 | GNOME, Phosh | текстовий |
 | Fedora 45 | GNOME, Plasma Mobile, Phosh | GDM, SDDM |
 | Arch Linux ARM | Phosh, Plasma Mobile | Phrog |
-| Manjaro ARM Phosh / Plasma Mobile | Phosh, Plasma Mobile, Xfce | як в образі, LightDM |
 | postmarketOS (образ PinePhone Pro) | як в образі | власний |
 
 ## Обмеження

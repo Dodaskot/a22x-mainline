@@ -85,7 +85,7 @@ exits with code 78 and is not restarted; transient failures restart with a growi
 | Without LTE | the call goes over 2G; with Wi-Fi calling it goes over Wi-Fi |
 
 Operators used: Telekom, Penny (Telekom) and Lidl Connect (Vodafone) in Germany. Debian 13, Mobian 13, Ubuntu 26.04,
-Fedora 45 and Manjaro ARM worked with an earlier BOOT on 19.12.2026 and were not tried with v149.
+and Fedora 45 worked with an earlier BOOT on 19.12.2026 and were not tried with v149.
 
 ## Known limits
 
