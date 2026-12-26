@@ -37,8 +37,8 @@ pub fn object(owner: Binding, incarnation: u32) -> fallback::Id {
         .unwrap()
 }
 
-pub fn incoming(owner: Binding) -> cp::Plan {
-    let profile = cp::Profile::from_hex(
+pub fn profile(owner: Binding) -> cp::Profile {
+    cp::Profile::from_hex(
         owner,
         cp::Templates {
             call_info: "fa<local>bb",
@@ -54,8 +54,17 @@ pub fn incoming(owner: Binding) -> cp::Plan {
         None,
         &[],
     )
-    .unwrap();
-    cp::incoming_prepare(&profile, "2001:db8::1".parse().unwrap(), true)
+    .unwrap()
+}
+
+pub fn incoming(owner: Binding) -> cp::Plan {
+    cp::incoming_prepare(&profile(owner), "2001:db8::1".parse().unwrap(), true)
+}
+
+pub fn started(owner: Binding) -> cp::Plan {
+    let ip = |s: &str| s.parse().unwrap();
+    let peer = (ip("2001:db8::2"), 4800);
+    cp::media_start(&profile(owner), ip("2001:db8::1"), peer, None, false, false).unwrap()
 }
 
 pub fn route(c: fallback::Candidate) -> fallback::Route {
@@ -129,7 +138,7 @@ pub fn reserve(c: &mut Control, now: u64, n: Notice) -> Step {
 
 pub fn receipt(step: Step, command: cp::Command, verdict: cp::Verdict) -> Notice {
     let mut report = cp::Report {
-        receipts: [None; 7],
+        receipts: Box::new([None; cp::MAX_STEPS]),
         failure: None,
     };
     report.receipts[step.step as usize] = Some(cp::Receipt {

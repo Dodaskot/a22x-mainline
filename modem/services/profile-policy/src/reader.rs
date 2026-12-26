@@ -99,13 +99,14 @@ pub struct ReadSettings<S> {
     ticket: Ticket,
     policy: Policy,
     pinned: Option<Slot>,
+    attach: bool,
     phase: Phase,
     stop: u64,
     last: u64,
     owner: Box<str>,
     paths: Vec<Box<str>>,
     baseline: Vec<(Box<str>, S)>,
-    first: Option<Choice<usize>>,
+    first: Option<Choice<Option<usize>>>,
     changed: bool,
     count: usize,
     ranking: Ranking<usize>,
@@ -125,6 +126,7 @@ impl<S: Eq> ReadSettings<S> {
                 roaming: policy.roaming,
             },
             pinned: None,
+            attach: false,
             phase: Phase::Initial,
             stop: now_ns.checked_add(READ_NS).ok_or(Error::Timeout)?,
             last: now_ns,
@@ -150,6 +152,18 @@ impl<S: Eq> ReadSettings<S> {
         }
         let mut read = Self::start(op, now_ns, policy)?;
         read.pinned = Some(op.binding.slot);
+        Ok(read)
+    }
+
+    /// As `start_pinned`, for the attach profile of the carrier table. The
+    /// connections can forbid it, but the card needs none of its own.
+    pub fn start_attach(
+        op: Operation,
+        now_ns: u64,
+        policy: DevicePolicy<'_>,
+    ) -> Result<Self, Error> {
+        let mut read = Self::start_pinned(op, now_ns, policy)?;
+        read.attach = true;
         Ok(read)
     }
 
@@ -267,7 +281,7 @@ impl<S: Eq> ReadSettings<S> {
                 if paths.len() > MAX_CONNECTIONS {
                     return Err(Error::TooMany);
                 }
-                if paths.is_empty() {
+                if paths.is_empty() && !self.attach {
                     return Err(Error::Protocol);
                 }
                 self.paths
@@ -276,7 +290,11 @@ impl<S: Eq> ReadSettings<S> {
                 if self.paths.windows(2).any(|p| p[0] == p[1]) {
                     return Err(Error::Protocol);
                 }
-                self.phase = Phase::Reading;
+                self.phase = if self.paths.is_empty() {
+                    Phase::Confirm
+                } else {
+                    Phase::Reading
+                };
             }
             (Phase::Reading, Reply::Settings { profile, stamp }) => {
                 let path = self.paths.pop().ok_or(Error::Protocol)?;
@@ -311,19 +329,30 @@ impl<S: Eq> ReadSettings<S> {
                 if owner != self.owner.as_ref() || self.changed {
                     return Err(Error::Stale);
                 }
-                let choice = std::mem::take(&mut self.ranking)
-                    .finish(self.policy.view().context(), true)
-                    .map_err(|_| Error::Rejected)?;
+                let ranking = std::mem::take(&mut self.ranking);
+                let ctx = self.policy.view().context();
+                let choice = if self.attach {
+                    ranking.finish_attach(ctx)
+                } else {
+                    ranking.finish(ctx, true).map(Choice::some)
+                }
+                .map_err(|_| Error::Rejected)?;
                 if let Some(first) = self.first {
                     if self.count != self.baseline.len() || first != choice {
                         return Err(Error::Stale);
                     }
-                    let (path, _) = self.baseline.get_mut(choice.path).ok_or(Error::Protocol)?;
+                    let path = match choice.path {
+                        Some(row) => {
+                            let (path, _) = self.baseline.get_mut(row).ok_or(Error::Protocol)?;
+                            std::mem::take(path)
+                        }
+                        None => Box::default(),
+                    };
                     return Ok(Some(Accepted {
                         owner: std::mem::take(&mut self.owner),
                         choice: Choice {
                             kind: choice.kind,
-                            path: std::mem::take(path),
+                            path,
                             home_only: choice.home_only,
                         },
                     }));

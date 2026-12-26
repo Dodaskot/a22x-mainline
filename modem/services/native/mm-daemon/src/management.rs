@@ -35,6 +35,13 @@ impl GroupJournal {
         self.pending[owner.slot as usize].is_some_and(|(c, _)| c.token.binding == owner)
     }
 
+    /// The marker of the open command of an ended worker.
+    pub(super) fn take(&mut self, owner: Binding) -> Option<Attempt> {
+        self.pending[owner.slot as usize]
+            .take_if(|(c, _)| c.token.binding == owner)
+            .map(|(_, marker)| marker)
+    }
+
     #[cfg(not(feature = "guest"))]
     pub(super) fn idle(&self) -> bool {
         self.pending.iter().all(Option::is_none)
@@ -53,7 +60,7 @@ impl GroupJournal {
     /// An independent peer change may cross a local request. It can update
     /// the roster but cannot consume another leg's or another epoch's marker.
     fn receipt(&self, event: &ims_adapter::Event, target: Option<Id>) -> Result<Option<Attempt>> {
-        use EventKind::{Leg, MultiDone, MultiReady};
+        use EventKind::{Leg, MultiDone, MultiReady, MultiRefused};
         use NoticeKind::{Publish, Voice};
         let n = &event.notice;
         if event.route != ims_adapter::Route::Voice || n.operation.is_some() {
@@ -91,9 +98,32 @@ impl GroupJournal {
                         }
                         LegState::Held => action == MultiAction::Hold,
                         LegState::Ended | LegState::Failed => true,
-                        LegState::Waiting => false,
+                        LegState::Waiting
+                        | LegState::Dialing
+                        | LegState::Alerting
+                        | LegState::Joined => false,
                     }
             }
+            // The worker names the new leg or refuses it. Either answers the
+            // dial. A change of the other call only updates the roster.
+            (
+                Voice(Leg {
+                    state: LegState::Dialing,
+                    ..
+                }),
+                calls::Operation::Add { .. } | calls::Operation::Join { .. },
+                Some((_, id)),
+            )
+            | (
+                Voice(MultiRefused(_)),
+                calls::Operation::Add { .. } | calls::Operation::Join { .. },
+                Some((_, id)),
+            ) => target == Some(id),
+            (
+                Voice(Leg { .. }),
+                calls::Operation::Add { .. } | calls::Operation::Join { .. },
+                Some(_),
+            ) => false,
             (Voice(Leg { .. }), calls::Operation::DropAll, Some(_)) => false,
             _ => return Err(Error::Stale),
         };
@@ -103,6 +133,14 @@ impl GroupJournal {
             _ => Err(Error::Stale),
         }
     }
+}
+
+// Only the boolean leaves MM. Revoke the old offer when a peer changes
+// or a different worker registration takes over the same subscription.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WaitingOffer {
+    pub(crate) peer: Option<(Id, Phase)>,
+    pub(crate) worker: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -198,7 +236,9 @@ impl Work {
     pub(super) fn ims_group_plan(&self, token: calls::Token) -> Result<Option<GroupCommand>> {
         let kind = match token.operation {
             calls::Operation::Automatic(calls::Automatic::EnableMulti) => rt::Kind::EnableMulti,
-            calls::Operation::Multi { .. } => rt::Kind::Multi,
+            calls::Operation::Multi { .. }
+            | calls::Operation::Add { .. }
+            | calls::Operation::Join { .. } => rt::Kind::Multi,
             calls::Operation::DropAll => rt::Kind::DropAll,
             _ => return Ok(None),
         };
@@ -277,6 +317,95 @@ impl Work {
         }
     }
 
+    /// The public flag describes one direct Call.Accept. The caller must
+    /// still pass the ordinary action and line checks at dispatch.
+    pub(crate) fn waiting_offer(
+        &self,
+        b: &Backend,
+        owner: Binding,
+        id: Id,
+    ) -> Option<WaitingOffer> {
+        if !self.voice_ready
+            || !self.group_allowed()
+            || self.switch.is_some()
+            || self.call.is_some()
+            || self.audio.as_ref().is_some_and(|a| a.blocked(owner))
+            || self.io.as_ref()?.ready().is_err()
+            || self.ims.uncertain(owner.slot).is_some()
+            || self.ims_voice.1.holds(owner)
+        {
+            return None;
+        }
+        let worker = if self.voice.owns_ims() {
+            if !self.ims.readiness(owner).multi {
+                return None;
+            }
+            Some((
+                self.ims.worker_epoch(owner)?,
+                self.ims.registration_epoch(owner)?,
+            ))
+        } else {
+            None
+        };
+        let peer = self
+            .voice
+            .waiting_peer(
+                b,
+                owner,
+                id,
+                self.voice_gate(b, owner, None),
+                worker.map(|(epoch, _)| epoch),
+            )
+            .ok()?;
+        Some(WaitingOffer { peer, worker })
+    }
+
+    /// One more outgoing call can be created on this line now. Discovery only:
+    /// CreateCall and Start check the same state again.
+    pub fn add_available(&self, b: &Backend, owner: Binding) -> bool {
+        self.voice_ready
+            && self.voice.owns_ims()
+            && self.switch.is_none()
+            && self.call.is_none()
+            && !self.ims_voice.1.holds(owner)
+            && self.ims.uncertain(owner.slot).is_none()
+            && self.ims.readiness(owner).multi
+            && self.audio.as_ref().is_none_or(|a| !a.blocked(owner))
+            && self.io.as_ref().is_some_and(|t| t.ready().is_ok())
+            && self.voice.can_add_call(b, owner)
+    }
+
+    /// The held call can become one conversation with the current one: both
+    /// are ready, and the operator is known to have a conference server.
+    pub fn join_available(&self, b: &Backend, id: Id) -> bool {
+        let Ok(owner) = b.object(id).map(|o| o.owner) else {
+            return false;
+        };
+        self.conference_server(owner).is_some()
+            && self.voice.owns_ims()
+            && self.call.is_none()
+            && !self.ims_voice.1.holds(owner)
+            && self.ims.uncertain(owner.slot).is_none()
+            && self.hold_available(b, id)
+            && self.voice.can_join(b, id)
+    }
+
+    fn conference_server(&self, owner: Binding) -> Option<&str> {
+        self.servers[owner.slot as usize]
+            .as_ref()
+            .filter(|(card, _)| *card == owner)
+            .map(|(_, uri)| uri.as_str())
+    }
+
+    /// Keep the server of each card's operator. It goes away with the card.
+    #[cfg(not(feature = "guest"))]
+    pub(crate) fn set_conference_server(&mut self, slot: usize, server: Option<(Binding, &str)>) {
+        let kept = &mut self.servers[slot];
+        if kept.as_ref().map(|(owner, uri)| (*owner, uri.as_str())) != server {
+            *kept = server.map(|(owner, uri)| (owner, uri.to_owned()));
+        }
+    }
+
     pub fn hold_available(&self, b: &Backend, id: Id) -> bool {
         self.group_allowed()
             && self.switch.is_none()
@@ -284,10 +413,27 @@ impl Work {
             && !self.voice.action_pending(id)
             // The voice service checks this visible leg and its generation.
             // A worker on the other line cannot supply group readiness.
-            && self.voice.can_hold(b, id)
+            && self.hold_ready_now(b, id)
             && (!self.voice.owns_ims()
                 || b.object(id).is_ok_and(|o| self.ims.readiness(o.owner).multi))
             && self.io.as_ref().is_some_and(|t| t.ready().is_ok())
+    }
+
+    // The last request's gate may predate a tone or a route change. A
+    // property read must not overwrite that gate or issue an operation.
+    fn hold_ready_now(&self, b: &Backend, id: Id) -> bool {
+        #[cfg(not(feature = "service"))]
+        if let Some(audio) = self.voice_fixture.as_ref() {
+            return self
+                .voice
+                .can_change_hold(b, id, audio.local(), audio.busy());
+        }
+        self.voice.can_change_hold(
+            b,
+            id,
+            self.audio.as_ref().is_some_and(|a| a.local()),
+            self.audio.as_ref().is_some_and(|a| a.tone_on()),
+        )
     }
 
     pub(super) fn expects_survivor(&self, owner: Binding, serial: u64, id: Id) -> bool {

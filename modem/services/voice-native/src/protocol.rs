@@ -2,6 +2,7 @@
 //! The wire format used by the shipped Python a22x-voice, derived from
 //! Serlk's t2-speechd for the Unihertz Titan 2, GPL-2.0-or-later.
 //! https://github.com/Serlk/titan2-tools
+use crate::speech::{Given, BLOCK};
 use crate::{invalid, Result};
 
 pub const SPEECH_ON: u16 = 0x2f20;
@@ -54,6 +55,28 @@ pub fn info(id: u16, rate: u32, mute: u8) -> Result<[u8; 150]> {
     Ok(out)
 }
 
+/// The same message with a parameter block in the shared memory. The block
+/// is announced by its place and length, and "0" in byte 5 (use the built-in
+/// defaults) becomes "1". Bit 2 of 0x12 allows the two-microphone processing
+/// that the speaker's parameters are made for. The phone's own software sets
+/// it on every output.
+pub fn info_with(id: u16, rate: u32, mute: u8, given: Option<&Given>) -> Result<[u8; 150]> {
+    let mut out = info(id, rate, mute)?;
+    if let Some(given) = given {
+        let payload = &mut out[22..];
+        payload[4] = 2;
+        payload[5] = 1;
+        payload[0x12] = 7;
+        payload[0x14..0x18].copy_from_slice(&(BLOCK as u32).to_le_bytes());
+        payload[0x18..0x1c].copy_from_slice(&given.index.to_le_bytes());
+        let words = given.common.iter().chain(&given.debug);
+        for (to, word) in payload[0x1c..0x54].chunks_exact_mut(2).zip(words) {
+            to.copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    Ok(out)
+}
+
 fn hex_byte(pair: &[u8]) -> Option<u8> {
     let nibble = |c: u8| match c {
         b'0'..=b'9' => Some(c - b'0'),
@@ -103,6 +126,40 @@ pub fn rows<T>(text: &str, last: &mut u64, decode: fn(&[u8]) -> Option<T>) -> Re
         }
     }
     Ok(seen)
+}
+
+fn counters(head: &str) -> impl Iterator<Item = (&str, &str)> {
+    head.split_whitespace()
+        .filter_map(|word| word.split_once('='))
+}
+
+/// The first line of the driver's message file says that a message to the
+/// modem was accepted from us and has not been sent yet.
+pub fn undelivered(head: &str) -> bool {
+    counters(head).any(|(name, n)| name == "pending" && n != "0")
+}
+
+/// What the journal needs to tell why. Numbers of the driver only.
+pub fn mailbox_state(head: &str) -> String {
+    let known = |name: &str| {
+        matches!(
+            name,
+            "state" | "on" | "tx" | "pending" | "q0" | "odd" | "full" | "nv_waits"
+        )
+    };
+    let plain = |n: &str| {
+        n.len() <= 48
+            && n.bytes()
+                .all(|c| c.is_ascii_digit() || matches!(c, b'/' | b','))
+    };
+    let words = counters(head).filter(|(name, n)| known(name) && plain(n));
+    let list = words
+        .map(|(name, n)| format!("{name} {n}"))
+        .collect::<Vec<_>>();
+    if list.is_empty() {
+        return "no counters".into();
+    }
+    list.join(", ")
 }
 
 pub fn audio_id(bytes: &[u8]) -> Option<u16> {

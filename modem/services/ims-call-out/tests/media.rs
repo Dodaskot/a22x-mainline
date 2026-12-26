@@ -1,6 +1,7 @@
 mod common;
 use common::*;
 use ims_call_out::*;
+use std::net::Ipv6Addr;
 
 #[test]
 fn preference_and_spelling_survive_duplicate_mappings() {
@@ -209,5 +210,61 @@ fn carrier_lookup_and_profile_validation() {
             Profile::from_hex(owner(Slot::One), t, None, &[]),
             Err(Error::InvalidProfile)
         ));
+    }
+}
+
+#[test]
+fn the_audio_stream_has_the_last_word_about_its_address() {
+    let body = |session: &str, audio: &str| {
+        format!("v=0\r\n{session}t=0 0\r\nm=audio 4800 RTP/AVP 96\r\n{audio}m=video 9 RTP/AVP 97\r\nc=IN IP6 2001:db8::3\r\n")
+    };
+    let (six, four) = ("c=IN IP6 2001:db8::2\r\n", "c=IN IP4 192.0.2.2\r\n");
+    let four_ip: Ipv6Addr = "::ffff:192.0.2.2".parse().unwrap();
+    assert_eq!(sdp_endpoint(&body(six, "")), Some(PEER));
+    assert_eq!(sdp_endpoint(&body(four, "")), Some((four_ip, 4800)));
+    assert_eq!(sdp_endpoint(&body(six, four)), Some((four_ip, 4800)));
+    assert_eq!(sdp_endpoint(&body(four, six)), Some(PEER));
+    assert_eq!(sdp_endpoint(&body("", "")), None);
+    assert_eq!(sdp_endpoint(&body("c=IN IP4 0.0.0.0\r\n", "")), None);
+}
+
+#[test]
+fn the_modem_gets_an_ipv4_channel_as_stock_packs_it() {
+    let ip = |v: &str| v.parse::<Ipv6Addr>().unwrap();
+    let (local, peer) = (ip("::ffff:10.20.30.40"), ip("::ffff:192.0.2.2"));
+    let templates = Templates {
+        call_info: "02<local>33",
+        ..TEMPLATES
+    };
+    for (slot, sid) in [(Slot::One, 0), (Slot::Two, 8)] {
+        let build = |t| Profile::from_hex(owner(slot), t, None, &[]).unwrap();
+        let p = build(templates);
+        let plan = media_start(&p, local, (peer, 4800), Some(WB), false, true).unwrap();
+        let mut steps = Vec::new();
+        Driver::new(slot).drive(plan, |intent| {
+            steps.push((intent.command, intent.data.to_vec()));
+            Verdict::Accepted
+        });
+        // Version 1, four bytes, the rest of both fields zero.
+        let mut info = vec![1, 10, 20, 30, 40];
+        info.resize(17, 0);
+        info.push(0x33);
+        assert_eq!(steps[0], (Command::CallInfo, info));
+        let mut channel = vec![sid, 3, 0xd3, 4, 0xc1, 0x12, 0xd2, 4, 0xc0, 0x12];
+        for octets in [[192, 0, 2, 2], [10, 20, 30, 40]] {
+            channel.push(1);
+            channel.extend(octets);
+            channel.extend([0; 12]);
+        }
+        // Tail of the template, and no carrier code.
+        channel.extend([0x0a, 0, 0]);
+        assert_eq!(steps[2], (Command::Channel, channel));
+        // Never two versions, and never a template without a version.
+        for (a, b) in [(LOCAL, peer), (local, PEER.0)] {
+            let mixed = media_start(&p, a, (b, 4800), Some(WB), false, true);
+            assert!(matches!(mixed, Err(Error::InvalidAddress)));
+        }
+        let old = media_start(&build(TEMPLATES), local, (peer, 4800), None, false, true);
+        assert!(matches!(old, Err(Error::InvalidProfile)));
     }
 }

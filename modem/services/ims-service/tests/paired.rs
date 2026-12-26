@@ -5,6 +5,28 @@ use synthetic::Pair;
 #[ignore = "explicit offline A22X_TEST_WORKER"]
 fn both_generations() {
     let mut p = Pair::new();
+    p.online();
+    // A packet session can close while both SIM bindings stay unchanged.
+    // The other line keeps its accepted registration across replacements.
+    for i in [0, 0, 1, 1] {
+        let owner = p.owners[i];
+        let other = p.owners[1 - i];
+        let old = p.service.epoch(owner).unwrap();
+        let peer = p.service.epoch(other).unwrap();
+        assert_eq!(p.reopen(i), Err(Error::InProgress));
+        p.stop(i);
+        p.until(|p| p.service.drained(owner));
+        p.reopen(i).unwrap();
+        // A replacement may exit before any packet session is available.
+        p.stop(i);
+        p.until(|p| p.service.drained(owner));
+        p.reopen(i).unwrap();
+        p.online();
+        assert_eq!(p.service.epoch(other), Some(peer));
+        assert!(p.service.epoch(owner).unwrap() > old);
+    }
+    p.finish();
+    let mut p = Pair::new();
     for generation in 7..=8 {
         if generation == 8 {
             for i in [0, 1] {

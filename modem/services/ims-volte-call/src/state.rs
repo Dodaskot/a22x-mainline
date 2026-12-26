@@ -8,7 +8,20 @@ use std::sync::Arc;
 
 const SECOND: u64 = 1_000_000_000;
 const SETUP: u64 = 700_000_000;
-const TRANSACTION: u64 = 32 * SECOND;
+// RFC 3261 §17.1.1.2: UDP timer A starts at T1 and doubles. Timer B
+// is absolute on both transports, including time lost to delayed ticks.
+const T1: u64 = SECOND / 2;
+const TRANSACTION: u64 = 64 * T1;
+/// The first proxy answers an INVITE at once with 100. A person does not wait
+/// the 32 s of Timer B for a network that said nothing. A late answer still
+/// belongs to this transaction and is cancelled or released.
+const SILENCE: u64 = 10 * SECOND;
+/// With its first answer, also a bare 100, the network has the call and looks
+/// for the other phone. Timer C of the stock profiles ends that search
+/// (imsprofile: C:180000), nothing in its call states does it earlier.
+const SEARCH: u64 = 180 * SECOND;
+/// The standalone mode goes over to the circuit instead of waiting.
+const STALL: u64 = 10 * SECOND;
 /// RFC 5057 probe of an answered call whose session the network refreshes:
 /// Telekom (to O2, 19.12.2026) dropped such dialogs without a BYE.
 const PROBE: u64 = 15 * SECOND;
@@ -64,6 +77,8 @@ pub struct Outgoing {
     mode: Mode,
     phase: Phase,
     number: String,
+    /// The conference server that this call goes to instead of a number.
+    server: Option<Box<str>>,
     start: u64,
     now: u64,
     exit: Option<u8>,
@@ -74,7 +89,9 @@ pub struct Outgoing {
     invited_at: u64,
     retransmit_at: u64,
     sent: u8,
-    heard: bool,
+    heard_at: Option<u64>,
+    /// The first sign of the other side, or its first ringing.
+    progress_at: Option<u64>,
     rang: bool,
     hung: bool,
     rejected: bool,
@@ -95,6 +112,10 @@ pub struct Outgoing {
     refresh_at: Option<u64>,
     probe_at: Option<u64>,
     probe_seq: Option<u32>,
+    /// CSeq and end of an offer this side made in a 200 to an INVITE without
+    /// one. The peer answers it in the ACK.
+    offered: Option<(String, u64)>,
+    peer_holds: bool,
     release: Option<Release>,
     detached_until: u64,
     detached_final: bool,
@@ -114,6 +135,10 @@ impl Outgoing {
         let mut out = Vec::new();
         if !has_session {
             state.fallback_no_session(&mut out);
+        } else if let Some(address) = number.filter(|n| server(n, mode)) {
+            // No number to show: the modem's call list gets none either.
+            state.server = Some(address.into());
+            state.phase = Phase::WaitingForSession;
         } else if let Some(number) = number.filter(|n| valid_number(n, mode)) {
             state.number = number.to_owned();
             if mode == Mode::Standalone {
@@ -146,6 +171,7 @@ impl Outgoing {
             mode,
             phase: Phase::Done,
             number: String::new(),
+            server: None,
             start: now,
             now,
             exit: None,
@@ -156,7 +182,8 @@ impl Outgoing {
             invited_at: 0,
             retransmit_at: 0,
             sent: 0,
-            heard: false,
+            heard_at: None,
+            progress_at: None,
             rang: false,
             hung: false,
             rejected: false,
@@ -177,6 +204,8 @@ impl Outgoing {
             refresh_at: None,
             probe_at: None,
             probe_seq: None,
+            offered: None,
+            peer_holds: false,
             release: None,
             detached_until: 0,
             detached_final: false,
@@ -204,6 +233,14 @@ impl Outgoing {
             .flatten()
     }
 
+    /// Nothing but its INVITE was written for this call, and nothing heard.
+    pub fn invite_only(&self) -> bool {
+        self.persistent()
+            && self.phase == Phase::Inviting
+            && self.heard_at.is_none()
+            && self.cancelled_at.is_none()
+    }
+
     fn persistent(&self) -> bool {
         self.mode != Mode::Standalone
     }
@@ -219,6 +256,34 @@ impl Outgoing {
             Mode::Standalone => 120 * SECOND,
             Mode::Persistent { ringback_secs, .. } => u64::from(ringback_secs) * SECOND,
         }
+    }
+
+    fn silence(&self) -> u64 {
+        if self.persistent() {
+            SILENCE
+        } else {
+            TRANSACTION
+        }
+    }
+
+    /// How long an answered INVITE goes on without any sign of the other side.
+    fn search(&self) -> u64 {
+        if self.persistent() {
+            SEARCH
+        } else {
+            STALL
+        }
+    }
+
+    /// The last instant of the ringing. It starts with the other phone, which
+    /// can be found late, and not with the INVITE.
+    fn ring_end(&self) -> u64 {
+        let from = match (self.heard_at, self.progress_at) {
+            (Some(_), None) if self.persistent() => return u64::MAX,
+            (_, Some(at)) if self.persistent() => at,
+            _ => self.invited_at,
+        };
+        from.saturating_add(self.ringback())
     }
 
     fn cancel_wait(&self) -> u64 {
@@ -242,14 +307,24 @@ impl Outgoing {
                 if let Some(at) = self.cancelled_at {
                     return Some(at.saturating_add(self.cancel_wait()));
                 }
-                if self.rejected && !self.heard {
+                if self.rejected && self.heard_at.is_none() {
                     return Some(self.invited_at.saturating_add(TRANSACTION));
                 }
-                let mut next = self.invited_at.saturating_add(self.ringback() + 1);
-                if !self.heard {
-                    next = next.min(self.retransmit_at);
-                } else if self.dialog.is_none() && self.pracks.is_empty() {
-                    next = next.min(self.invited_at.saturating_add(10 * SECOND + 1));
+                let mut next = self.ring_end().saturating_add(1);
+                if let Some(first) = self.heard_at {
+                    let waits = if self.persistent() {
+                        self.progress_at.is_none()
+                    } else {
+                        self.dialog.is_none() && self.pracks.is_empty()
+                    };
+                    if waits {
+                        next = next.min(first.saturating_add(self.search() + 1));
+                    }
+                } else {
+                    if !self.wire().tcp {
+                        next = next.min(self.retransmit_at);
+                    }
+                    next = next.min(self.invited_at.saturating_add(self.silence()));
                 }
                 next
             }
@@ -310,7 +385,11 @@ impl Outgoing {
                     out.push(Intent::RegistrationState(true));
                     out.push(Intent::Report(Report::Registered));
                 }
-                match Wire::new(session, &self.number, self.mode) {
+                let target = match &self.server {
+                    Some(address) => address.to_string(),
+                    None => format!("tel:{}", self.number),
+                };
+                match Wire::new(session, target, self.mode) {
                     Ok(wire) => self.wire = Some(Box::new(wire)),
                     Err(_) if self.registered => {
                         // Registration already succeeded. Preserve the marker
@@ -353,7 +432,7 @@ impl Outgoing {
                     self.invite = Some(packet.bytes.clone());
                     self.sent = 1;
                     self.invited_at = self.now;
-                    self.retransmit_at = self.now.saturating_add(SECOND + 1);
+                    self.retransmit_at = self.now.saturating_add(T1);
                     self.phase = Phase::Inviting;
                     out.push(Intent::Send(packet.bytes));
                 } else if self.persistent() {
@@ -362,6 +441,16 @@ impl Outgoing {
                     self.finish(Report::Ended(End::RuntimeError), &mut out);
                 }
             }
+            // The network knows nothing of this call, and the registration is
+            // as good as before. The worker has been told of an INVITE, so
+            // this is no longer a call which may go over the circuit.
+            Event::InviteNotSent if self.invite_only() && self.sent == 1 => {
+                self.sent = 0;
+                self.invite = None;
+                self.finish(Report::Ended(End::NotSent), &mut out);
+            }
+            // An earlier copy went out. The next one is due as always.
+            Event::InviteNotSent if self.invite_only() => {}
             Event::Unavailable if self.sent == 0 => self.fallback_no_session(&mut out),
             Event::FailedBeforeMedia
                 if self.phase == Phase::StartingMedia && !self.changing_media =>
@@ -382,6 +471,16 @@ impl Outgoing {
                 } else {
                     self.bye(reason, false, &mut out)?;
                 }
+            }
+            Event::Unacceptable(r) => {
+                if !valid_request(&r) {
+                    return Err(Error::InvalidMessage);
+                }
+                out.push(Intent::Reply(if self.accepts_offer(&r) {
+                    self.wire().refuse("488 Not Acceptable Here", &r)
+                } else {
+                    self.wire().reply(&r, true, false, false, "")
+                }));
             }
             Event::InvalidMedia if self.persistent() => {
                 if self.phase == Phase::StartingMedia {
@@ -413,7 +512,7 @@ impl Outgoing {
                 } else if self.matches_invite(&response) {
                     self.hung = true;
                     // A malformed late answer cannot prevent local release.
-                    if self.detached(&response, &mut out).is_err() && self.heard {
+                    if self.detached(&response, &mut out).is_err() && self.heard_at.is_some() {
                         self.cancel(false, &mut out);
                     }
                     self.detach(&mut out);
@@ -472,26 +571,33 @@ impl Outgoing {
                     self.finish(report, out);
                 } else if self.rejected {
                     self.finish(Report::Ended(End::Rejected), out);
-                } else if !self.heard && self.hung {
+                } else if self.heard_at.is_none() && self.hung {
                     self.finish(Report::Ended(End::Local), out);
-                } else if !self.heard && self.sent >= 4 && self.now >= self.retransmit_at {
-                    // A late tick may span both deadlines. Service.outgoing
-                    // observes the exhausted INVITE budget before ringback.
+                } else if self.heard_at.is_none()
+                    && self.now >= self.invited_at.saturating_add(self.silence())
+                {
                     let report = if self.persistent() {
                         Report::Ended(End::NoAnswer)
                     } else {
                         Report::Fallback(Fallback::NoAnswer)
                     };
                     self.finish(report, out);
-                } else if self.now > self.invited_at.saturating_add(self.ringback()) {
-                    self.hang(false, false, out)?;
-                } else if self.heard {
+                    // Retain the completed call's identity for late 2xx cleanup.
+                    // Never start media or dial again after the terminal report.
+                    let until = self.invited_at.saturating_add(2 * TRANSACTION);
+                    if self.persistent() && self.now < until {
+                        self.phase = Phase::Detached;
+                        self.detached_until = until;
+                    }
+                } else if self.now > self.ring_end() {
+                    self.hang(self.heard_at.is_none(), false, out)?;
+                } else if self.heard_at.is_some() {
                     self.cancel(true, out);
-                } else {
+                } else if !self.wire().tcp {
                     // Same INVITE bytes, Call-ID, branch and CSeq. No new call.
                     out.push(Intent::Send(self.invite.as_ref().unwrap().clone()));
+                    self.retransmit_at = self.now.saturating_add(T1 << self.sent);
                     self.sent += 1;
-                    self.retransmit_at = self.now.saturating_add(SECOND * 3 / 2 + 1);
                 }
             }
             Phase::Active => {
@@ -537,11 +643,11 @@ impl Outgoing {
             }
             Phase::Inviting => {
                 if local && self.persistent() && !self.rejected {
-                    if self.heard {
+                    if self.heard_at.is_some() {
                         self.cancel(false, out);
                     }
                     self.detach(out);
-                } else if self.heard {
+                } else if self.heard_at.is_some() {
                     self.cancel(false, out);
                 } else if !self.rejected && self.persistent() {
                     self.finish(Report::Ended(End::Local), out);
@@ -665,6 +771,11 @@ impl Outgoing {
                 if let Some(ack) = &self.ack {
                     out.push(Intent::Send(ack.clone()));
                 }
+            } else if self.persistent()
+                && self.phase == Phase::Active
+                && (200..300).contains(&r.status)
+            {
+                return self.release_fork(r, out);
             }
             return Ok(());
         }
@@ -678,7 +789,9 @@ impl Outgoing {
         }
 
         // Do not change state until all fields used in a new request validate.
-        if r.remote
+        if self
+            .wire()
+            .reachable(r.remote)
             .is_some_and(|(_, p)| !(1..=65534).contains(&p) || r.body.is_empty())
             || r.rseq.is_some_and(|v| v == 0 || v > i32::MAX as u32)
             || (r.status >= 200 && r.to_tag.is_none())
@@ -689,7 +802,12 @@ impl Outgoing {
             .to_tag
             .map(|_| Dialog::from_response(r, &self.wire().target))
             .transpose()?;
-        self.heard = true;
+        self.heard_at.get_or_insert(self.now);
+        if (101..199).contains(&r.status)
+            && (self.progress_at.is_none() || r.status == 180 && !self.rang)
+        {
+            self.progress_at = Some(self.now);
+        }
         if r.status < 200 {
             let reliable = r
                 .rseq
@@ -698,8 +816,15 @@ impl Outgoing {
             let duplicate = reliable
                 .as_ref()
                 .is_some_and(|key| self.pracks.contains(key));
+            if r.status == 199 {
+                return self.early_end(dialog, reliable.filter(|_| !duplicate), out);
+            }
             if let Some(dialog) = dialog.filter(|_| !duplicate) {
-                if let Some(remote) = r.remote.filter(|_| self.can_store_early(&dialog.tag)) {
+                if let Some(remote) = self
+                    .wire()
+                    .reachable(r.remote)
+                    .filter(|_| self.can_store_early(&dialog.tag))
+                {
                     self.early_media.entry(dialog.tag.clone()).or_default().peer = Some(Media {
                         remote,
                         body: r.body.into(),
@@ -743,8 +868,9 @@ impl Outgoing {
         let early = self.early_media.remove(&dialog.tag).unwrap_or_default();
         self.early_media.clear();
         self.local_answer = early.local_answer;
-        self.media = r
-            .remote
+        self.media = self
+            .wire()
+            .reachable(r.remote)
             .map(|remote| Media {
                 remote,
                 body: r.body.into(),
@@ -781,6 +907,33 @@ impl Outgoing {
             self.final_packet = Some(outgoing_headers(r.raw));
         }
         self.start_media(false, out);
+        Ok(())
+    }
+
+    /// RFC 6228: one early dialog is over, the INVITE goes on. Its media can
+    /// not be used any more. The other dialogs and the progress stay.
+    fn early_end(
+        &mut self,
+        ended: Option<Dialog>,
+        reliable: Option<(String, u32)>,
+        out: &mut Vec<Intent>,
+    ) -> Result<(), Error> {
+        if let Some(ended) = &ended {
+            self.early_media.remove(&ended.tag);
+            if self.dialog.as_ref().is_some_and(|d| d.tag == ended.tag) {
+                self.dialog = None;
+            }
+        }
+        if let Some(key) = reliable {
+            let seq = self.next_seq()?;
+            let prack = Method::Prack(ended.as_ref(), key.1);
+            out.push(Intent::Send(self.wire().render(prack, seq).bytes));
+            self.pracks.insert(key);
+            self.cancel_behind_prack = self.rejected && self.cancelled_at.is_none();
+        }
+        if self.hung {
+            self.cancel(false, out);
+        }
         Ok(())
     }
 
@@ -858,6 +1011,17 @@ impl Outgoing {
             ));
             return Ok(());
         }
+        self.release_fork(r, out)?;
+        self.detached_final = true;
+        Ok(())
+    }
+
+    /// One more endpoint accepted the same INVITE (RFC 3261 13.2.2.4). It
+    /// gets its ACK and a BYE; the conversation in progress is not touched.
+    fn release_fork(&mut self, r: &Response<'_>, out: &mut Vec<Intent>) -> Result<(), Error> {
+        let Some(remote_tag) = r.to_tag else {
+            return Ok(());
+        };
         if let Some((_, ack)) = self.detached_acks.iter().find(|(t, _)| t == remote_tag) {
             out.push(Intent::Send(ack.clone()));
             return Ok(());
@@ -866,7 +1030,6 @@ impl Outgoing {
             return Err(Error::InvalidMessage);
         }
         let d = Dialog::from_response(r, &self.wire().target)?;
-        self.detached_final = true;
         let ack = self.wire().render(Method::Ack(&d), 1);
         out.push(Intent::Send(ack.bytes.clone()));
         if self.detached_acks.len() < MAX_FORKS {
@@ -912,10 +1075,7 @@ impl Outgoing {
                 answer,
                 number: self.number.clone(),
                 local_identity: self.wire().identity().to_owned(),
-                local_sdp: self
-                    .local_answer
-                    .take()
-                    .unwrap_or_else(|| self.wire().offer.clone()),
+                local_sdp: self.local_sdp().to_owned(),
                 peer_body: self.media.as_ref().unwrap().body.to_string(),
                 cseq: self.cseq,
                 ack: self.ack.as_ref().unwrap().to_string(),
@@ -953,6 +1113,23 @@ impl Outgoing {
             self.set_refresh(false);
         }
         Ok(())
+    }
+
+    /// The peer of this answered call agreed not to listen: we answered
+    /// recvonly or inactive. The modem channel still carries the microphone.
+    pub fn peer_holds(&self) -> bool {
+        self.peer_holds && matches!(self.phase, Phase::Active | Phase::StartingMedia)
+    }
+
+    /// The peer's description the modem channel was set up with.
+    pub fn media_body(&self) -> Option<&str> {
+        self.media.as_ref().map(|m| &*m.body)
+    }
+
+    /// Our description that the peer has: the last answer before the call
+    /// was accepted, or the initial offer.
+    pub fn local_sdp(&self) -> &str {
+        self.local_answer.as_deref().unwrap_or(&self.wire().offer)
     }
 
     /// Only a request from the current peer may affect existing media.
@@ -1010,6 +1187,16 @@ impl Outgoing {
             return Ok(());
         }
         if r.method == "ACK" {
+            let seq = r.cseq.split_ascii_whitespace().next();
+            if matched
+                && self
+                    .offered
+                    .as_ref()
+                    .is_some_and(|(s, _)| Some(&**s) == seq)
+            {
+                self.offered = None;
+                self.follow_peer(r, r.body, out);
+            }
             return Ok(());
         }
         let offer = (active && matches!(r.method, "INVITE" | "UPDATE"))
@@ -1020,7 +1207,19 @@ impl Outgoing {
             }
             return Ok(());
         }
-        let answer = if offer && !r.body.is_empty() {
+        let now = self.now;
+        self.offered = self.offered.take().filter(|(_, end)| now < *end);
+        let seq = r.cseq.split_ascii_whitespace().next().unwrap_or_default();
+        if active && offer && self.offered.as_ref().is_some_and(|(s, _)| s != seq) {
+            // Our own offer still waits for its answer (RFC 3261 14.2).
+            out.push(Intent::Reply(self.wire().refuse("491 Request Pending", r)));
+            return Ok(());
+        }
+        let offers = active && r.method == "INVITE" && r.body.is_empty();
+        let answer = if offers {
+            // The peer asks for an offer; its answer comes with the ACK.
+            r.answer_sdp.unwrap_or("")
+        } else if offer && !r.body.is_empty() {
             r.answer_sdp
                 .filter(|s| !s.is_empty())
                 .ok_or(Error::MissingSdpAnswer)?
@@ -1037,31 +1236,51 @@ impl Outgoing {
         if answer.is_empty() {
             return Ok(());
         }
-        if !active {
+        if offers {
+            self.offered = Some((seq.to_owned(), now.saturating_add(TRANSACTION)));
+        } else if !active {
+            let named = self.wire().reachable(r.remote);
             let early = self.early_media.entry(r.from_tag.to_owned()).or_default();
             early.local_answer = Some(answer.to_owned());
-            if let Some(remote) = r.remote.or_else(|| early.peer.as_ref().map(|m| m.remote)) {
+            if let Some(remote) = named.or_else(|| early.peer.as_ref().map(|m| m.remote)) {
                 early.peer = Some(Media {
                     remote,
                     body: r.body.into(),
                 });
             }
-        } else if let Some(remote) = r.remote {
-            let old = self.media.as_ref().unwrap();
-            let held = r
-                .body
-                .lines()
-                .any(|line| line.starts_with("a=sendonly") || line.starts_with("a=inactive"));
-            let codec_change = !self.persistent() && body_codec(r.body) != body_codec(&old.body);
-            if !held && (remote != old.remote || codec_change) {
-                self.media = Some(Media {
-                    remote,
-                    body: r.body.into(),
-                });
-                self.start_media(true, out);
-            }
+        } else {
+            self.follow_peer(r, answer, out);
         }
         Ok(())
+    }
+
+    /// Move the modem channel only if the peer hears us at another address
+    /// or the agreed codec changed. A hold leaves the channel alone.
+    fn follow_peer(&mut self, r: &Request<'_>, agreed: &str, out: &mut Vec<Intent>) {
+        // An offer without a usable address gets here only as a hold.
+        self.peer_holds = held(r.body)
+            || self
+                .wire()
+                .reachable(r.remote)
+                .is_none_or(|(a, _)| a.is_unspecified());
+        let Some(remote) = self.wire().reachable(r.remote).filter(|_| !self.peer_holds) else {
+            return;
+        };
+        // The answer may keep the codec in use although the offer prefers
+        // another one. The modem has to follow the answer.
+        let body = if self.persistent() && body_codec(r.body) != body_codec(agreed) {
+            agreed
+        } else {
+            r.body
+        };
+        let old = self.media.as_ref().unwrap();
+        if remote != old.remote || body_codec(body) != body_codec(&old.body) {
+            self.media = Some(Media {
+                remote,
+                body: body.into(),
+            });
+            self.start_media(true, out);
+        }
     }
 
     fn fallback_no_session(&mut self, out: &mut Vec<Intent>) {
@@ -1080,10 +1299,14 @@ impl Outgoing {
         );
         // Service.outgoing runs its finally block before Service.step
         // publishes an exception, including loss of an established session.
+        // Another call may follow a fallback at once: first take back what
+        // the preparation told the modem.
         let after_cleanup = self.persistent()
             && matches!(
                 report,
-                Report::Ended(End::RuntimeError | End::InvalidMedia | End::SessionLost)
+                Report::Ended(
+                    End::RuntimeError | End::InvalidMedia | End::SessionLost | End::NotSent
+                ) | Report::Fallback(_)
             );
         if !after_cleanup {
             out.push(Intent::Report(report));
@@ -1114,6 +1337,36 @@ impl Outgoing {
             self.phase = Phase::Done;
         }
     }
+}
+
+/// The audio stream of the peer goes one way at most, towards this side.
+/// Attributes of another stream say nothing about it.
+fn held(body: &str) -> bool {
+    let (mut audio, mut seen, mut result) = (true, false, false);
+    for line in body.lines() {
+        if line.starts_with("m=") {
+            audio = !seen && line.starts_with("m=audio ");
+            seen |= audio;
+        } else if audio {
+            match line.trim_end() {
+                "a=sendonly" | "a=inactive" => result = true,
+                "a=sendrecv" | "a=recvonly" => result = false,
+                _ => {}
+            }
+        }
+    }
+    result
+}
+
+/// Only a line with several calls has a conference to call.
+fn server(address: &str, mode: Mode) -> bool {
+    matches!(mode, Mode::Persistent { multi: true, .. })
+        && address.starts_with("sip:")
+        && address.contains('@')
+        && address.len() <= 160
+        && address
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.+:@".contains(&b))
 }
 
 fn valid_number(number: &str, mode: Mode) -> bool {

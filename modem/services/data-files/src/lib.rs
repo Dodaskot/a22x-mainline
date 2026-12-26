@@ -13,7 +13,7 @@ pub use a22x_network_core::{
 pub use sample::Snapshot;
 
 use directory::{write_once, Node};
-use sample::{Observation, Sources};
+use sample::{Observation, PrimaryActivation, Sources};
 use std::fs::File;
 use std::io::Write;
 
@@ -45,6 +45,37 @@ pub struct Config {
     pub markers: File,
 }
 
+/// A checked Internet APN for this return to the primary line only. It
+/// cannot carry credentials, change the saved template or request reopen.
+/// The caller still has to verify the two owners and the empty template.
+#[derive(Eq, PartialEq)]
+pub struct ReturnProfile {
+    kind: &'static str,
+    name: Box<str>,
+}
+
+impl ReturnProfile {
+    pub fn from_selection(selected: &Apn<'_>) -> Option<Self> {
+        let (kind, name, auth) = selected.fields();
+        if auth.is_some()
+            || !name.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            kind,
+            name: name.into(),
+        })
+    }
+}
+
 /// Apply only effects issued by the data service and reserved by the MM owner.
 /// APN fields are borrowed from the current binding just for this call.
 pub enum Effect<'a> {
@@ -53,20 +84,25 @@ pub enum Effect<'a> {
         from: Lane,
         apn: Option<Apn<'a>>,
     },
+    Return {
+        op: Operation,
+        from: Lane,
+        profile: ReturnProfile,
+    },
     Store(Store),
 }
 
 impl Effect<'_> {
     pub fn operation(&self) -> Operation {
         match self {
-            Self::Switch { op, .. } => *op,
+            Self::Switch { op, .. } | Self::Return { op, .. } => *op,
             Self::Store(store) => store.op,
         }
     }
 
     fn kind(&self) -> usize {
         match self {
-            Self::Switch { .. } => 0,
+            Self::Switch { .. } | Self::Return { .. } => 0,
             Self::Store(_) => 1,
         }
     }
@@ -123,6 +159,27 @@ impl Command {
         }
         .map_err(|_| Error::InvalidIntent)?;
         result.len = 320 - out.len();
+        Ok(result)
+    }
+
+    fn primary(profile: &ReturnProfile, feature: PrimaryActivation) -> Result<Self, Error> {
+        // The legacy protocol has exactly one primary command. Select
+        // the protocol from the pinned observation, never from a retry.
+        let mut result = Self::new(Slot::One, None)?;
+        let [run, owner, e1, c1, e2, c2] = match feature {
+            PrimaryActivation::Legacy => return Ok(result),
+            PrimaryActivation::Unavailable => return Err(Error::Changed),
+            PrimaryActivation::Pair(pair) => pair,
+        };
+        let capacity = result.bytes.len();
+        let mut out = &mut result.bytes[result.len..];
+        write!(
+            out,
+            " {} {} {run}/{owner}/{e1}/{c1}/{e2}/{c2}",
+            profile.kind, profile.name
+        )
+        .map_err(|_| Error::InvalidIntent)?;
+        result.len = capacity - out.len();
         Ok(result)
     }
 
@@ -218,6 +275,23 @@ impl Files {
         self.sources.replace_interface(root)
     }
 
+    pub fn only(&self) -> Option<Slot> {
+        self.sources.only
+    }
+
+    /// The owner names the one card in the phone, or None for any other
+    /// case. Nothing is stored. An observation made before cannot authorize
+    /// an effect any more.
+    pub fn set_only(&mut self, only: Option<Slot>) -> Result<(), Error> {
+        self.live()?;
+        if self.pending.is_some() {
+            return Err(Error::Uncertain);
+        }
+        self.sample = None;
+        self.sources.only = only;
+        Ok(())
+    }
+
     fn time(&mut self, now_ns: u64, monotonic_ns: u64) -> Result<(), Error> {
         self.live()?;
         if monotonic_ns > now_ns
@@ -238,6 +312,21 @@ impl Files {
         let sample = self.sources.sample(now_ns, monotonic_ns)?;
         self.sample = Some(sample);
         Ok(sample.view)
+    }
+
+    /// Passive observations of the mode pair must not replace the data
+    /// controller's snapshot during a settings walk. Advance both clocks,
+    /// but never create or renew a write witness here. Any read failure,
+    /// changed record or changed file identity revokes the existing one.
+    pub fn inspect(&mut self, now_ns: u64, monotonic_ns: u64) -> Result<Snapshot, Error> {
+        if self.pending.is_some() {
+            return Err(Error::Uncertain);
+        }
+        let prior = self.sample.take();
+        self.time(now_ns, monotonic_ns)?;
+        let current = self.sources.sample(now_ns, monotonic_ns)?;
+        self.sample = prior.filter(|old| old.matches(current));
+        Ok(current.view)
     }
 
     /// A consumed IO serial is distinct from the original service operation.
@@ -300,12 +389,12 @@ impl Files {
         if !prior.matches(before) {
             return Err(Error::Changed);
         }
-        if !before.has_interface() && !matches!(effect, Effect::Switch { .. }) {
+        if !before.has_interface() && matches!(effect, Effect::Store(_)) {
             return Err(Error::ReadOnly);
         }
         let view = before.view;
         let result = match effect {
-            Effect::Switch { from, apn, .. } => {
+            Effect::Switch { from, .. } | Effect::Return { from, .. } => {
                 let slot = io.binding.slot;
                 if view.selected != Some(slot)
                     || from.slot == slot
@@ -316,7 +405,18 @@ impl Files {
                 {
                     return Err(Error::InvalidIntent);
                 }
-                let command = Command::new(slot, apn)?;
+                let command = match effect {
+                    Effect::Switch { apn, .. } => Command::new(slot, apn)?,
+                    Effect::Return { profile, .. }
+                        if slot == Slot::One
+                            && view.explicit == Some(slot)
+                            && from.step == 0
+                            && from.fail == 0 =>
+                    {
+                        Command::primary(&profile, before.primary_apn)?
+                    }
+                    _ => return Err(Error::InvalidIntent),
+                };
                 let file = self
                     .sources
                     .sms
@@ -332,7 +432,7 @@ impl Files {
                 write(&file, command.as_bytes())
             }
             Effect::Store(store) => {
-                let unchanged = view.explicit == Some(store.selected);
+                let unchanged = view.setting().explicit() == Some(store.selected);
                 if !unchanged && self.sources.settings.probe(Node::NewChoice)?.is_some() {
                     return Err(Error::Changed);
                 }
@@ -391,7 +491,7 @@ impl Files {
             },
             Pending::Store { previous, target } => {
                 let matches = if outcome == Outcome::Confirmed {
-                    snapshot.explicit == Some(target)
+                    snapshot.setting().explicit() == Some(target)
                 } else {
                     current.choice == previous
                 };

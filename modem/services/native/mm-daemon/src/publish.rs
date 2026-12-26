@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     api::{child, per_sim::call_signal},
-    engine::Admission,
+    engine::{Admission, WaitingOffer},
 };
 use a22x_telephony::{
     backend::{CallState, Change, Direction, Id, Object, Reason, State},
@@ -14,6 +14,12 @@ use std::collections::{BTreeMap, BTreeSet};
 // storage. An outgoing draft and a read-only replay have no storage.
 use super::sms_publication::STORAGE_ME;
 
+#[cfg(test)]
+#[path = "decline_tests.rs"]
+mod decline_tests;
+#[cfg(all(test, not(feature = "service")))]
+#[path = "missed_tests.rs"]
+mod missed_tests;
 #[cfg(test)]
 #[path = "publish_read_tests.rs"]
 mod read_tests;
@@ -42,10 +48,14 @@ pub(super) struct Network {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct RadioFields {
     pub(super) network: Network,
+    /// StateFailedReason, with the state FAILED only.
+    failed: u32,
     unlock: u32,
     quality: (u32, bool),
     packet: u32,
     mask: u32,
+    /// How often a wrong PIN or PUK may still be entered.
+    tries: [Option<u32>; 2],
     connected: bool,
     mms: bool,
 }
@@ -58,10 +68,12 @@ impl RadioFields {
                 registration: radio.registration,
                 access: radio.access,
             },
+            failed: 0,
             unlock: radio.unlock,
             quality: radio.quality,
             packet: radio.packet,
             mask: 0,
+            tries: [None; 2],
             connected: false,
             mms: false,
         }
@@ -86,6 +98,12 @@ impl RadioFields {
         }
         change(
             &mut delta.modem,
+            "StateFailedReason",
+            previous.failed,
+            self.failed,
+        );
+        change(
+            &mut delta.modem,
             "AccessTechnologies",
             old.access,
             new.access,
@@ -101,6 +119,12 @@ impl RadioFields {
             "UnlockRequired",
             previous.unlock,
             self.unlock,
+        );
+        change(
+            &mut delta.modem,
+            "UnlockRetries",
+            tries(previous.tries),
+            tries(self.tries),
         );
         change(
             &mut delta.reg,
@@ -122,6 +146,12 @@ impl RadioFields {
         );
         delta
     }
+}
+
+/// By MMModemLock: 2 is the PIN, 4 the PUK. No key: nobody has said it.
+fn tries(left: [Option<u32>; 2]) -> HashMap<u32, u32> {
+    let known = [2, 4].into_iter().zip(left);
+    known.filter_map(|(lock, n)| Some((lock, n?))).collect()
 }
 
 #[derive(Default)]
@@ -331,6 +361,14 @@ fn replacement_signals(
     messages
 }
 
+// A desktop client may have asked for the lines while the service was
+// starting. A successful startup need not change any SIM epoch or flag.
+// Wake that client once, without an extra timer or a second message when
+// the parent is already publishing the final snapshot.
+fn line_readers_ready(was_waiting: &mut bool, waiting: bool) -> bool {
+    std::mem::replace(was_waiting, waiting) && !waiting
+}
+
 fn authority_signal(
     parent_will_notify: bool,
     grant_changed: bool,
@@ -371,8 +409,31 @@ fn ussd_delta(
     (!fields.is_empty()).then(|| changed(&modem(slot), USSD, fields))
 }
 
-fn call_path(id: Id) -> ObjectPath {
+pub(super) fn call_path(id: Id) -> ObjectPath {
     child(id, State::Call(CallState::Draft, Reason::None))
+}
+
+const LOCAL_DECLINE: &str = "A22xLocalDecline";
+
+const LOCAL_HANGUP: &str = "A22xLocalHangup";
+
+// True only for an incoming call that ended before any client could show it.
+const MISSED: &str = "A22xMissed";
+
+// A rule of the user refused this caller. It never rang, and no client may
+// alert for it.
+const BLOCKED: &str = "A22xBlocked";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalEnd {
+    Decline,
+    Hangup(CallState),
+}
+
+#[derive(Clone, Copy)]
+enum Attribution {
+    Requested(u64, LocalEnd),
+    Confirmed(LocalEnd),
 }
 
 // Scope the read-only inbox witness to one projection. The receive loop
@@ -397,23 +458,57 @@ impl InboxView {
     }
 
     fn permits(&self, object: &Object, owns: bool, verify: impl FnOnce() -> bool) -> bool {
-        object.direction == Direction::Outgoing || (owns && self.valid(object.owner, verify))
+        // A status report is made by this owner and has no spool record.
+        object.direction == Direction::Outgoing
+            || object.sms_report
+            || (owns && self.valid(object.owner, verify))
     }
 }
 
 // DeleteCall can hide an IMS leg before the backend retires it. Compare the
 // public list at each commit, including commits with no backend events.
-// Both signal baselines expire with the exported path and its SIM generation.
+// Signal baselines expire with the exported path and its SIM generation.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct CallSignals {
     added: bool,
     can_hold: bool,
+    peer_hold: bool,
+    sound: (u32, bool),
+    party: Party,
+    over_wifi: bool,
+    wifi_quality: &'static str,
+    waiting: Option<(u64, WaitingOffer)>,
+}
+
+/// What a client shows of a conference. Its parts change in one signal.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Party {
+    member: bool,
+    joining: bool,
+    can_join: bool,
+}
+
+impl Party {
+    fn changes(self, prior: Self) -> Props {
+        let mut fields = Props::new();
+        for (name, old, new) in [
+            ("Multiparty", prior.member, self.member),
+            (JOINING, prior.joining, self.joining),
+            (CAN_JOIN, prior.can_join, self.can_join),
+        ] {
+            if old != new {
+                fields.insert(name.into(), value(new));
+            }
+        }
+        fields
+    }
 }
 
 #[derive(Default)]
 struct CallList {
     owner: Option<Binding>,
     ids: BTreeMap<Id, CallSignals>,
+    local_ends: BTreeMap<Id, Attribution>,
 }
 
 #[derive(Default)]
@@ -435,6 +530,7 @@ impl PublishedCalls {
         let current = current.filter(|b| b.slot == slot && b.generation != 0);
         let prior = list.owner;
         if prior != current {
+            list.local_ends.clear();
             list.ids.clear();
             list.owner = current;
         }
@@ -456,6 +552,7 @@ impl PublishedCalls {
                 messages.extend(call_signal(current, retired, true, call_path(*id)));
             }
         }
+        list.local_ends.retain(|id, _| next.contains_key(id));
         list.ids = next;
         messages
     }
@@ -463,6 +560,125 @@ impl PublishedCalls {
     fn contains(&self, owner: Binding, id: Id) -> bool {
         let list = &self.0[owner.slot as usize];
         list.owner == Some(owner) && list.ids.contains_key(&id)
+    }
+
+    // An attributed or requested local end also means the call was known.
+    fn announced(&self, owner: Binding, id: Id) -> bool {
+        let list = &self.0[owner.slot as usize];
+        list.owner == Some(owner)
+            && (list.ids.get(&id).is_some_and(|flags| flags.added)
+                || list.local_ends.contains_key(&id))
+    }
+
+    // Withdraw a prior answer before publishing a different peer, even if
+    // both the old and new arrangements permit Call.Accept on this path.
+    fn revoke_waiting(
+        &mut self,
+        current: Option<Binding>,
+        live: impl Fn(Id) -> Option<(u64, WaitingOffer)>,
+    ) -> Vec<Message> {
+        let Some(owner) = current else { return vec![] };
+        let list = &mut self.0[owner.slot as usize];
+        if list.owner != Some(owner) {
+            return vec![];
+        }
+        list.ids
+            .iter_mut()
+            .filter_map(|(&id, flags)| {
+                if flags.waiting.is_none() || flags.waiting == live(id) {
+                    return None;
+                }
+                flags.waiting = None;
+                Some(changed(
+                    &call_path(id),
+                    CALL,
+                    properties! {CAN_ACCEPT_WAITING=>false},
+                ))
+            })
+            .collect()
+    }
+
+    fn offer_waiting(
+        &mut self,
+        owner: Binding,
+        id: Id,
+        offer: (u64, WaitingOffer),
+    ) -> Option<Message> {
+        let list = &mut self.0[owner.slot as usize];
+        if list.owner != Some(owner) {
+            return None;
+        }
+        let flags = list.ids.get_mut(&id)?;
+        if flags.waiting.is_some() {
+            return None;
+        }
+        flags.waiting = Some(offer);
+        Some(changed(
+            &call_path(id),
+            CALL,
+            properties! {CAN_ACCEPT_WAITING=>true},
+        ))
+    }
+
+    fn party(&mut self, owner: Binding, id: Id, now: Party) -> Option<Message> {
+        let list = &mut self.0[owner.slot as usize];
+        if list.owner != Some(owner) {
+            return None;
+        }
+        let flags = list.ids.get_mut(&id)?;
+        let fields = now.changes(std::mem::replace(&mut flags.party, now));
+        (!fields.is_empty()).then(|| changed(&call_path(id), CALL, fields))
+    }
+
+    fn peer_hold(&mut self, owner: Binding, id: Id, holds: bool) -> Option<Message> {
+        let list = &mut self.0[owner.slot as usize];
+        if list.owner != Some(owner) {
+            return None;
+        }
+        let flags = list.ids.get_mut(&id)?;
+        (std::mem::replace(&mut flags.peer_hold, holds) != holds)
+            .then(|| changed(&call_path(id), CALL, properties! {HELD_BY_PEER=>holds}))
+    }
+
+    fn sound(&mut self, owner: Binding, id: Id, now: (u32, bool)) -> Option<Message> {
+        let list = &mut self.0[owner.slot as usize];
+        if list.owner != Some(owner) {
+            return None;
+        }
+        let prior = std::mem::replace(&mut list.ids.get_mut(&id)?.sound, now);
+        let mut fields = Props::new();
+        if prior.0 != now.0 {
+            fields.insert(AUDIO_RATE.into(), value(now.0));
+        }
+        if prior.1 != now.1 {
+            fields.insert(HD_VOICE.into(), value(now.1));
+        }
+        (!fields.is_empty()).then(|| changed(&call_path(id), CALL, fields))
+    }
+
+    fn over_wifi(&mut self, owner: Binding, id: Id, wifi: bool) -> Option<Message> {
+        let list = &mut self.0[owner.slot as usize];
+        if list.owner != Some(owner) {
+            return None;
+        }
+        let flags = list.ids.get_mut(&id)?;
+        (std::mem::replace(&mut flags.over_wifi, wifi) != wifi)
+            .then(|| changed(&call_path(id), CALL, properties! {OVER_WIFI=>wifi}))
+    }
+
+    fn wifi_quality(&mut self, owner: Binding, id: Id, word: &'static str) -> Option<Message> {
+        let list = &mut self.0[owner.slot as usize];
+        if list.owner != Some(owner) {
+            return None;
+        }
+        let flags = list.ids.get_mut(&id)?;
+        (std::mem::replace(&mut flags.wifi_quality, word) != word).then(|| {
+            changed(
+                &call_path(id),
+                CALL,
+                properties! {WIFI_QUALITY=>word.to_owned()},
+            )
+        })
     }
 
     fn hold(&mut self, owner: Binding, id: Id, allowed: bool) -> Option<Message> {
@@ -476,6 +692,130 @@ impl PublishedCalls {
             return None;
         }
         hold_changed(&call_path(id), prior, allowed)
+    }
+
+    fn end_target(&self, b: &Backend, cmd: &api::Command) -> Option<(Id, LocalEnd)> {
+        let api::Action::Hangup(id) = cmd.action else {
+            return None;
+        };
+        let o = b.object(id).ok()?;
+        if o.owner != cmd.owner || !self.contains(cmd.owner, id) {
+            return None;
+        }
+        let kind = match o.state {
+            State::Call(CallState::Incoming | CallState::Waiting, _)
+                if o.direction == Direction::Incoming =>
+            {
+                LocalEnd::Decline
+            }
+            State::Call(phase @ (CallState::Active | CallState::Held), _)
+                if b.unresolved().is_none() =>
+            {
+                LocalEnd::Hangup(phase)
+            }
+            _ => return None,
+        };
+        Some((id, kind))
+    }
+
+    fn request_end(&mut self, b: &Backend, owner: Binding, id: Id, serial: u64, kind: LocalEnd) {
+        if !self.contains(owner, id) {
+            return;
+        }
+        if let LocalEnd::Hangup(_) = kind {
+            // A direct CS release has a new ticket. A direct IMS handoff
+            // can already have committed its terminal state. An accepted
+            // group operation still awaiting a roster is neither.
+            let ticket = b.unresolved().is_some_and(|t| {
+                t.owner() == owner
+                    && t.object() == id
+                    && t.action() == a22x_telephony::backend::Action::Hangup
+            });
+            let ended = b.object(id).is_ok_and(|o| {
+                o.owner == owner && o.state == State::Call(CallState::Ended, Reason::Ended)
+            });
+            if !ticket && !ended {
+                return;
+            }
+        }
+        self.0[owner.slot as usize]
+            .local_ends
+            .insert(id, Attribution::Requested(serial, kind));
+    }
+
+    // Only the addressed Hangup and the terminal event in its successful
+    // completion batch can prove a local action. An early write receipt
+    // cannot label a later remote release. Never infer one from reason 4.
+    fn finish_local_ends(&mut self, events: &[Change], replies: &[api::Completion]) {
+        use CallState::{Ended, Incoming, Waiting};
+        for list in &mut self.0 {
+            let Some(owner) = list.owner else { continue };
+            list.local_ends.retain(|&id, state| {
+                let Attribution::Requested(serial, kind) = *state else {
+                    return true;
+                };
+                let mut ended = false;
+                for change in events {
+                    let Change::State {
+                        id: call,
+                        owner: line,
+                        old,
+                        new,
+                    } = *change
+                    else {
+                        continue;
+                    };
+                    if line != owner || call != id {
+                        continue;
+                    }
+                    if ended {
+                        return false;
+                    }
+                    match (kind, old, new) {
+                        (
+                            LocalEnd::Decline,
+                            State::Call(Incoming | Waiting, _),
+                            State::Call(Incoming | Waiting, _),
+                        ) => (),
+                        (
+                            LocalEnd::Decline,
+                            State::Call(Incoming | Waiting, _),
+                            State::Call(Ended, Reason::Ended),
+                        ) => ended = true,
+                        (
+                            LocalEnd::Hangup(phase),
+                            State::Call(prior, _),
+                            State::Call(Ended, Reason::Ended),
+                        ) if phase == prior => ended = true,
+                        _ => return false,
+                    }
+                }
+                let mut exact = replies
+                    .iter()
+                    .filter(|r| r.serial == serial && r.owner == owner);
+                let Some(reply) = exact.next() else {
+                    return !ended;
+                };
+                if !ended
+                    || exact.next().is_some()
+                    || !matches!(reply.result, Ok(api::Response::Empty))
+                {
+                    return false;
+                }
+                *state = Attribution::Confirmed(kind);
+                true
+            });
+        }
+    }
+
+    fn local_end(&self, owner: Binding, id: Id) -> Option<LocalEnd> {
+        if !self.contains(owner, id) {
+            return None;
+        }
+        match self.0[owner.slot as usize].local_ends.get(&id)? {
+            Attribution::Confirmed(kind) => Some(*kind),
+            Attribution::Requested(..) => None,
+        }
     }
 
     // A confirmed CS release may retire a previously exported object in
@@ -515,9 +855,19 @@ impl PublishedCalls {
         old: (CallState, Reason),
         new: (CallState, Reason),
     ) -> [Option<Message>; 3] {
-        let fields = call_delta(old, new);
+        let mut fields = call_delta(old, new);
         if fields.is_empty() || !self.contains(owner, id) {
             return [None, None, None];
+        }
+        if new == (CallState::Ended, Reason::Ended) {
+            let flag = match self.local_end(owner, id) {
+                Some(LocalEnd::Decline) => Some(LOCAL_DECLINE),
+                Some(LocalEnd::Hangup(phase)) if phase == old.0 => Some(LOCAL_HANGUP),
+                _ => None,
+            };
+            if let Some(flag) = flag {
+                fields.insert(flag.into(), value(true));
+            }
         }
         let path = call_path(id);
         let clear = if new.0 == CallState::Ended {
@@ -583,7 +933,8 @@ fn terminal_reason(
 }
 
 // A queued announcement can outlive a short incoming call. Its terminal
-// object stays visible for StateChanged, GetAll and DeleteCall.
+// object stays visible for StateChanged, GetAll and DeleteCall. Only a call
+// which the backend holds as never presented is announced after its end.
 fn call_added(
     backend: &Backend,
     voice: &a22x_voice_service::Service,
@@ -594,7 +945,9 @@ fn call_added(
     let State::Call(phase, _) = o.state else {
         return None;
     };
-    if phase == CallState::Ended || !voice.visible(backend, o.owner, id) {
+    if (phase == CallState::Ended && backend.missed(id).is_none())
+        || !voice.visible(backend, o.owner, id)
+    {
         return None;
     }
     call_signal(current, o.owner, false, child(id, o.state))
@@ -628,6 +981,32 @@ impl Manager<'_> {
         Ok(())
     }
 
+    /// A call may ring and end within one turn. Its CallAdded has not been
+    /// sent, so nobody could answer or refuse it. Keep it as a missed call,
+    /// unless this batch holds an answer or the end has another known cause.
+    fn keep_unseen_ends(&mut self, events: &[Change]) {
+        for &id in &self.work.announce {
+            let Ok(o) = self.backend.object(id) else {
+                continue;
+            };
+            let answered = events.iter().any(|e| {
+                matches!(e, Change::State {
+                    id: call,
+                    new: State::Call(CallState::Active | CallState::Held, _),
+                    ..
+                } if *call == id)
+            });
+            let refused = self
+                .work
+                .voice
+                .view(&self.backend, o.owner, id)
+                .is_ok_and(|v| v.reason == Reason::Declined);
+            if !answered && !refused && !self.calls.announced(o.owner, id) {
+                self.backend.end_unseen(id);
+            }
+        }
+    }
+
     fn inbox_current(&self, owner: Binding) -> bool {
         self.work
             .incoming
@@ -655,14 +1034,29 @@ impl Manager<'_> {
             .collect()
     }
 
-    fn voice_props(&self, slot: Slot, key: Option<&str>) -> Option<Props> {
+    pub(super) fn voice_props(&self, slot: Slot, key: Option<&str>) -> Option<Props> {
         self.work.voice_ready.then(|| {
-            voice_fields(
-                self.work.voice.call_management(self.work.cs_multi),
-                key,
-                || self.paths(slot, Service::Voice),
-            )
+            let management = self.work.voice.call_management(self.work.cs_multi);
+            let mut fields = voice_fields(management, key, || self.paths(slot, Service::Voice));
+            if management {
+                fields.insert(CAN_ADD.into(), value(self.add_permission(slot)));
+            }
+            fields
         })
+    }
+
+    fn party(&self, id: Id, phase: CallState) -> Party {
+        let voice = &self.work.voice;
+        Party {
+            member: voice.conference_member(id),
+            joining: voice.joining(id),
+            can_join: phase == CallState::Held && self.work.join_available(&self.backend, id),
+        }
+    }
+
+    fn add_permission(&self, slot: Slot) -> bool {
+        self.work
+            .add_available(&self.backend, self.backend.line(slot).owner)
     }
 
     fn messaging_props(&self, slot: Slot, key: Option<&str>) -> Props {
@@ -703,12 +1097,17 @@ impl Manager<'_> {
         )
     }
 
-    fn radio_fields(&self, slot: Slot, radio: Radio, state: i32) -> RadioFields {
+    pub(super) fn radio_fields(&self, slot: Slot, radio: Radio, state: i32) -> RadioFields {
         let mut fields = RadioFields::base(radio, state);
         #[cfg(all(feature = "service", not(feature = "guest")))]
         if slot == Slot::Two {
             fields.network = self.facility.network(radio, state);
             fields.mask = self.facility.mask(radio);
+        }
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        if let Some(shown) = self.sim_lock_shown(slot, radio) {
+            fields.mask = u32::from(shown.enabled == Some(true));
+            fields.tries = [shown.pin, shown.puk];
         }
         // Same enabled-state rule as per_sim::overlay.
         if slot == Slot::Two
@@ -719,10 +1118,15 @@ impl Manager<'_> {
         {
             fields.network.state = 6;
         }
+        if self.work.modem_silent() {
+            // As in `stopped`: with both, the desktop says that it has stopped.
+            fields.network.state = -1; // MM_MODEM_STATE_FAILED
+            fields.failed = 1; // MM_MODEM_STATE_FAILED_REASON_UNKNOWN
+        }
         fields
     }
 
-    fn announce_radio(&mut self) -> Result<()> {
+    pub(super) fn announce_radio(&mut self) -> Result<()> {
         for slot in Slot::ALL {
             let current = self.radios[slot as usize].map(|radio| {
                 let owner = self.backend.line(slot).owner;
@@ -763,14 +1167,22 @@ impl Manager<'_> {
         if slot == Slot::One {
             self.mms_project(&mut out);
         }
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        if let Some(fields) = out.get_mut(MODEM) {
+            // Of this very card only; another one starts without a number.
+            let owner = self.backend.line(slot).owner;
+            fields.insert("OwnNumbers".into(), value(self.books.own_numbers(owner)));
+        }
         #[cfg(not(feature = "guest"))]
-        if let (Some(modes), Some(fields)) = (&self.modes, out.get_mut(MODEM)) {
-            fields.insert("CurrentModes".into(), value(modes.values()[slot as usize]));
-            if radio.status.unlocked() {
-                if let Ok(view) = a22x_radio_core::modes::Modes::new(self.backend.line(slot).owner)
-                {
-                    fields.insert("SupportedModes".into(), value(view.supported()));
-                }
+        if let (Some(modes), Some(fields)) = (self.shown_modes(), out.get_mut(MODEM)) {
+            fields.insert("CurrentModes".into(), value(modes[slot as usize]));
+            // Both SIMs take each of the four choices, 5G only while they
+            // carry the data.
+            if radio.status.unlocked() && self.backend.line(slot).owner.generation != 0 {
+                fields.insert(
+                    "SupportedModes".into(),
+                    value(crate::modes::SUPPORTED.to_vec()),
+                );
             }
         }
         if self.work.enabled() && radio.status.unlocked() {
@@ -825,15 +1237,124 @@ impl Manager<'_> {
             .collect()
     }
 
+    fn waiting_permission(&self, object: &Object) -> Option<(u64, WaitingOffer)> {
+        let owner = object.owner;
+        if !matches!(object.state, State::Call(CallState::Waiting, _))
+            || self.authority_binding(owner.slot) != Some(owner)
+        {
+            return None;
+        }
+        let epoch = self.authority_child_epoch(object)?;
+        let offer = self.work.waiting_offer(&self.backend, owner, object.id)?;
+        if let Some((peer, _)) = offer.peer {
+            let other = self.backend.object(peer).ok()?;
+            if other.owner != owner || self.authority_child_epoch(other) != Some(epoch) {
+                return None;
+            }
+        }
+        Some((epoch, offer))
+    }
+
+    /// The codec and the HD mark of one call.
+    fn call_sound(&self, id: Id) -> (u32, bool) {
+        let voice = &self.work.voice;
+        let sending = self.work.audio.as_ref().is_some_and(|a| a.talking(id));
+        (
+            voice.audio_rate(&self.backend, id).map_or(0, u32::from),
+            voice.hd(&self.backend, id, sending),
+        )
+    }
+
+    /// All calls of a line use the one registration which it has.
+    pub(super) fn over_wifi(&self, object: &Object) -> bool {
+        #[cfg(all(feature = "swu", not(feature = "guest")))]
+        if !matches!(object.state, State::Call(CallState::Ended, _)) {
+            return self.wifi_over(object.owner.slot).call;
+        }
+        let _ = object;
+        false
+    }
+
+    fn wifi_quality(&self, _object: &Object) -> &'static str {
+        #[cfg(all(feature = "swu", not(feature = "guest")))]
+        if self.over_wifi(_object) {
+            let meter = &self.wifi_meters[_object.owner.slot as usize];
+            return meter.word().map_or("", |q| q.word());
+        }
+        ""
+    }
+
     pub(super) fn object_view(&self, object: &Object) -> Interfaces {
         let (interface, mut fields) = mm_child(object);
         if let State::Call(phase, _) = object.state {
             terminal_reason(&self.backend, &self.work.voice, object, &mut fields);
             fields.insert(
+                CAN_ACCEPT_WAITING.into(),
+                value(self.waiting_permission(object).is_some()),
+            );
+            fields.insert(
+                YIELDED.into(),
+                value(phase == CallState::Ended && self.work.yielded.contains(&object.id)),
+            );
+            fields.insert(
+                CONFERENCE.into(),
+                value(self.work.conferences.contains(&object.id)),
+            );
+            let party = self.party(object.id, phase);
+            for (name, set) in [
+                ("Multiparty", party.member),
+                (JOINING, party.joining),
+                (CAN_JOIN, party.can_join),
+            ] {
+                fields.insert(name.into(), value(set));
+            }
+            fields.insert(
+                HELD_BY_PEER.into(),
+                value(self.work.voice.held_by_peer(&self.backend, object.id)),
+            );
+            let (rate, hd) = self.call_sound(object.id);
+            fields.insert(AUDIO_RATE.into(), value(rate));
+            fields.insert(HD_VOICE.into(), value(hd));
+            fields.insert(OVER_WIFI.into(), value(self.over_wifi(object)));
+            fields.insert(
+                WIFI_QUALITY.into(),
+                value(self.wifi_quality(object).to_owned()),
+            );
+            fields.insert(
                 CAN_HOLD.into(),
                 value(hold_value(phase, || {
                     self.work.hold_available(&self.backend, object.id)
                 })),
+            );
+            let local = if phase == CallState::Ended
+                && fields
+                    .get("StateReason")
+                    .is_some_and(|v| v.0.as_i64() == Some(Reason::Ended as i64))
+            {
+                self.calls.local_end(object.owner, object.id)
+            } else {
+                None
+            };
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            fields.insert(
+                FORWARDED.into(),
+                value(self.line_services.forwarded(object.id)),
+            );
+            fields.insert(
+                LOCAL_DECLINE.into(),
+                value(local == Some(LocalEnd::Decline)),
+            );
+            fields.insert(
+                LOCAL_HANGUP.into(),
+                value(matches!(local, Some(LocalEnd::Hangup(_)))),
+            );
+            fields.insert(
+                MISSED.into(),
+                value(self.backend.missed(object.id) == Some(true)),
+            );
+            fields.insert(
+                BLOCKED.into(),
+                value(self.backend.missed(object.id) == Some(false)),
             );
         }
         if let State::Sms(initial) = object.state {
@@ -844,7 +1365,10 @@ impl Manager<'_> {
                 .filter(|rx| rx.inbox.owns(object.id))
                 .map(|rx| sms_publication::Stored {
                     timestamp: rx.inbox.timestamp(object.id),
-                    data: rx.inbox.data(object.id),
+                    data: rx
+                        .inbox
+                        .data(object.id)
+                        .or_else(|| rx.inbox.binary(object.id)),
                 });
             let actual = self
                 .work
@@ -857,12 +1381,13 @@ impl Manager<'_> {
     }
     fn sync_calls(&mut self, slot: Slot, events: &[Change]) -> Result<bool> {
         let current = self
-            .projected_binding(slot)
+            .call_binding(slot)
             .filter(|_| self.work.voice_ready && self.work.enabled());
-        for message in self.calls.before_removal(current, &self.backend, events) {
-            self.send(message)?;
-        }
         let mut calls = std::mem::take(&mut self.calls);
+        let revoked = calls.revoke_waiting(current, |id| {
+            self.waiting_permission(self.backend.object(id).ok()?)
+        });
+        let retiring = calls.before_removal(current, &self.backend, events);
         let messages = calls.sync(
             slot,
             current,
@@ -875,7 +1400,7 @@ impl Manager<'_> {
         );
         self.calls = calls;
         let changed = !messages.is_empty();
-        for message in messages {
+        for message in revoked.into_iter().chain(retiring).chain(messages) {
             self.send(message)?;
         }
         Ok(changed)
@@ -919,6 +1444,7 @@ impl Manager<'_> {
         self.announce_data()?;
         self.announce_mms()?;
         self.announce_radio()?;
+        self.pause_call_rules();
         self.work.audio_sync(&self.backend).map_err(|_| "audio")?;
         if let Some(controller) = &self.work.audio {
             let p = controller.properties();
@@ -926,8 +1452,21 @@ impl Manager<'_> {
                 self.send(changed(ROOT, AUDIO, audio_delta(self.mixer, p)))?;
                 self.mixer = p;
             }
+            let rows = headset_rows(controller);
+            if rows != self.headsets {
+                let fields = properties! {HEADSETS=>rows.clone()};
+                self.send(changed(ROOT, AUDIO, fields))?;
+                self.headsets = rows;
+            }
         }
+        self.work.settle_lines(&mut self.backend);
+        #[cfg(not(feature = "service"))]
+        self.work.fixture_flush().map_err(|_| "fixture")?;
+        self.work.record_missed(&mut self.backend);
         let events: Vec<_> = self.backend.drain().collect();
+        self.calls.finish_local_ends(&events, &self.work.completed);
+        self.keep_unseen_ends(&events);
+        self.watch_emergency(&events);
         let mut authority = std::mem::take(&mut self.work.authority_changed);
         authority |= self.rights_changed();
         let mut replaced = [false; 2];
@@ -986,6 +1525,12 @@ impl Manager<'_> {
                     new: State::Call(new, reason),
                     owner,
                 } => {
+                    self.outgoing_step(owner, id, new, reason);
+                    // The cause goes first, so that a client which acts on
+                    // the end already knows it.
+                    if new == CallState::Ended && self.work.yielded.contains(&id) {
+                        self.send(changed(&call_path(id), CALL, properties! {YIELDED=>true}))?;
+                    }
                     for message in self
                         .calls
                         .transition(owner, id, (old, prior), (new, reason))
@@ -1013,12 +1558,72 @@ impl Manager<'_> {
                 if !self.calls.contains(object.owner, object.id) {
                     continue;
                 }
+                if let Some(offer) = self.waiting_permission(object) {
+                    if let Some(message) = self.calls.offer_waiting(object.owner, object.id, offer)
+                    {
+                        self.send(message)?;
+                    }
+                }
                 let allowed =
                     hold_value(phase, || self.work.hold_available(&self.backend, object.id));
                 if let Some(message) = self.calls.hold(object.owner, object.id, allowed) {
                     self.send(message)?;
                 }
             }
+        }
+        if self.work.voice.call_management(self.work.cs_multi) {
+            for slot in Slot::ALL {
+                let allowed = self.add_permission(slot);
+                let i = slot as usize;
+                if std::mem::replace(&mut self.can_add[i], allowed) != allowed
+                    && self.published_radio(slot).is_some()
+                {
+                    self.send(changed(&modem(slot), VOICE, properties! {CAN_ADD=>allowed}))?;
+                }
+            }
+        }
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        let mut held = Vec::new();
+        for object in self.backend.objects() {
+            if !matches!(object.state, State::Call(..)) {
+                continue;
+            }
+            let holds = self.work.voice.held_by_peer(&self.backend, object.id);
+            if let Some(message) = self.calls.peer_hold(object.owner, object.id, holds) {
+                self.send(message)?;
+                #[cfg(all(feature = "service", not(feature = "guest")))]
+                held.push((object.owner, holds));
+            }
+            let wifi = self.over_wifi(object);
+            if let Some(message) = self.calls.over_wifi(object.owner, object.id, wifi) {
+                self.send(message)?;
+            }
+            let word = self.wifi_quality(object);
+            if let Some(message) = self.calls.wifi_quality(object.owner, object.id, word) {
+                self.send(message)?;
+            }
+            let sound = self.call_sound(object.id);
+            if let Some(message) = self.calls.sound(object.owner, object.id, sound) {
+                self.send(message)?;
+            }
+            let State::Call(phase, _) = object.state else {
+                continue;
+            };
+            let party = self.party(object.id, phase);
+            if let Some(message) = self.calls.party(object.owner, object.id, party) {
+                self.send(message)?;
+            }
+        }
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        for (owner, holds) in held {
+            self.line_event(
+                owner,
+                if holds {
+                    "held-by-peer"
+                } else {
+                    "resumed-by-peer"
+                },
+            );
         }
         for id in std::mem::take(&mut self.work.announce) {
             if let Some(message) = self.calls.announce(&self.backend, &self.work.voice, id) {
@@ -1065,23 +1670,65 @@ impl Manager<'_> {
                 self.send(message)?;
             }
         }
+        let readers_ready = line_readers_ready(
+            &mut self.line_readers_waiting,
+            self.policy
+                .is_some_and(crate::admission::Admission::waiting_for_pair),
+        );
         if let Some(message) = authority_signal(
             parent_will_notify,
-            grant_changed,
+            grant_changed || readers_ready,
             authority,
             self.authority.generations(),
         ) {
             self.send(message)?;
         }
+        // A discard-only MWI can be the sole change, with no SMS object.
+        // A replaced parent announces the final view from update() instead.
+        #[cfg(not(feature = "guest"))]
+        self.publish_mailboxes()?;
+        if !parent_will_notify {
+            self.publish_voicemail()?;
+            self.publish_registration()?;
+        }
         for completion in std::mem::take(&mut self.work.completed) {
+            self.outgoing_answer(&completion);
             // A setup failure before admission already returned its error.
             let Some(pending) = self.pending.remove(&completion.serial) else {
                 continue;
             };
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            if completion.result.is_err() {
+                if let Some((owner, event)) = pending.hold_refused() {
+                    self.line_event(owner, event);
+                }
+            }
             let response = self.finish_reply(pending, completion)?;
             self.send(response)?;
         }
         Ok(())
+    }
+
+    /// Whether this client may send this very command now. Nothing is done.
+    pub(super) fn may_start(&self, m: &Message) -> bool {
+        let command = m.path().zip(m.interface()).zip(m.member());
+        let command = command.and_then(|((path, interface), member)| {
+            crate::api::decode_with_generation(
+                &self.backend,
+                &path,
+                &interface,
+                &member,
+                m,
+                #[cfg(not(feature = "service"))]
+                self.work.voice_fixture.is_some(),
+                |owner, epoch| self.authority_matches(owner, epoch),
+            )
+            .ok()
+        });
+        command.is_some_and(|command| {
+            self.admit_dispatch(m)
+                .is_ok_and(|approval| approval.verify(self, &command).is_ok())
+        })
     }
 
     pub(super) fn dispatch(
@@ -1109,12 +1756,6 @@ impl Manager<'_> {
         #[cfg(all(feature = "service", not(feature = "guest")))]
         if (&*interface, &*member) == (MODEM, "Enable") {
             return self.radio_enable(m);
-        }
-        #[cfg(all(feature = "service", not(feature = "guest")))]
-        if (&*interface, &*member) == (MODEM, "SetCurrentModes") {
-            self.set_networks(m)?;
-            let owner = self.backend.line(Slot::One).owner;
-            return Ok((owner, Admission::Done(api::Response::Empty)));
         }
         #[cfg(not(feature = "service"))]
         if (&*interface, &*member) == (MODEM, "Enable") {
@@ -1162,10 +1803,56 @@ impl Manager<'_> {
                 .map_err(|e| failure(e.mm()))?;
             let (slot, op) = crate::bearers::decode(&path, &interface, &member, m)
                 .map_err(|e| failure(e.mm()))?;
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            if matches!(
+                op,
+                a22x_data_service::bearer::Request::SimpleConnect(_)
+                    | a22x_data_service::bearer::Request::BearerConnect
+            ) {
+                let data = self.data.as_ref();
+                let call = self
+                    .backend
+                    .objects()
+                    .find(|o| {
+                        matches!(o.state, a22x_telephony::backend::State::Call(s, _)
+                            if !matches!(s, a22x_telephony::backend::CallState::Draft
+                                | a22x_telephony::backend::CallState::Ended))
+                    })
+                    .map(|o| o.owner.slot);
+                if let Some(reason) = super::connect_wait::connect_refusal(
+                    slot,
+                    data.and_then(crate::data::Controller::data_sim),
+                    // A choice not yet read may be this SIM: no refusal.
+                    data.and_then(crate::data::Controller::moving_to)
+                        .or_else(|| {
+                            data.is_some_and(crate::data::Controller::choice_unsettled)
+                                .then_some(slot)
+                        }),
+                    call,
+                ) {
+                    #[cfg(not(test))]
+                    eprintln!(
+                        "a22x-modemd: data {member} SIM{} refused: {reason}",
+                        slot.number()
+                    );
+                    if let Some(data) = self.data.as_mut() {
+                        data.connect_refused(slot);
+                    }
+                    return Err(crate::bus::not_for_data(&reason));
+                }
+            }
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            let connect = matches!(
+                op,
+                a22x_data_service::bearer::Request::SimpleConnect(_)
+                    | a22x_data_service::bearer::Request::BearerConnect
+            );
             let owner = self.backend.line(slot).owner;
             let sender = m.sender().ok_or_else(invalid)?;
             let data = self.data.as_mut().ok_or_else(|| failure("Unsupported"))?;
             // Name the stage of every refused data request once per call.
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            let (carrier, chosen) = (data.carrier(), data.data_sim());
             let refused = |stage: &str, e: a22x_telephony::Error| {
                 #[cfg(not(test))]
                 eprintln!(
@@ -1174,14 +1861,34 @@ impl Manager<'_> {
                 );
                 #[cfg(test)]
                 let _ = stage;
-                failure(e.mm())
+                #[cfg(all(feature = "service", not(feature = "guest")))]
+                if let Some(reason) = connect
+                    .then(|| super::connect_wait::prepare_refusal(slot, e, carrier, chosen))
+                    .flatten()
+                {
+                    return (crate::bus::not_for_data(&reason), true);
+                }
+                (failure(e.mm()), false)
             };
-            data.refresh(&mut self.work, self.radios)
-                .map_err(|e| refused("refresh", e))?;
-            let serial = data
-                .prepare(&mut self.work, owner, op, &sender)
-                .map_err(|e| refused("prepare", e))?;
-            return Ok((owner, Admission::Await(serial)));
+            let admitted = match data.refresh(&mut self.work, self.radios) {
+                Ok(()) => data
+                    .prepare(&mut self.work, owner, op, &sender)
+                    .map_err(|e| refused("prepare", e)),
+                Err(e) => Err(refused("refresh", e)),
+            };
+            return match admitted {
+                Ok(serial) => Ok((owner, Admission::Await(serial))),
+                Err((error, latched)) => {
+                    if latched {
+                        data.connect_refused(slot);
+                    }
+                    #[cfg(all(feature = "service", not(feature = "guest")))]
+                    if connect && !latched {
+                        data.connect_failed(slot);
+                    }
+                    Err(error)
+                }
+            };
         }
         let command = crate::api::decode_with_generation(
             &self.backend,
@@ -1198,11 +1905,16 @@ impl Manager<'_> {
         self.check_request(&command, wrapped)
             .map_err(|e| failure(e.mm()))?;
         let owner = command.owner;
+        let target = self.calls.end_target(&self.backend, &command);
         let cs = self.radios[owner.slot as usize].is_some_and(|r| r.circuit);
         let result = self
             .work
             .perform(&mut self.backend, command, wrapped, cs)
             .map_err(|e| failure(e.mm()))?;
+        if let (Some((id, kind)), Admission::Await(serial)) = (target, &result) {
+            self.calls
+                .request_end(&self.backend, owner, id, *serial, kind);
+        }
         Ok((owner, result))
     }
 }
@@ -1234,6 +1946,35 @@ mod announcement_tests {
         assert_eq!(actual, iface);
         assert!(invalid.is_empty());
         fields
+    }
+
+    #[test]
+    fn early_line_readers_are_woken_once_per_startup() {
+        for initial in [false, true] {
+            for owners in [[0, 0], [1, 0], [0, 2], [1, 2]] {
+                for parent in [false, true] {
+                    let mut waiting = initial;
+                    for (now, edge) in [
+                        (initial, false),
+                        (false, initial),
+                        (false, false),
+                        (true, false),
+                        (true, false),
+                        (false, true),
+                        (false, false),
+                    ] {
+                        let ready = line_readers_ready(&mut waiting, now);
+                        assert_eq!(ready, edge);
+                        let message = authority_signal(parent, ready, false, owners);
+                        assert_eq!(message.is_some(), edge && !parent);
+                        if let Some(message) = message {
+                            assert_eq!(message.member().as_deref(), Some("Changed"));
+                            assert_eq!(message.iter_init().arg_type(), dbus::arg::ArgType::Invalid);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -30,7 +30,8 @@ pub(super) fn project(
     stored: Option<Stored<'_>>,
 ) {
     fields.insert("State".into(), value(state.mm()));
-    if direction != Direction::Outgoing || state != SmsState::Sent {
+    let report = fields.get("PduType").and_then(|v| v.0.as_u64()) == Some(3);
+    if !report && (direction != Direction::Outgoing || state != SmsState::Sent) {
         fields.insert("MessageReference".into(), value(0u32));
     }
     if let Some(row) = stored.filter(|_| direction == Direction::Incoming) {
@@ -49,6 +50,8 @@ struct Entry {
     path: ObjectPath,
     state: SmsState,
     reference: Option<u8>,
+    /// DeliveryState last announced; None while no report matched.
+    delivery: Option<u8>,
 }
 
 #[derive(Default)]
@@ -145,6 +148,7 @@ impl Published {
                         path: object.clone(),
                         state: initial,
                         reference: None,
+                        delivery: None,
                     },
                 );
                 signal(&path, MESSAGING, "Added").append2(object, incoming)
@@ -213,6 +217,17 @@ impl Published {
         let State::Sms(native) = object.state else {
             return None;
         };
+        // A matched status report changes only DeliveryState, never State.
+        if native == SmsState::Sent
+            && state == SmsState::Sent
+            && entry.state == SmsState::Sent
+            && object.delivery_status != entry.delivery
+        {
+            entry.delivery = object.delivery_status;
+            let status = entry.delivery?;
+            let fields = Props::from([("DeliveryState".into(), value(u32::from(status)))]);
+            return Some(changed(&entry.path, SMS, fields));
+        }
         // A queued follower can be Sending or already refused while the
         // native object is still a draft. Other callbacks must agree with
         // the actual object. An uncertain ticket may be reconciled later.

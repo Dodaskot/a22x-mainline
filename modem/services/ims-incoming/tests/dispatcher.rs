@@ -8,7 +8,7 @@ mod support;
 
 use a22x_ims_dispatch::{
     adapters::{sip, worker::wire::Control},
-    client::{EventKind, LegState, Loss, Slot, Voice},
+    client::{Event, EventKind, LegState, Loss, MediaFlow, Slot, Voice},
     cp, mt, ussi, Binding, Error, Feedback, Input, Outcome, Output, Ports, Source, Transmission,
     VoiceReport,
 };
@@ -261,6 +261,7 @@ fn compare(slot: Slot, line: &str) {
     let mut work: VecDeque<_> = start(&mut t, false).into();
     let (mut clock, mut terminal, mut hidden) = (None, false, false);
     let (mut jobs, mut receipts) = (0, 0);
+    let mut sound = Vec::new();
     for _ in 0..160 {
         let Some(output) = work.pop_front() else {
             if terminal {
@@ -269,6 +270,11 @@ fn compare(slot: Slot, line: &str) {
                     "{name}"
                 );
                 assert_eq!(jobs, receipts, "{name}");
+                // Whatever the channel did, its end is told.
+                assert!(
+                    matches!(sound.last(), None | Some(MediaFlow::Stopped)),
+                    "{name}"
+                );
                 assert_eq!(
                     hidden,
                     matches!(
@@ -372,6 +378,14 @@ fn compare(slot: Slot, line: &str) {
                 terminal = true;
                 assert_eq!((binding, actual), (owner, version), "{name}");
             }
+            Output::Publish(Event {
+                binding,
+                serial: None,
+                kind: EventKind::Media(flow),
+            }) => {
+                assert_eq!(binding, owner);
+                sound.push(flow);
+            }
             Output::Declined(f) => panic!("unexpected refusal in {name} {f:?}"),
             _ => panic!("unexpected output in {name}"),
         }
@@ -467,7 +481,7 @@ fn invalid_context_and_entropy_fail_closed_without_another_draw() {
         Error::TooMany,
     );
     check(Context { sdp_ver: 0, ..ctx }, Error::InvalidArgs);
-    for me in ["", "not-v6", "::", "::1", "ff02::1", "::ffff:192.0.2.1"] {
+    for me in ["", "not-v6", "::", "::1", "ff02::1", "::ffff:0.0.0.0"] {
         let mut bad = ctx;
         bad.registration.me = me;
         check(bad, Error::InvalidArgs);

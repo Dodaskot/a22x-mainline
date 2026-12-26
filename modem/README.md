@@ -2,26 +2,28 @@
 
 Українською: [README.uk.md](README.uk.md).
 
-This directory holds the userspace of the modem driver that gives the Galaxy A22 5G mobile data,
-VoLTE calls, SMS and dual-SIM standby on mainline Linux without Android. It is the code of the BOOT
-image **`dw`** (19.12.2026), verified on the phone as described below.
+This directory holds the modem driver that gives the Galaxy A22 5G mobile data, VoLTE calls, calls over Wi-Fi, SMS and
+two SIM cards in standby on mainline Linux without Android. It is the source of the BOOT image
+**[v149](../releases/v149/README.md)** (26.12.2026).
 
-| Part | Here | State |
-|---|---|---|
-| Kernel module `a22x_ccci_runtime_probe` (+4 start helpers) | not here | **private until work package W12**: the source still carries a few values recorded from one phone. Its behaviour is described below. |
-| Services (Rust): `a22x-modemd`, IMS/VoLTE, call audio, SIM, SMS, notifications | [`services/`](services/) | public, source of `dw` |
-| BOOT runtime (Rust): selection, admission checks, unit set, shared state, packer | [`runtime/`](runtime/) | public, source of `dw` |
-| Build | [`build/`](build/) | `build-musl.sh` (all programs), `pack-boot.sh` (needs the private inputs) |
+| Part | Here |
+|---|---|
+| Kernel module `a22x_modem.ko` | [`kernel/`](kernel/) |
+| Services (Rust): `a22x-modemd`, IMS/VoLTE, call audio, SIM, SMS, notifications | [`services/`](services/) |
+| BOOT runtime (Rust): selection, admission checks, unit set, shared state, packer | [`runtime/`](runtime/) |
+| Build | [`build/`](build/): `build-musl.sh` (all programs), `public_boot.py` (the image) |
+| Licences of other people's parts | [`THIRD-PARTY.md`](THIRD-PARTY.md) |
 
-Kernel: `7.2.0-a22x-camid-r1-e4bt` (branch `a22x-boot-k16609-camid-r1-e4bt` of linux-a22x). Recovery that installs the systems below:
-[Mainline Recovery 1.1.0-beta75](https://github.com/Dodaskot/mainline-recovery/releases/tag/v1.1.0-beta75)
-(installs beside any working A22x BOOT, brings the packages the modem stack needs).
+Kernel: `7.2.0-a22x-camid-r1-e4bt`, tag `a22x-boot-kernel16609` of [linux-a22x](https://github.com/Dodaskot/linux-a22x).
+The easy way to use all this: [Mainline Recovery](https://github.com/Dodaskot/mainline-recovery/releases) installs a
+distribution, this BOOT and the programs it needs from its own screen. **Phosh is recommended**: its calls, SMS and
+settings are made for two SIM cards here.
 
 ## How it works
 
 **One BOOT for every system.** The BOOT ramdisk carries `a22x-runtime.cpio.xz` (checked by SHA-256
 before unpacking). At start it is unpacked to `/run/a22x`, its systemd units go to
-`/run/systemd/system`, the five modem modules to `/run/a22x/lib/a22x-modem/<uname -r>/`. Nothing
+`/run/systemd/system`, the modem module to `/run/a22x/lib/a22x-modem/<uname -r>/`. Nothing
 of the stack is installed into the system's `/etc` or `/usr`; the distribution's own ModemManager
 gets a runtime mask (like `systemctl mask --runtime`) for this boot only. All 18 programs are
 static aarch64 musl binaries, so the stack does not depend on the distribution's libc (W10).
@@ -49,7 +51,7 @@ RIL protocol of the MediaTek modem over the CCCI shared-memory rings exposed by 
 
 **VoLTE.** Own SIP/IMS client (registration with IMS AKA through the SIM's AUTHENTICATE, IPsec to
 the P-CSCF), media through the modem. A call keeps the SIM it was created on; one call at a time
-across both SIMs. Since `dw`: while a call is up and the network refreshes the session, the
+across both SIMs. While a call is up and the network refreshes the session, the
 phone sends one in-dialog OPTIONS every 15 s (RFC 5057) — some networks (Telekom → O2, 19.12.2026)
 drop the dialog after the far end hangs up without sending BYE; the probe makes the network end the
 call (seen: 408, then BYE, call closed ~5 s after the remote hang-up).
@@ -67,44 +69,43 @@ and the system's operator catalogue.
 or calibration partition; they are read only. A permanent refusal (missing package, foreign unit)
 exits with code 78 and is not restarted; transient failures restart with a growing delay (≤60 s).
 
-## Verified (19.12.2026, one BOOT for all, Mainline Recovery installs side by side)
+## Verified on the phone (25.–26.12.2026, Arch Linux ARM with Phosh, two SIM cards of different operators)
 
-| System · shell | Modem | Data | VoLTE | Outgoing | Incoming | SMS | Brought by packages |
-|---|---|---|---|---|---|---|---|
-| Debian 13 · Phosh (dual-SIM build) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ ↓↑ | — |
-| Arch Linux ARM · Phosh 0.59 | ✅ | ✅ | ✅ | ✅ | — | — | NM, polkit, PipeWire, Phosh |
-| Mobian 13 · Phosh | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ ↓↑ | openssh-server |
-| Fedora 45 · Plasma Mobile | ✅ | ✅ IPv4+IPv6 | ✅ | ✅ | ✅ | ✅ ↓↑ | iptables-nft, pipewire-utils, mobile-broadband-provider-info, NetworkManager-wwan |
-| Ubuntu 26.04 · Lomiri | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ ↓↑ | alsa-utils, mobile-broadband-provider-info |
-| Manjaro ARM · Phosh | ✅ | ✅ | ✅ | ✅ | — | ↑ | openssh, alsa-utils |
+| What | Result |
+|---|---|
+| Starts | 15 of 15: both SIM cards on VoLTE after 21–28 s, mobile data works |
+| Outgoing calls in a row, both SIM cards in turn | 20 of 20 with sound |
+| Calls of five minutes, VoLTE and Wi-Fi, each SIM | 4 of 4, sound checked every minute |
+| Hold by either side, VoLTE and Wi-Fi | works |
+| Bluetooth headset, both directions, both SIM cards | 4 of 4 |
+| SMS | both SIM cards, about 3 s |
+| A call wakes the phone from sleep | both SIM cards, screen on after about 1 s |
+| SIM cards changed while running, one card only, no card | registered within 25 s, no restart of the service |
+| PIN and PUK in both slots | work |
+| Without LTE | the call goes over 2G; with Wi-Fi calling it goes over Wi-Fi |
 
-"—": not tested on that system. The Recovery's first start installs the missing programs the stack
-needs (firewall, PipeWire and ALSA tools, operator catalogue, NM modem plugin) and retries them
-until they are in. Systemd 255–262, dbus-daemon and dbus-broker, NetworkManager 1.46–1.58.
-
-Other results of `dw`: `a22x-modemd` uses about 11 % of one core when idle (was ≈54 %); start to
-mobile data ≈30 s, to VoLTE ≈35–40 s.
+Operators used: Telekom, Penny (Telekom) and Lidl Connect (Vodafone) in Germany. Debian 13, Mobian 13, Ubuntu 26.04,
+Fedora 45 and Manjaro ARM worked with an earlier BOOT on 19.12.2026 and were not tried with v149.
 
 ## Known limits
 
-- The same RFC 5057 probe for a single **incoming** call and the renewal of the SIM2 P-CSCF routes
-  (they expire after 3600 s; after that SIM2 cannot re-register or call until the next start)
-  are implemented and tested offline, not yet in a verified BOOT.
-- Mainline Recovery older than 1.1.0-beta75 refuses to start Linux with this kernel
-  (`BOOT_PROFILE_MISMATCH`).
-- The module is still five modules (W06) and still carries recorded values (W12).
-- VoWiFi: not yet.
+- **Emergency calls (112, 911) were tested on a simulated network only, never for real. Do not rely on this phone for them.**
+- While one SIM is in a call, the other cannot make one. A call does not move between VoLTE and Wi-Fi.
+- Operators other than those above were not tried. The access point comes from an open table; VoLTE and Wi-Fi calling use
+  standard settings, and an operator with special ones may refuse them.
+- `a22x-ofono-owner` of v149 was built from an earlier state of `services/` than the one here.
+- Mainline Recovery older than 1.1.0-beta76 replaces this BOOT with v148 in a clean installation.
 
 ## Build
 
 ```sh
 MUSL_INCLUDE=/path/to/musl-1.2.5/include build/build-musl.sh        # 18 static programs
 cargo build --release --manifest-path runtime/boot-r-native/Cargo.toml   # the packer (host)
-PRIVATE=/path/to/private KO=/path/to/a22x_ccci_runtime_probe.ko build/pack-boot.sh NEW PREVIOUS
+A22X_BOOT_PARTS=/path/to/parts python3 build/public_boot.py INPUTS a22x_modem.ko OUT   # its head says what it needs
 ```
 
 Tests: `cargo test --offline --manifest-path <crate>/Cargo.toml` in any crate (the daemon also
-with `--features service`). Known failing tests that predate `dw`: `ims-mo-driver`
+with `--features service`). Known failing tests: `ims-mo-driver`
 `original_persistent_calls_both_lanes` (User-Agent of the legacy Python reference),
 `link-io` `differential_both_connectors_and_bearer_publication`, `admission-bridge`
 `late_owner_guard_and_revalidation_fail_before_the_rename`, `ofono-prepare-native`
@@ -112,8 +113,5 @@ with `--features service`). Known failing tests that predate `dw`: `ims-mo-drive
 
 `services/modem-userspace/` and `runtime/modem-userspace/` keep the legacy Python userspace; the
 parity tests replay it.
-
-The kernel-side parts of the private module that live in the same branches (`nv-store/kernel/`,
-`sim2-nr/`) are left out here until W12; nothing in the build above needs them.
 
 Development: AI-assisted (Claude), see [../docs/PROVENANCE.md](../docs/PROVENANCE.md).

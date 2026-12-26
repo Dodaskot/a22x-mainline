@@ -1,0 +1,18 @@
+[package]
+name = "a22x-line-services"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "GPL-2.0-or-later"
+description = "Call waiting, forwarding and caller id of one mobile line, as confirmed by its network"
+
+[dependencies]
+a22x-telephony = { path = "../native", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

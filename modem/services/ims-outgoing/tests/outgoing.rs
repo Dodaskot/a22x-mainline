@@ -302,15 +302,18 @@ fn normalization_and_route_snapshot_keep_the_correct_binding() {
     }
     let mut routes = source.session.routes.clone();
     let ctx = context(ONE, &source.profile, &routes);
+    assert_eq!((ctx.registration.port, ctx.ps), (4321, 4322));
     let a = calls.outgoing(ctx, &NUMBER[2..], false, &mut seed).unwrap();
-    let ctx = context(TWO, &second.profile, &routes);
+    let mut ctx = context(TWO, &second.profile, &routes);
+    ctx.ps = 5382;
+    assert_eq!(ctx.registration.port, 4321);
     let b = calls.outgoing(ctx, &NUMBER[2..], true, &mut seed).unwrap();
     assert_eq!(&*regions.borrow(), &["US", "CA"]);
     routes.clear();
     assert!(!a.multi && b.multi);
     assert!(Arc::ptr_eq(&a.profile, &source.profile));
     assert!(Arc::ptr_eq(&b.profile, &second.profile));
-    for c in [a, b] {
+    for (c, port) in [(a, 4322), (b, 5382)] {
         assert_eq!(c.normalized.as_deref(), Some(NUMBER));
         let s = c.session;
         assert_eq!(s.routes, source.session.routes);
@@ -318,7 +321,7 @@ fn normalization_and_route_snapshot_keep_the_correct_binding() {
         assert_eq!(s.contact, source.session.contact);
         assert_eq!(s.server, source.session.server);
         assert_eq!((s.me, s.pcscf), (source.session.me, source.session.pcscf));
-        assert_eq!((s.port, s.proxy_port), (4321, 5060));
+        assert_eq!((s.port, s.proxy_port), (port, 5060));
         assert_eq!((s.call_id, s.from_tag, s.sdp_id), (0xab, 0xcd, 7));
         assert_eq!((s.fresh_branch)(), 0x123);
         assert!(s.pani.is_none());
@@ -430,7 +433,7 @@ fn invalid_transport_is_rejected_before_callbacks() {
     let source = config(ONE, false);
     let ctx = context(ONE, &source.profile, &[]);
     let mut calls = Calls::new(Arc::default(), formatting, || 1);
-    for i in 0..5 {
+    for i in 0..6 {
         let mut bad = ctx;
         bad.dialog += i;
         match i {
@@ -438,7 +441,8 @@ fn invalid_transport_is_rejected_before_callbacks() {
             1 => bad.registration.pcscf = "ff02::1",
             2 => bad.registration.me = "192.0.2.1",
             3 => bad.registration.port = 0,
-            _ => bad.registration.proxy_port = 0,
+            4 => bad.registration.proxy_port = 0,
+            _ => bad.ps = 0,
         }
         assert!(matches!(
             calls.outgoing(bad, NUMBER, false, &mut ()),
@@ -563,4 +567,41 @@ fn unknown_invite_receipt_never_reenters_delivery() {
             Err(Error::Stale)
         ));
     }
+}
+
+#[test]
+fn a_second_call_shares_the_dialog_owner_but_never_its_identifiers() {
+    let source = config(ONE, true);
+    let routes = source.session.routes.clone();
+    let mut calls = Calls::new(Arc::new(DialPlan::default()), formatting, || 0x123)
+        .with_access(LiveAccess::default());
+    let mut fill = 0;
+    let mut entropy = |_: Binding, bytes: &mut [u8]| {
+        fill += 1;
+        bytes.fill(fill);
+        Ok(())
+    };
+    let ctx = context(ONE, &source.profile, &routes);
+    // The first call of a group can be an incoming one: no setup before.
+    let a = calls.second(ctx, NUMBER, &mut entropy).unwrap();
+    let first = calls.outgoing(ctx, NUMBER, true, &mut entropy).unwrap();
+    assert!(calls.outgoing(ctx, NUMBER, true, &mut entropy).is_err());
+    let b = calls.second(ctx, NUMBER, &mut entropy).unwrap();
+    for c in [&a, &b] {
+        assert!(c.multi && Arc::ptr_eq(&c.profile, &source.profile));
+        assert_eq!(c.normalized.as_deref(), Some(NUMBER));
+        assert_ne!(c.session.call_id, first.session.call_id);
+        assert!(c.session.pani.is_none());
+    }
+    assert_ne!(a.session.call_id, b.session.call_id);
+    // A replaced card or an older turn is refused.
+    let mut stale = ctx;
+    stale.now_ns = ctx.now_ns.wrapping_sub(1);
+    assert!(calls.second(stale, NUMBER, &mut entropy).is_err() || ctx.now_ns == 0);
+    let mut other = ctx;
+    other.binding.generation += 1;
+    assert_eq!(
+        calls.second(other, NUMBER, &mut entropy).err(),
+        Some(Error::Stale)
+    );
 }

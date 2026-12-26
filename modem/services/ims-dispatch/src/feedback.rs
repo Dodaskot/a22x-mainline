@@ -54,6 +54,7 @@ pub enum VoiceReport {
         state: LegState,
         detail: Option<String>,
     },
+    MultiRefused(String),
     MultiDone,
 }
 impl VoiceReport {
@@ -66,6 +67,7 @@ impl VoiceReport {
             "fallback not-a-full-number" => Self::Fallback(Fallback::NotFullNumber),
             "fallback not-registered" => Self::Fallback(Fallback::NotRegistered),
             "multi done" => Self::MultiDone,
+            _ if line.starts_with("multi refused ") => Self::MultiRefused(line[14..].into()),
             _ if line.starts_with("ended ") => Self::Ended(line[6..].into()),
             _ if line.starts_with("incoming ") => Self::Incoming(Some(line[9..].into())),
             _ if line.starts_with("multi ") => {
@@ -85,6 +87,9 @@ impl VoiceReport {
                     "active" => LegState::Active,
                     "held" => LegState::Held,
                     "waiting" => LegState::Waiting,
+                    "dialing" => LegState::Dialing,
+                    "alerting" => LegState::Alerting,
+                    "joined" => LegState::Joined,
                     "ended" => LegState::Ended,
                     "failed" => LegState::Failed,
                     _ => return Err(Error::Protocol),
@@ -107,6 +112,7 @@ impl VoiceReport {
                 state: *state,
                 detail: detail.as_deref(),
             },
+            Self::MultiRefused(cause) => Report::MultiRefused(cause),
             Self::MultiDone => Report::MultiDone,
         }
     }

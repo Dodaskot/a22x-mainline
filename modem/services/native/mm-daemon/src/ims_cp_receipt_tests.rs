@@ -36,6 +36,44 @@ fn all_cp_headers_use_the_original_lane_sequence_and_verdict_only() {
 }
 
 #[test]
+fn an_option_event_shows_its_number_and_session_only() {
+    for (field, owner, seen) in [
+        (&b"0600"[..], ONE, Some((6, true))),
+        (b"0100", ONE, Some((1, true))),
+        (b"0108", TWO, Some((1, true))),
+        (b"0208", ONE, Some((2, false))),
+        (b"0900112233", ONE, Some((9, true))),
+        (b"010", ONE, None),
+        (b"zz00", ONE, None),
+        (b"", ONE, None),
+    ] {
+        assert_eq!(media_note(field, owner), seen);
+    }
+}
+
+#[test]
+fn packets_and_their_absence_are_told_apart_for_the_own_session() {
+    let live = cfg!(all(feature = "service", not(feature = "guest")));
+    for (owner, port, ours, other) in [(ONE, "ipc0", "00", "08"), (TWO, "ipc1", "08", "00")] {
+        for (event, session, told) in [
+            ("06", ours, Some(true)),
+            ("01", ours, live.then_some(false)),
+            ("02", ours, None),
+            ("06", other, None),
+            ("01", other, None),
+        ] {
+            let raw = format!("41 70 {port} 1605/3 {event}{session}\n");
+            let seen = fixture(owner, raw.as_bytes()).unwrap();
+            assert_eq!(packets(&seen), told, "{raw}");
+            // A missing packet is never the receipt of a command.
+            assert_eq!(for_live_ims(&seen, |_| Some(owner)), told == Some(true));
+        }
+        let receipt = format!("41 70 {port} 8001/2 1605030080\n");
+        assert_eq!(packets(&fixture(owner, receipt.as_bytes()).unwrap()), None);
+    }
+}
+
+#[test]
 fn cp_does_not_consume_or_reclassify_ussd_voice_or_other_slots() {
     let input = b"38 70 ipc0 8001/2 0c08030080\n\
                   39 70 ipc0 8001/2 1606030080\n\
@@ -103,6 +141,16 @@ fn only_a_fresh_device_set_response_can_be_clipped() {
     event.tag = 0;
     event.sec = None;
     assert!(!check(&event));
+}
+
+#[test]
+fn a_refusal_shows_its_code_and_a_success_none() {
+    for (code, seen) in [("0080", None), ("0180", Some(0x8001)), ("1a00", Some(0x1a))] {
+        let row = format!("11 99 ipc0 8001/2 161203{code}\n");
+        let event = fixture(ONE, row.as_bytes()).unwrap();
+        let clip = clip(&event, ONE, Command::Activity, 10).unwrap();
+        assert_eq!(clip.refused(), seen);
+    }
 }
 
 #[test]

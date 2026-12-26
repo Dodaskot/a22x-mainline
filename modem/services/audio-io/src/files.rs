@@ -1,5 +1,5 @@
 //! All filenames are fixed and resolved beneath the supplied directory FD.
-//! A writer owns only its freshly created temporary file before publication.
+//! A fresh temporary file, and the still-open tone it became after verification.
 use super::{Error, Result};
 use a22x_audio_core::{Control, RINGBACK};
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -49,6 +49,13 @@ impl Stamp {
     fn same_file(self, other: Self) -> bool {
         self.dev == other.dev && self.ino == other.ino
     }
+}
+
+/// A held descriptor prevents inode reuse. rename changes ctime, so retain
+/// the stamp obtained from post-commit readback, not the temporary name.
+pub(crate) struct Tone {
+    file: File,
+    stamp: Stamp,
 }
 
 pub(crate) struct Files {
@@ -184,6 +191,7 @@ impl Files {
         let target = self.dir.join(name);
         let before = self.stamp(name)?;
         let body = op.body();
+        let mut tone_fd = None;
         let expected = if let Some(data) = body.as_ref() {
             if data.len() > LIMIT {
                 return Err(Error::Malformed);
@@ -217,10 +225,14 @@ impl Files {
             if fs::rename(&cleanup.path, target).is_err() {
                 return Ok(Commit::Unknown { before });
             }
+            if matches!(op, Publication::Tone(true)) {
+                drop(cleanup);
+                tone_fd = Some(file);
+            }
             Some(stamp)
         } else {
             if before.is_none() {
-                return Ok(Commit::Done);
+                return Ok(Commit::Done(None));
             }
             self.check()?;
             if self.stamp(name)? != before {
@@ -235,17 +247,51 @@ impl Files {
         if std::mem::take(&mut self.fail_sync_once) {
             return Ok(Commit::Unknown { before });
         }
+        let mut tone = None;
         let verified = self.root.sync_all().is_ok()
             && match (expected, self.read(name)) {
                 (None, Ok(None)) => true,
-                (Some(old), Ok(Some((now, text)))) => old.same_file(now) && Some(text) == body,
+                (Some(old), Ok(Some((now, text))))
+                    if old.same_file(now) && body.as_ref() == Some(&text) =>
+                {
+                    tone = tone_fd.map(|file| Tone { file, stamp: now });
+                    true
+                }
                 _ => false,
             };
         Ok(if verified {
-            Commit::Done
+            Commit::Done(tone)
         } else {
             Commit::Unknown { before }
         })
+    }
+
+    pub fn check_tone(&self, tone: &Tone) -> Result<()> {
+        self.check()?;
+        if self.stamp(CONTROL)?.is_some()
+            || regular(&tone.file.metadata()?, self.uid)? != tone.stamp
+            || !self
+                .read(TONE)?
+                .is_some_and(|(stamp, body)| stamp == tone.stamp && body == RINGBACK)
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    /// Final exit only, under the same exclusive directory writer lock as
+    /// publish(). Consume the proof even if the single unlink is uncertain.
+    pub fn finish_tone(&self, tone: Tone) -> Result<()> {
+        self.check_tone(&tone)?;
+        self.check()?;
+        if self.stamp(TONE)? != Some(tone.stamp) {
+            return Err(Error::Stale);
+        }
+        fs::remove_file(self.dir.join(TONE)).map_err(|_| Error::Uncertain)?;
+        if self.root.sync_all().is_err() || !self.clear().unwrap_or(false) {
+            return Err(Error::Uncertain);
+        }
+        Ok(())
     }
 
     pub fn reconcile(&self, op: Publication, before: Option<Stamp>) -> Result<bool> {
@@ -262,7 +308,7 @@ impl Files {
 }
 
 pub(crate) enum Commit {
-    Done,
+    Done(Option<Tone>),
     Unknown { before: Option<Stamp> },
 }
 

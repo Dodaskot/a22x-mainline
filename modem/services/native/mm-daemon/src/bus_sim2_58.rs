@@ -34,7 +34,7 @@ fn check(slot: Slot, radio: Radio, current: u32, supported: &[u64]) {
     let all = match slot {
         Slot::One => identity(slot, fields, "MT6833", "a22x"),
         #[cfg(all(feature = "service", not(feature = "guest")))]
-        Slot::Two => identity(slot, fields, "MT6833 · SIM 2", "a22x-ipc1"),
+        Slot::Two => identity(slot, fields, "MT6833", "a22x-ipc1"),
         #[cfg(any(not(feature = "service"), feature = "guest"))]
         Slot::Two => identity(slot, fields, "MT6833", "a22x-observer"),
     };
@@ -63,9 +63,24 @@ fn check(slot: Slot, radio: Radio, current: u32, supported: &[u64]) {
     for key in ["Ports", "Bearers"] {
         assert_eq!(all[key].0.as_iter().unwrap().count(), 0);
     }
+    // Each modem lists both holders and points at its own one.
+    let slots: Vec<_> = all["SimSlots"]
+        .0
+        .as_iter()
+        .unwrap()
+        .map(|p| p.as_str().unwrap().to_owned())
+        .collect();
+    let own = sim(slot).to_string();
+    let expected = match slot {
+        Slot::One => [own.as_str(), "/"],
+        Slot::Two => ["/", own.as_str()],
+    };
+    assert_eq!(slots, expected);
+    assert_eq!(
+        all["PrimarySimSlot"].0.as_u64(),
+        Some(u64::from(slot.number()))
+    );
     if slot == Slot::Two {
-        assert_eq!(all["PrimarySimSlot"].0.as_u64(), Some(0));
-        assert_eq!(all["SimSlots"].0.as_iter().unwrap().count(), 0);
         assert_eq!(all["DeviceIdentifier"].0.as_str(), Some("a22x-slot2"));
     }
 }
@@ -105,11 +120,7 @@ fn enabled_data_view_keeps_an_empty_bearer_list_and_a_distinct_nm_identity() {
         state: radio.state(),
     };
     assert!(view.list().is_empty());
-    let model = if cfg!(all(feature = "service", not(feature = "guest"))) {
-        "MT6833 · SIM 2"
-    } else {
-        "MT6833"
-    };
+    let model = "MT6833";
     for services in [false, true] {
         let fields = || {
             let mut out = device(slot, radio);
@@ -137,5 +148,25 @@ fn enabled_data_view_keeps_an_empty_bearer_list_and_a_distinct_nm_identity() {
         assert_eq!(a22x_network_core::profile_slot(plugin, port, id), None);
         #[cfg(all(feature = "service", not(feature = "guest")))]
         assert_eq!(all["CurrentCapabilities"].0.as_u64(), Some(4));
+    }
+}
+
+#[test]
+fn the_phone_book_lives_outside_the_modemmanager_tree() {
+    use crate::bus::{mm_interface, phonebook, phonebook_slot, PHONEBOOK};
+    for slot in Slot::ALL {
+        let path = phonebook(slot);
+        assert_eq!(&*path, format!("/org/a22x/SimPhonebook/{}", slot.number()));
+        assert!(!path.starts_with("/org/freedesktop/ModemManager1"));
+        assert_eq!(phonebook_slot(&path), Some(slot));
+        assert_eq!(phonebook_slot(&modem(slot)), None);
+    }
+    assert_eq!(phonebook_slot("/org/a22x/SimPhonebook/3"), None);
+    assert!(!mm_interface(PHONEBOOK));
+    for name in [MODEM, REG, SIMPLE, VOICE, MESSAGING, USSD, PROPS] {
+        assert!(mm_interface(name), "{name}");
+    }
+    for name in [EXT, AUDIO, "org.a22x.Modem.SimPhonebook"] {
+        assert!(!mm_interface(name), "{name}");
     }
 }

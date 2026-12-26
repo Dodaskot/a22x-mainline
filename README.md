@@ -12,16 +12,16 @@ attached to the GitHub releases).
 
 Linux 7.2 port for the Samsung Galaxy A22 5G, MediaTek MT6833 (Dimensity 700).
 
-**Modem (19.12.2026):** mobile data, VoLTE calls, SMS and dual-SIM standby work on mainline
-Linux with the driver in [modem/](modem/README.md) ([українською](modem/README.uk.md)): one
-BOOT for Debian, Arch Linux ARM, Mobian, Fedora, Ubuntu and Manjaro installed side by side by
-Mainline Recovery, with Phosh, Plasma Mobile or Lomiri.
+**Everyday phone functions (26.12.2026):** mobile data, VoLTE and Wi-Fi calls, SMS and two SIM cards work with the
+published BOOT **[v149](releases/v149/README.md)** and the driver in [modem/](modem/README.md)
+([українською](modem/README.uk.md)). The easy way: **[Mainline Recovery 1.1.0-beta76](https://github.com/Dodaskot/mainline-recovery/releases/tag/v1.1.0-beta76)**
+installs a distribution with everything it needs from one screen. **Phosh is recommended**; the camera does not work yet.
 It boots from the stock Samsung LK bootloader as an ordinary `boot.img`:
 no bootloader, modem or other partition is replaced. The userspace used
-for the published setup is Arch Linux ARM with Phosh. The latest modem
-validation uses Debian 13.8 with Phosh on kernel build #166.
+for the published setup is Arch Linux ARM with Phosh.
 
-The latest release is **v148 (kernel build #166)**: one BOOT image for every
+The latest release is **[v149](releases/v149/README.md) (kernel build #16609)**, v148 with the modem driver.
+**v148 (kernel build #166)** was the first BOOT image for every
 panel this phone ships with. Besides the JDI panel with Himax touch, the
 system's kernel now drives the Tianma panel with Novatek NT36675 touch, the
 Truly panel with FocalTech FT8722 and the TXD panel with ILITEK ILI7807S, as
@@ -63,12 +63,9 @@ Earlier v135, v142, v143 and v144 releases remain unchanged. v144 also retains
 their USB-C/OTG and GPU watchdog fixes and the subsequent #102 Himax
 teardown fix. See [provenance](docs/PROVENANCE.md) for the release history.
 
-> **Status: experimental.** Cellular data, SMS and calls now work in the
-> development setup. Incoming and outgoing VoLTE calls carried two-way
-> audio on one registration. The published images still lack the modem
-> stack. Camera support and long-term qualification remain open. Flashing
-> anything may brick your device. You need an unlocked bootloader. Keep a
-> stock `boot.img` for rollback.
+> **Status: experimental.** v149 is in daily use on the owner's phone. Emergency calls have never been
+> made for real: do not rely on this phone for them. The camera is still missing. Flashing anything may
+> brick your device. You need an unlocked bootloader. Keep a stock `boot.img` for rollback.
 
 ## What works
 
@@ -91,102 +88,16 @@ teardown fix. See [provenance](docs/PROVENANCE.md) for the release history.
 | Sleep | s2idle (CPU/cluster off, 26 MHz off) works in everyday use: installed systems suspend by themselves and with the Power key and wake with the Power key; display, Wi-Fi and USB come back. The earlier measurement without the modem was about 11.3 mA asleep (stock Android: about 7.3–7.9 mA); it is not a standby-current figure for the current modem stack. While a computer is attached (v146), its USB traffic keeps the phone awake and the link up |
 | NFC | Samsung S3NRN82: reading and writing tags/cards works (e.g. a PolygoCard transit card); no contactless payments; a tag cannot wake the phone from sleep yet |
 
-## Cellular modem: verified development status
+## Cellular modem
 
-**Updated 2026-12-12.** The SM-A226B development system uses Debian 13 and
-kernel build 166. The latest voice tests used an n063-derived driver.
-Older results refer to the development builds identified in each report.
+What was checked, how the driver works and its limits: [modem/README.md](modem/README.md). Sources of the published
+image: [modem/kernel](modem/kernel/), [modem/services](modem/services/), [modem/runtime](modem/runtime/).
 
-| Function | Verified development status |
-|---|---|
-| SIM1 and network registration | Working; the modem starts with the phone and registers on the tested network |
-| LTE mobile data | Working in Phosh through NetworkManager; real IP traffic and HTTPS transfers verified |
-| 5G NSA | Verified NR secondary-cell activation; the user reports stable data. NR-specific throughput and continuous NR activity have not been measured |
-| Outgoing VoLTE | Working, including an AMR-WB/16 kHz call with microphone and received audio confirmed by the user |
-| Incoming calls | Circuit-switched fallback and an incoming VoLTE call over TCP both worked. The owner confirmed two-way audio |
-| SMS | Sending with a delivery report, receiving, local storage and Chatty integration work in the tested scenarios |
-| Incoming-event wakeup | An incoming VoLTE call woke the handset from s2idle with USB disconnected. Earlier tests covered circuit-switched calls and SMS |
-| Proximity during calls | Screen turns off when the phone is held to the ear |
-| Suspend/resume with the modem | Verified in bounded tests; n057 completed a 418.7 s sleep and recovered ping/HTTPS traffic afterwards |
-
-The custom desktop daemon exposes a ModemManager-compatible D-Bus API.
-The single-call version of the [IMS service](rootfs/a22x-ims/) handled an
-outgoing call and two incoming calls on one registration. The second incoming call woke the handset after
-94 seconds in s2idle. Two-way speech and IPv4 and IPv6 mobile data worked
-during all three calls. The service then renewed its registration automatically.
-See the [call evidence and limits](docs/MODEM-VALIDATION-20261212.md).
-
-The next version adds call waiting, hold and switching over IMS and
-user-initiated supplementary services. These additions have passed offline
-tests. They need a compatible controller and an updated Calls provider.
-The older provider may reject a waiting call before it appears on screen.
-
-The [controller and archive builder](rootfs/a22x-controller/) combine the
-userspace components and services for a matched development image. The
-private archive requires local IMS and data inputs. A complete installation
-also needs the kernel, device-specific resources, a compatible desktop and
-a verified rollback. The integrated package has passed offline checks only.
-
-Before booting a new image, run the [offline dependency check](rootfs/a22x-check/)
-on an inactive copy. It checks paths, the kernel build declared for the
-launcher, the public files and ARM64 library requirements for the audio
-bridge. Tests cover ten synthetic layouts and the Debian bridge with six
-ARM64 libraries. The modem still needs testing on each distribution.
-
-The [modem input kit](kernel/a22x-modem-kit/) checks local build inputs
-for three driver variants. It binds the assembler to the local table.
-Driver sources and device resources must come from an independently
-verified private set for the target handset. This repository cannot yet
-produce a complete modem module on its own.
-
-The [mobile data builder](rootfs/a22x-data/) combines local APN catalogues
-with the IMS profile. It leaves ambiguous networks unresolved. Keep stock
-inputs and generated profiles outside the repository. Test the chosen APN
-on each subscription, including while roaming.
-
-The [messaging helpers](rootfs/a22x-messaging/) handle SMS parts,
-desktop notifications and MMS profile selection. They recognize incoming
-WAP Push messages. Sending and receiving pictures in Chatty still needs
-an independent MMS data connection and an end-to-end test.
-
-The [incoming SMS collector](rootfs/a22x-inbox/) saves primary SIM
-messages before acknowledging them. It can use queue notifications on
-a compatible kernel. Keep one writer for the inbox. The staging tool
-builds a separate, inactive directory and checks its rollback.
-
-The [call audio sources](rootfs/a22x-audio/) include the handset worker,
-session adapter and an experimental Bluetooth HFP bridge. The bridge builds
-for ARM64 and has been tested with virtual audio. Handset use requires
-the PCM 2 kernel change, a compatible controller and a headset selector.
-Two-way audio with a physical Bluetooth headset remains unverified.
-The optional [PCM 2 patch](kernel/a22x-pcm2/) includes a source check,
-build instructions and a rollback procedure for the BOOT kernel.
-
-For Debian 13 on ARM64, the [GNOME Calls patch series](rootfs/gnome-calls-mm/bluetooth/)
-adds call waiting controls, USSD and headset selection. Build and install
-the application and its ModemManager provider as a pair. The new controls
-have been tested on an emulated display with simulated calls.
-
-The optional [call list fix](rootfs/gnome-calls-mm/bluetooth/selector/)
-keeps the labels in sync when a waiting call is accepted or a held call
-resumes. Tests used two simulated calls with the ARM64 widgets. This
-update requires the installed D16 application and provider pair.
-
-Remaining work includes general NV persistence, a reproducible full
-installation, extended reliability testing and an overnight standby
-measurement with the modem and daily services enabled.
-
-The [passive SIM status reader](rootfs/a22x-sim/) reports the driver’s
-two sets of slot labels. Its offline tests cover changes, stale readings
-and reboots. The portable reader still needs testing on a handset.
-
-On Debian 13 arm64, the [GNOME Calls 48.2 provider fixes](rootfs/gnome-calls-mm/)
-prevent phantom calls and keep new incoming calls ringing while the previous
-call is being removed. The directory includes build, test and rollback instructions.
+The directories under [rootfs/](rootfs/) and the reports of October to December 2026 in [docs/](docs/) describe earlier
+development states and are kept for the record.
 
 Not working / not done:
 
-- Modem release integration and the remaining modem functions listed above.
 - Camera.
 - GPS and fingerprint (deferred).
 

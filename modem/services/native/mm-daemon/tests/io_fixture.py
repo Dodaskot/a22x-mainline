@@ -103,6 +103,6 @@ def pair(program=PROGRAM, *, voice=False):
         channel.bind(str(path))
         os.chmod(path,0o600)
         channel.settimeout(4)
-        f.command.append("--voice-fixture" if voice else "--stage-io")
+        f.command.append({"groups": "--voice-groups-fixture", True: "--voice-fixture"}.get(voice, "--stage-io"))
         f.start()
         yield f,Peer(channel,f.socket.parent),root

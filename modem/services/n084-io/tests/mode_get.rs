@@ -40,6 +40,38 @@ fn received(reader: &mut File) -> Vec<u8> {
 }
 
 #[test]
+fn nr_config_is_a_bodyless_get_scoped_to_the_live_line() {
+    let f = Files::new();
+    let mut reader = fifo(&f);
+    let mut io = Io::new(f.file("lease"), writer(&f)).unwrap();
+    io.bind(ONE).unwrap();
+    io.bind(TWO).unwrap();
+    for (serial, slot, expected) in [(1, ONE, b"raw 083a02".as_slice()), (2, TWO, b"raw1 083a02")] {
+        assert_eq!(
+            io.submit_on(slot, serial, 7, 8, writer(&f), Command::NrConfigGet),
+            Ok(Delivery::Written)
+        );
+        assert_eq!(received(&mut reader), expected);
+        assert_eq!(io.uncertain(), None);
+        assert_eq!(
+            io.submit_on(slot, serial, 7, 8, writer(&f), Command::NrConfigGet),
+            Err(Error::Stale)
+        );
+    }
+    io.interrupt(ONE).unwrap();
+    assert_eq!(
+        io.submit_on(ONE, 3, 7, 8, writer(&f), Command::NrConfigGet),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        io.submit_on(TWO, 3, 8, 8, writer(&f), Command::NrConfigGet),
+        Err(Error::Timeout)
+    );
+    assert!(received(&mut reader).is_empty());
+    assert!(f.bytes("lease").is_empty());
+}
+
+#[test]
 fn mode_get_uses_only_the_bound_slot_on_the_same_calls_fifo() {
     let f = Files::new();
     let mut reader = fifo(&f);

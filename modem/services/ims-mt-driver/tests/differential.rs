@@ -161,6 +161,10 @@ fn compare(slot: Slot, case: &str) {
     let (mut driver, mut outputs) = Driver::new(owner, DIALOG, 0, config).unwrap();
     let mut actual_cp = SimulatedCp::new(owner);
     let mut oracle_cp = SimulatedCp::new(owner);
+    // The Rust receiver fences the final media command separately. Compare
+    // every byte of the reference start, with only this deliberate reorder.
+    let mut deferred: Option<cp::Intent> = None;
+    let mut after_final = false;
     let (mut now, mut seq, mut released) = (0, 0, false);
     for _ in 0..96 {
         let mut receipt = None;
@@ -182,6 +186,27 @@ fn compare(slot: Slot, case: &str) {
                 } => {
                     let kind = if answer { "sip" } else { "bye" };
                     assert_eq!(expected.next().unwrap(), format!("{kind} {text}"), "{name}");
+                    if deferred.is_some() {
+                        assert!(answer && !after_final);
+                        assert_eq!(a22x_ims_adapters::sip::status(&text), 200);
+                        assert!(a22x_ims_adapters::sip::header(&text, "CSeq").ends_with(" INVITE"));
+                        after_final = true;
+                    }
+                    (serial, Outcome::Confirmed)
+                }
+                Output::Plan { serial, plan } if deferred.is_some() => {
+                    assert!(after_final);
+                    let reference = deferred.take().unwrap();
+                    let actual = actual_cp.run(serial, plan, true);
+                    let [start] = &actual[..] else {
+                        panic!("expected a single activation")
+                    };
+                    assert_eq!(start.binding, owner);
+                    assert!(start.awaits_first_rtp());
+                    assert_eq!(start.token.serial, serial);
+                    assert_eq!(start.command, reference.command);
+                    assert_eq!(start.wait, reference.wait);
+                    assert!(start.data == reference.data);
                     (serial, Outcome::Confirmed)
                 }
                 Output::Plan { serial, plan } => {
@@ -206,8 +231,16 @@ fn compare(slot: Slot, case: &str) {
                         true
                     };
                     let actual = actual_cp.run(serial, plan, accepted);
-                    let reference =
+                    let mut reference =
                         oracle_cp.run(serial, expected_plan(&trace, &profile, me), accepted);
+                    if !after_final && accepted && trace.starts_with("start ") {
+                        let last = reference.pop().unwrap();
+                        assert_eq!(last.command, cp::Command::Media);
+                        assert_eq!(last.token.step, 6);
+                        if name != "cancel-start" {
+                            deferred = Some(last);
+                        }
+                    }
                     assert_eq!(actual.len(), reference.len(), "{name}");
                     for (a, b) in actual.iter().zip(reference) {
                         assert_eq!(a.binding, owner);
@@ -234,6 +267,7 @@ fn compare(slot: Slot, case: &str) {
                 .is_none());
         }
         if driver.done() {
+            assert!(deferred.is_none());
             assert!(
                 receipt.is_none() && expected.next().is_none() && actions.next().is_none(),
                 "{name}"

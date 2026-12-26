@@ -205,7 +205,7 @@ fn metadata_and_elf_header_must_match_even_with_a_matching_digest() {
             .write(true)
             .open(p.root.join(name))
             .unwrap()
-            .set_len(MAX_ELF + 1)
+            .set_len(MAX_WORKER + 1)
             .unwrap();
         deny(&p);
         assert!(!p.root.join(STATE).exists());
@@ -219,18 +219,18 @@ fn exact_image_limit_is_inclusive_for_both_pinned_descriptors() {
     let padded = |name, label| {
         let header = image(label);
         put(&p.root.join(name), 0o755, &header)
-            .set_len(MAX_ELF)
+            .set_len(MAX_WORKER)
             .unwrap();
         let mut bytes = header.to_vec();
-        bytes.resize(MAX_ELF as usize, 0);
+        bytes.resize(MAX_WORKER as usize, 0);
         digest(&bytes)
     };
     let line = format!("R1 {} {}\n", padded(WORKER, 1), padded(NET, 2));
     put(&p.root.join(PROOF), 0o644, line.as_bytes());
     let config = p.ims_worker_for(Slot::One, true).unwrap();
     let net = p.ims_net_for(Slot::Two).unwrap();
-    assert_eq!(config.worker.metadata().unwrap().len(), MAX_ELF);
-    assert_eq!(net.metadata().unwrap().len(), MAX_ELF);
+    assert_eq!(config.worker.metadata().unwrap().len(), MAX_WORKER);
+    assert_eq!(net.metadata().unwrap().len(), MAX_WORKER);
 }
 
 #[test]

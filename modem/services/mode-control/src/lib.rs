@@ -5,8 +5,11 @@
 #![forbid(unsafe_code)]
 use a22x_network_core::{
     dds::{
-        executor::{execute, Authorization, Owner, Proof, Report, Scope, SetFailure},
-        Change, Mode, Stop, LTE, NR,
+        executor::{
+            cap_initial, execute, execute_selected, limit_selected, release_previous,
+            Authorization, Owner, Preference, Proof, Report, Scope, SetFailure,
+        },
+        Change, Mode, Step, Stop, LTE, NR,
     },
     Binding, Slot,
 };
@@ -52,6 +55,42 @@ impl Snapshot {
         Some(r)
     }
 
+    /// Preflight for the owner before spending a per-switch claim. A
+    /// previous SET, including an expired ACK, is never a starting point.
+    /// The plan repeats this check on its own first fresh observation.
+    pub fn can_start(&self, deadline: u64) -> bool {
+        self.start_rows(deadline).is_some()
+    }
+
+    /// Strict subset of can_start. A GET, even an expired one, means the
+    /// initial mode pass no longer owns these records.
+    pub fn clean_boot(&self, deadline: u64) -> bool {
+        self.scope
+            .selected
+            .is_some_and(|s| self.scope.first_lane(s))
+            && self.start_rows(deadline).is_some_and(empty_pair)
+    }
+
+    fn start_rows(&self, deadline: u64) -> Option<[Record; 2]> {
+        let scope = self.scope;
+        if scope.now_ns >= deadline
+            || scope.now_ns == 0
+            || scope.foreign_pending
+            || scope.authorization == Authorization::Denied
+        {
+            return None;
+        }
+        scope.selected?;
+        let rows = self.parse()?;
+        for row in rows {
+            usable_boundary(row, scope.now_ns)?;
+            if row.id > 0 && row.seq == u8::MAX {
+                return None;
+            }
+        }
+        Some(rows)
+    }
+
     fn sample(&self, i: usize) -> Sample<'_> {
         Sample {
             witness: self.witness[i],
@@ -87,7 +126,13 @@ pub trait Port {
     fn delay(&mut self, until: u64) -> Option<()>;
 }
 
+fn empty_pair(rows: [Record; 2]) -> bool {
+    rows.iter()
+        .all(|r| r.kind == Kind::None && r.phase == Phase::None && r.id == 0)
+}
+
 struct Session<'a, P> {
+    initial_cap: bool,
     port: &'a mut P,
     base: Snapshot,
     rows: [Record; 2],
@@ -144,7 +189,7 @@ impl<P: Port> Session<'_, P> {
         let mut scope = self.base.scope;
         let i = scope.selected? as usize;
         let other = 1 - i;
-        if self.ordinal != 6
+        if !matches!(self.ordinal, 3 | 6)
             || scope.authorization != Authorization::Apply
             || self.pending[other].is_some()
             || self.rows[other] != rows[other]
@@ -350,8 +395,25 @@ impl<P: Port> Owner for Session<'_, P> {
             .ok_or(SetFailure::Unknown)?;
         let selected = scope.selected.ok_or(SetFailure::Unknown)?;
         let (action, expected, requested, peer) = match (c.from, c.to) {
-            (NR, LTE) if selected != b.slot => (Action::LowerToLte, 75, 11, LTE),
-            (LTE, NR) if selected == b.slot => (Action::AllowNr, 11, 75, LTE),
+            (NR, LTE) if selected != b.slot && c.step == Step::LowerPrevious => {
+                (Action::LowerToLte, 75, 11, LTE)
+            }
+            (NR, LTE)
+                if ((selected == b.slot && c.step == Step::LimitSelected)
+                    || (selected != b.slot
+                        && c.step == Step::ReleasePrevious
+                        && (scope.lane.switches > 0 || self.initial_cap)))
+                    && matches!(
+                        scope.preference, Preference::Known { common: None, per_slot }
+                            if per_slot[selected as usize] == Some(LTE)
+                            && matches!(per_slot[1 - selected as usize], Some(LTE | NR))
+                    ) =>
+            {
+                (Action::LowerToLte, 75, 11, LTE)
+            }
+            (LTE, NR) if selected == b.slot && c.step == Step::RaiseTarget => {
+                (Action::AllowNr, 11, 75, LTE)
+            }
             _ => return Err(SetFailure::Unknown),
         };
         if scope.authorization != Authorization::Apply
@@ -383,20 +445,52 @@ impl<P: Port> Owner for Session<'_, P> {
 /// A terminal result describes this transaction only. An owner that loses
 /// continuity cannot silently create another attempt for the same serial.
 pub fn run(port: &mut impl Port, deadline: u64) -> Option<Report> {
+    run_policy(port, deadline, Policy::Transfer)
+}
+
+/// Scoped to the native MM owner, whose handoff gate validates either
+/// the five-step initial activation or the eight-step transfer.
+pub fn run_selected(port: &mut impl Port, deadline: u64) -> Option<Report> {
+    run_policy(port, deadline, Policy::Follow)
+}
+
+/// A separate entry point for an explicit LTE request on the current data line.
+/// The normal DDS preference never grants a downgrade on its own.
+pub fn run_limit(port: &mut impl Port, deadline: u64) -> Option<Report> {
+    run_policy(port, deadline, Policy::Limit)
+}
+
+/// The current LTE line may retire NR on the previous line after a switch.
+pub fn run_release(port: &mut impl Port, deadline: u64) -> Option<Report> {
+    run_policy(port, deadline, Policy::Release)
+}
+
+/// The saved LTE ceiling belongs to a single clean pair at startup.
+/// No previous GET or SET may be inherited by this plan.
+pub fn run_boot_cap(port: &mut impl Port, deadline: u64) -> Option<Report> {
+    run_policy(port, deadline, Policy::BootCap)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Policy {
+    Transfer,
+    Follow,
+    Limit,
+    Release,
+    BootCap,
+}
+
+fn run_policy(port: &mut impl Port, deadline: u64, policy: Policy) -> Option<Report> {
     let base = port.read(deadline)?;
     let scope = base.scope;
-    if scope.now_ns >= deadline
-        || scope.now_ns == 0
-        || scope.foreign_pending
-        || scope.authorization == Authorization::Denied
-    {
+    let rows = base.start_rows(deadline)?;
+    let selected = scope.selected?;
+    let initial_cap = policy == Policy::BootCap;
+    if initial_cap && (!scope.first_lane(selected) || !empty_pair(rows)) {
         return None;
     }
-    let selected = scope.selected?;
-    let rows = base.parse()?;
     let mut seen = [[false; 255]; 2];
     for (i, row) in rows.iter().enumerate() {
-        usable_boundary(*row, scope.now_ns)?;
         if row.id > 0 {
             *seen[i].get_mut(usize::from(row.seq))? = true;
         }
@@ -406,6 +500,7 @@ pub fn run(port: &mut impl Port, deadline: u64) -> Option<Report> {
         Modes::new(scope.cards[1]).ok()?,
     ];
     let mut owner = Session {
+        initial_cap,
         port,
         base,
         rows,
@@ -416,7 +511,13 @@ pub fn run(port: &mut impl Port, deadline: u64) -> Option<Report> {
         renewed: None,
         inspect_ack: None,
     };
-    let report = execute(&mut owner, selected, deadline);
+    let report = match policy {
+        Policy::Follow => execute_selected(&mut owner, selected, deadline),
+        Policy::Transfer => execute(&mut owner, selected, deadline),
+        Policy::Limit => limit_selected(&mut owner, selected, deadline),
+        Policy::Release => release_previous(&mut owner, selected, deadline),
+        Policy::BootCap => cap_initial(&mut owner, selected, deadline),
+    };
     if let Some(new) = owner.renewed.take() {
         // The previous attempt ends here. A fresh owner may only inspect
         // both slots; neither its old proof nor the ACK supplies CurrentModes.
@@ -429,9 +530,15 @@ pub fn run(port: &mut impl Port, deadline: u64) -> Option<Report> {
         owner.rows = rows;
         owner.pending = [None; 2];
         owner.inspect_ack = Some(selected);
+        let raised_at = owner.ordinal;
+        if matches!(policy, Policy::Limit | Policy::Release | Policy::BootCap)
+            || !(raised_at == 6 || (policy == Policy::Follow && raised_at == 3))
+        {
+            return None;
+        }
         let read = execute(&mut owner, selected, deadline);
         let now = owner.base.scope.now_ns;
-        if owner.ordinal != 8
+        if owner.ordinal != raised_at + 2
             || read.stop != Stop::AlreadyCorrect
             || owner.inspect_ack.is_some()
             || read.verified[i] != Some(NR)
@@ -442,7 +549,9 @@ pub fn run(port: &mut impl Port, deadline: u64) -> Option<Report> {
         }
         return Some(read);
     }
-    if matches!(report.stop, Stop::Complete | Stop::AlreadyCorrect)
+    if (matches!(report.stop, Stop::Complete | Stop::AlreadyCorrect)
+        || (matches!(policy, Policy::Limit | Policy::Release | Policy::BootCap)
+            && report.stop == Stop::BothLte))
         && (owner.pending != [None; 2]
             || report.verified
                 != scope

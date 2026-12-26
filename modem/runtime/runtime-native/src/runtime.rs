@@ -17,6 +17,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
+mod again;
 mod ofono;
 mod selection_window;
 
@@ -350,7 +351,10 @@ fn cli() -> Result<()> {
         .iter()
         .map(|a| a.to_str().ok_or("bad-argument"))
         .collect::<Result<_>>()?;
-    let result = run(parse(&args)?)?;
+    let operation = parse(&args)?;
+    let result = again::persist(&mut again::Boot::new(), again::Kind::of(operation), || {
+        run(operation)
+    })?;
     if !result.is_empty() {
         std::io::stdout()
             .write_all(&result)

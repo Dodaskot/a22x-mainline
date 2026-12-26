@@ -2,15 +2,19 @@
 //! One flat image of the whole store, as the kernel module reads it.
 //!
 //! ```text
-//! "A22XNVS1"  version=1  count  length of the whole image  FNV-1a of the rest
+//! "A22XNVS1"  version  count  length of the whole image  FNV-1a of the rest
+//! version 2 only: size of drive Z: in units of 4096 bytes (not 0)
 //! count times: path length, size, path, zeros to 4, data, zeros to 4
 //! ```
 //! All numbers are 32-bit little endian. Files come first, sorted by path.
 //! Directories follow, sorted too: their path ends in `/` and their size is 0.
+//! Version 1 (no drive size) is written when the size is not known; the
+//! module writes version 1 for the files the modem has changed.
 use crate::{Error, Result, Store, MAX_FILES, MAX_PATH};
 
 pub const MAGIC: &[u8; 8] = b"A22XNVS1";
 pub const VERSION: u32 = 1;
+pub const VERSION_DISK: u32 = 2;
 const HEAD: usize = 24;
 
 fn fnv(data: &[u8]) -> u32 {
@@ -25,6 +29,9 @@ fn pad(out: &mut Vec<u8>) {
 
 pub fn encode(store: &Store) -> Result<Vec<u8>> {
     let mut out = vec![0; HEAD];
+    if let Some(units) = store.disk() {
+        out.extend_from_slice(&units.to_le_bytes());
+    }
     for (path, data) in store.files() {
         let lengths =
             [path.len(), data.len()].map(|n| u32::try_from(n).map_err(|_| Error::Invalid));
@@ -49,7 +56,12 @@ pub fn encode(store: &Store) -> Result<Vec<u8>> {
     let count = u32::try_from(store.len() + dirs).map_err(|_| Error::TooMany)?;
     let sum = fnv(&out[HEAD..]);
     out[..8].copy_from_slice(MAGIC);
-    for (at, value) in [(8, VERSION), (12, count), (16, total), (20, sum)] {
+    let version = if store.disk().is_some() {
+        VERSION_DISK
+    } else {
+        VERSION
+    };
+    for (at, value) in [(8, version), (12, count), (16, total), (20, sum)] {
         out[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
     Ok(out)
@@ -64,7 +76,6 @@ fn word(raw: &[u8], at: usize) -> Result<usize> {
 pub fn decode(raw: &[u8]) -> Result<Store> {
     if raw.len() < HEAD
         || &raw[..8] != MAGIC
-        || word(raw, 8)? != VERSION as usize
         || word(raw, 16)? != raw.len()
         || word(raw, 20)? != fnv(&raw[HEAD..]) as usize
     {
@@ -77,6 +88,15 @@ pub fn decode(raw: &[u8]) -> Result<Store> {
     let mut in_dirs = false;
     let mut store = Store::default();
     let mut at = HEAD;
+    match u32::try_from(word(raw, 8)?) {
+        Ok(VERSION) => {}
+        Ok(VERSION_DISK) => {
+            let units = u32::try_from(word(raw, HEAD)?).map_err(|_| Error::Invalid)?;
+            store.set_disk(units)?;
+            at += 4;
+        }
+        _ => return Err(Error::Invalid),
+    }
     let mut last: Option<String> = None;
     for _ in 0..count {
         let (path_len, size) = (word(raw, at)?, word(raw, at + 4)?);
@@ -152,6 +172,42 @@ mod tests {
             decode(&encode(&Store::default()).unwrap()).unwrap().len(),
             0
         );
+    }
+
+    #[test]
+    fn the_drive_size_goes_after_the_head_in_version_2() {
+        let mut with = sample();
+        with.set_disk(14842).unwrap();
+        let image = encode(&with).unwrap();
+        let plain = encode(&sample()).unwrap();
+        let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        assert_eq!(&image[..8], MAGIC);
+        assert_eq!(word(&image, 8), 2);
+        assert_eq!(word(&plain, 8), 1);
+        assert_eq!(word(&image, 12), word(&plain, 12));
+        assert_eq!(word(&image, 16) as usize, image.len());
+        assert_eq!(image.len(), plain.len() + 4);
+        assert_eq!(word(&image, 24), 14842);
+        // The entries are those of version 1, four bytes further on.
+        assert_eq!(&image[28..], &plain[24..]);
+        assert_eq!(word(&image, 20), fnv(&image[24..]));
+        assert_eq!(decode(&image).unwrap(), with);
+        assert_eq!(decode(&image).unwrap().disk(), Some(14842));
+        assert_eq!(decode(&plain).unwrap().disk(), None);
+        // A size of 0 and an unknown version are refused.
+        let mut zero = image.clone();
+        zero[24..28].fill(0);
+        let sum = fnv(&zero[24..]);
+        zero[20..24].copy_from_slice(&sum.to_le_bytes());
+        assert!(decode(&zero).is_err());
+        let mut three = image.clone();
+        three[8] = 3;
+        assert!(decode(&three).is_err());
+        for at in 0..image.len() {
+            let mut changed = image.clone();
+            changed[at] ^= 0x40;
+            assert!(decode(&changed).is_err(), "byte {at}");
+        }
     }
 
     #[test]

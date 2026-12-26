@@ -3,10 +3,22 @@
 //! Each call borrows the one Controller already held by Work.
 use super::{
     ims_adapter::{Completion, Controller, Event, Route, Update},
-    ussd, worker_gate, Backend, Binding, Error, Id, Result, Work,
+    ussd, worker_gate, Backend, Binding, Error, Id, Result, Work, WriterDoubt,
 };
 use a22x_ims_runtime::{self as rt, NoticeKind, Operation, Output, Slot};
 use std::os::fd::RawFd;
+
+/// How long a SIM keeps its own calls back for the end of an older sound.
+const LEFT_NS: u64 = 30_000_000_000;
+/// And how long the other SIM does. By then the next client was there and has
+/// asked for that end, see `Cooldown::soon`. On 25.12.2026 both cards had no
+/// call at all for as long as the modem owed one answer.
+const PEER_NS: u64 = 6_000_000_000;
+/// A modem with nothing to say is quiet for minutes. While a sound is open it
+/// is asked for its cell this often, which it always knows. One that does not
+/// answer that for so long has stopped.
+const ASK_NS: u64 = 1_000_000_000;
+const MUTE_NS: u64 = 3_000_000_000;
 
 #[path = "ims_reserve.rs"]
 mod reserve;
@@ -368,7 +380,10 @@ impl<P: Owner, C: Consumers> Turn<'_, P, C> {
             }
             Route::Execute => {
                 if blocked || self.work.ims.uncertain(binding.slot).is_some() {
-                    return Err(Error::InProgress);
+                    // Known and unsent. The doubt of this line is no error
+                    // of a turn, which may be the one of the other line.
+                    self.owner.reject(stamp, Error::InProgress);
+                    return Ok(());
                 }
                 let serial = self.work.next_serial()?;
                 authorize(stamp, serial, event, self.owner, |event| {
@@ -456,6 +471,189 @@ impl<P: Owner, C: Consumers> Turn<'_, P, C> {
 }
 
 impl Work {
+    /// A line in doubt loses its own client and nothing else. Run before
+    /// looking up a live process, and again after a turn.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn ims_contain(
+        &mut self,
+        b: &mut Backend,
+        scheduler: &mut super::ims_scheduler::Scheduler,
+    ) -> Result<()> {
+        for slot in Slot::ALL {
+            if self.ims.uncertain(slot).is_some() || scheduler.queue().doubtful(slot) {
+                self.ims_fence(slot)?;
+                scheduler.fence(slot);
+            }
+        }
+        for slot in Slot::ALL {
+            // Nothing can be settled with a writer in doubt. The queue of the
+            // line is still freed: the call of the other SIM needs it.
+            if let Some(owner) = self.ims.gone(slot).filter(|_| !self.ims_writer_doubt()) {
+                self.ims_voice_gone(b, owner)?;
+            }
+            if self.ims.recovered(slot)? {
+                scheduler.release(slot);
+                crate::note(match slot {
+                    Slot::One => "IMS SIM1 starts anew after a doubt",
+                    Slot::Two => "IMS SIM2 starts anew after a doubt",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn ims_fence(&mut self, slot: Slot) -> Result<()> {
+        self.ims.fence(slot)
+    }
+
+    /// The service only waits for the end of a call, see `WriterDoubt`.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn ims_writer_doubt(&self) -> bool {
+        self.writer_doubt != WriterDoubt::None
+    }
+
+    /// The modem still has the sound of a call which is over. No other sound
+    /// may start on it, on neither SIM, but nobody waits for that for ever.
+    pub(crate) fn sound_keeps(&self, calling: Slot) -> bool {
+        Slot::ALL.into_iter().any(|slot| {
+            self.sound_owed_by(slot) && (slot == calling || !self.sound_left[slot as usize].2)
+        })
+    }
+
+    /// A sound is open, and the modem has said nothing since. The caller asks
+    /// it now and tells with `asked` that the question was written.
+    pub(crate) fn asks(&self, now_ns: u64) -> bool {
+        !self.flight
+            && (self.asked_ns).is_none_or(|(_, last)| now_ns.saturating_sub(last) >= ASK_NS)
+            && self
+                .sound_left
+                .iter()
+                .any(|(since, ..)| since.is_some_and(|at| at < now_ns && self.heard_ns <= at))
+    }
+
+    pub(crate) fn asked(&mut self, now_ns: u64) {
+        let first = self.asked_ns.map_or(now_ns, |(first, _)| first);
+        self.asked_ns = Some((first, now_ns));
+    }
+
+    /// Nothing is known of this modem any more. Both lines say so until it
+    /// answers again.
+    pub(crate) fn modem_silent(&self) -> bool {
+        self.silent != [false; 2]
+    }
+
+    pub(crate) fn sound_owed_by(&self, slot: Slot) -> bool {
+        self.owed(slot).is_some() && !self.sound_left[slot as usize].1
+    }
+
+    /// The same for the first commands of a call on the other card. A call for
+    /// help goes over the circuit and has none of them. Should one ever have
+    /// them, a risk for the modem is less than no call.
+    pub(crate) fn sound_keeps_out(&self, b: &Backend, left_by: Slot) -> bool {
+        use a22x_telephony::backend::{CallState, State};
+        let helps = b.objects().any(|o| {
+            matches!(o.state, State::Call(phase, _) if phase != CallState::Ended)
+                && a22x_voice_service::cs::wire::emergency(&o.number, true)
+        });
+        self.sound_owed_by(left_by) && !self.sound_left[left_by as usize].2 && !helps
+    }
+
+    fn owed(&self, slot: Slot) -> Option<bool> {
+        #[cfg(test)]
+        if let Some(model) = self.sound_model[slot as usize] {
+            return Some(model);
+        }
+        self.ims.owed(slot)
+    }
+
+    /// Once per turn. Outside LTE and NR the modem has no such sound any more,
+    /// and a line must not lose its calls to one which nobody can close. The
+    /// next client over the cell still begins with it, in front of its
+    /// registration, so no call over IMS starts on top of it.
+    ///
+    /// Time alone opens nothing. On 24.12.2026 the modem was about to end with
+    /// an exception and said nothing any more; a new sound is only for one
+    /// which has answered something since.
+    pub(crate) fn watch_sound(&mut self, slot: Slot, older: bool, now_ns: u64) {
+        let owed = self.owed(slot);
+        let (since, left, peer) = &mut self.sound_left[slot as usize];
+        *since = owed.and(since.or(Some(now_ns)));
+        let heard = since.is_some_and(|since| self.heard_ns > since);
+        let long = |limit| since.is_some_and(|since| now_ns.saturating_sub(since) >= limit);
+        *left = older || long(LEFT_NS) && heard;
+        *peer = long(PEER_NS) && heard;
+        // The radio is off by the user's wish: nobody is asked, nobody answers.
+        if self.flight {
+            self.asked_ns = None;
+        }
+        let asked = (self.asked_ns).is_some_and(|(at, _)| now_ns.saturating_sub(at) >= MUTE_NS);
+        let silent = !older && long(PEER_NS) && !heard && asked;
+        if std::mem::replace(&mut self.silent[slot as usize], silent) != silent {
+            crate::note(if silent {
+                "the modem answers nothing any more, no call starts"
+            } else {
+                "the modem is no longer silent"
+            });
+        }
+        if self.sound_left.iter().all(|(since, ..)| since.is_none()) {
+            self.asked_ns = None;
+        }
+    }
+
+    /// See `Controller::apart`.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn ims_apart(&mut self, owner: Binding) -> Result<()> {
+        self.ims.apart(owner)
+    }
+
+    /// See `Controller::farewell`.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn ims_farewell(&mut self, slot: Slot) -> Vec<String> {
+        self.ims.farewell(slot)
+    }
+
+    /// See `Controller::left_in_doubt`.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn ims_left_in_doubt(&mut self, slot: Slot) -> bool {
+        self.ims.left_in_doubt(slot)
+    }
+
+    /// A doubt about a write to the modem itself is one of both SIMs: they
+    /// share that writer. So is a queue which lost its order.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    fn ims_shared_doubt(
+        &mut self,
+        b: &Backend,
+        scheduler: &super::ims_scheduler::Scheduler,
+    ) -> bool {
+        let doubt = |s: Slot| self.ims.uncertain(s).is_some() || scheduler.queue().doubtful(s);
+        let talks = Slot::ALL
+            .into_iter()
+            .any(|s| !doubt(s) && self.line_call(b, b.line(s).owner));
+        if self.writer_doubt == WriterDoubt::None
+            && self.writer_stopped()
+            && Slot::ALL.into_iter().any(doubt)
+        {
+            self.writer_doubt = WriterDoubt::AfterCall;
+            crate::note(if talks {
+                "a write to the modem has no known result, both SIMs start anew after the call"
+            } else {
+                "a write to the modem has no known result, both SIMs start anew"
+            });
+        }
+        // Nobody can end the doubt of a line without a client. It would keep
+        // the queue of both lines closed for good.
+        let orphan = |s: Slot| scheduler.queue().doubtful(s) && self.ims.binding(s).is_none();
+        scheduler.fault()
+            || Slot::ALL.into_iter().any(orphan)
+            || match self.writer_doubt {
+                WriterDoubt::None => false,
+                WriterDoubt::AfterCall => !talks,
+                WriterDoubt::Now => true,
+            }
+    }
+
     /// Run before looking up a live process, and again if a turn failed.
     /// A failed scheduler must never be borrowed for ports, receipts or
     /// new work. Only the original views can consume the terminal events.
@@ -466,8 +664,9 @@ impl Work {
         b: &mut Backend,
         scheduler: &mut super::ims_scheduler::Scheduler,
     ) -> Result<bool> {
-        let failed = scheduler.fault() || scheduler.queue().uncertain();
+        let failed = self.ims_shared_doubt(b, scheduler);
         let Some(losses) = self.ims.drain_failed(failed)? else {
+            self.ims_contain(b, scheduler)?;
             return Ok(false);
         };
         // Stop itself can fence a command between its write and the public

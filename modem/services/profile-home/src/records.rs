@@ -126,6 +126,12 @@ mod tests {
         );
         let observe = |rows: &str| primary_registration(rows.as_bytes(), 10, 15, 3, 33);
         let first = observe(pair).unwrap();
+        let nr = pair.replace("ps_act=33", "ps_act=36");
+        let sa = primary_registration(nr.as_bytes(), 10, 15, 3, 36).expect("PS NR");
+        assert!(sa != first);
+        assert!(primary_registration(nr.as_bytes(), 10, 15, 2, 36).is_err());
+        assert!(primary_registration(pair.as_bytes(), 10, 15, 3, 36).is_err());
+        assert!(observe(&nr).is_err());
         let roaming = pair.replace("ps=2", "ps=6");
         let serving =
             |rows: &str, state| primary_serving_registration(rows.as_bytes(), 10, 15, 3, 33, state);
@@ -194,6 +200,35 @@ mod tests {
         missing::<6>(HEAD);
         missing::<18>(DUAL);
         missing::<8>(HOME);
+    }
+
+    #[test]
+    fn a_refused_card_still_hears_cells_and_an_empty_slot_says_nothing() {
+        let rows = |cs: i32, ps: i32| {
+            let of = |v: i32, event| if v < 0 { 0 } else { event };
+            let act = |v: i32| if v < 0 { -1 } else { 33 };
+            let at = |v: i32, ns| if v < 0 { 0 } else { ns };
+            format!(
+                "version=1 run_ns=10 channel=193 boundary=2 card_event=3 cs_event={} ps_event={} epoch=1 events=5 status=READY cs={cs} ps={ps} cs_act={} ps_act={} gaps=0 card_ns=12 cs_ns={} ps_ns={}\n\
+                 version=1 run_ns=10 channel=195 boundary=2 card_event=2 cs_event=0 ps_event=0 epoch=1 events=2 status=CARD_NOT_PRESENT cs=-1 ps=-1 cs_act=-1 ps_act=-1 gaps=0 card_ns=11 cs_ns=0 ps_ns=0\n",
+                of(cs, 4), of(ps, 5), act(cs), act(ps), at(cs, 13), at(ps, 14)
+            )
+        };
+        let one = |cs, ps| reach(rows(cs, ps).as_bytes(), 10, 15).unwrap();
+        for (cs, ps, expected) in [
+            (-1, -1, Reach::Unknown),
+            (1, -1, Reach::Nothing),
+            (1, 8, Reach::Nothing),
+            (3, 1, Reach::Heard),
+            (4, 4, Reach::Heard),
+            (9, -1, Reach::Heard),
+            (2, 4, Reach::Served),
+            (4, 6, Reach::Served),
+        ] {
+            assert_eq!(one(cs, ps), [expected, Reach::Unknown], "{cs} {ps}");
+        }
+        assert!(reach(b"", 10, 15).is_err());
+        assert!(reach(rows(3, 3).as_bytes(), 11, 15).is_err(), "another run");
     }
 
     #[test]
@@ -355,7 +390,9 @@ pub fn primary_serving_registration(
         row.card.status == 2
             && code == u64::from(state)
             && (!matches!(peer, 2 | 6) || peer == code)
-            && matches!(act, 1 | 2 | 3 | 33)
+            // ACT 36 is standalone NR only in the packet domain. This
+            // witness is for the serving operator display, not card access.
+            && (matches!(act, 1 | 2 | 3 | 33) || (domain == 3 && act == 36))
             && access == u64::from(act)
             && event > row.card.card_event.max(other)
             && stamp >= row.card.card_ns.max(peer_ns),
@@ -369,6 +406,44 @@ pub fn primary_serving_registration(
         event,
         stamp,
     })
+}
+
+/// What the radio of a card has around it, from the newest report of either
+/// domain. The numbers are those of the modem. The stock phone offers a call
+/// for help in every state but the first two, also in a refused network.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reach {
+    /// No report yet, or no card: the module keeps none for an empty slot.
+    #[default]
+    Unknown,
+    /// No cell at all.
+    Nothing,
+    /// Cells, but none of them serves this card.
+    Heard,
+    Served,
+}
+
+impl Reach {
+    fn of(event: u64, code: u64) -> Self {
+        match code {
+            _ if event == 0 => Self::Unknown,
+            0 | 1 | 8 => Self::Nothing,
+            2 | 6 => Self::Served,
+            _ => Self::Heard,
+        }
+    }
+}
+
+pub fn reach(raw: &[u8], run_ns: u64, mono_ns: u64) -> Result<[Reach; 2]> {
+    let of = |row: &Dual| {
+        let all = row.domains().map(|[event, code, ..]| Reach::of(event, code));
+        [Reach::Served, Reach::Heard, Reach::Nothing]
+            .into_iter()
+            .find(|r| all.contains(r))
+            .unwrap_or(Reach::Unknown)
+    };
+    let rows = dual(raw, run_ns, mono_ns)?;
+    Ok([of(&rows[0]), of(&rows[1])])
 }
 
 /// Validate a complete dual_v1 record for this run at CLOCK_MONOTONIC.
@@ -455,11 +530,14 @@ pub(crate) fn parse(a: Slice<'_>, second_health: &[u8], lane: Slot, now: Clocks)
     for i in 0..2 {
         let row = &rows[i];
         let [_, yr, ych, ye, yc, serial, phase, event] = fields(receipts_raw[i], HOME)?;
+        // The module names the card of a slot only while it is ready. For an
+        // empty first slot both numbers are zero, and SIM2 needs none of it.
+        let own = lane.number() as usize == i + 1;
+        let unnamed = !own && row.card.status != 2 && (ye, yc) == (0, 0);
         need(
             yr == run
                 && ych == 193 + 2 * i as u64
-                && row.card.epoch == ye
-                && row.card.card_event == yc,
+                && (unnamed || row.card.epoch == ye && row.card.card_event == yc),
         )?;
         need(
             matches!(phase, 0 | 2 | 3 | 4)
@@ -467,7 +545,7 @@ pub(crate) fn parse(a: Slice<'_>, second_health: &[u8], lane: Slot, now: Clocks)
                 && (phase == 3) == (event > 0)
                 && event <= head,
         )?;
-        if lane.number() as usize == i + 1 {
+        if own {
             need(
                 row.card.status == 2
                     && row.ps_event > row.card.card_event

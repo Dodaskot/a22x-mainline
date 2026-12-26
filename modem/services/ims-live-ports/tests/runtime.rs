@@ -451,6 +451,106 @@ fn unknown_inline_blocks_only_its_lane_even_across_card_replacement() {
     }
 }
 
+/// 22.12.2026, SIM1: four calls over IMS, one over the circuit network, a new
+/// client. It counts its calls from one, and the next four were refused.
+#[test]
+fn a_new_client_of_the_same_card_calls_and_answers_at_once() {
+    let plan = Arc::new(DialPlan::from_xml(None, None));
+    let mut ports = live::new(Random, Recorder::default(), plan, |_, _| None, || 42);
+    let invite = || "INVITE sip:local@example.invalid SIP/2.0\r\n\r\n".to_owned();
+    for b in [A, B] {
+        let mut sim = Sim::new(b);
+        sim.grant(60);
+        sim.confirm();
+        let client = |ports: &mut live::LivePorts<'_, Random, Recorder>, epoch, calls| {
+            let view = |reg| live::checked_view(reg, b, 1, sim.now, ready(true)).unwrap();
+            // A new process continues the tickets of the old one, so its
+            // registration has a higher epoch. The rest is the same line.
+            let view = live::ProfileView {
+                epoch,
+                ..view(&sim.reg)
+            };
+            ports.grant(view, sim.now, ready(true), POLICY).unwrap();
+            ports.outgoing_mut(b.slot).accepted(view, sim.now);
+            ports.set_voice(b, epoch, templates(), &[]).unwrap();
+            for dialog in 1..=calls {
+                let owner = if dialog % 2 == 1 {
+                    let call = ports.outgoing(b, epoch, dialog, "+9990000003", false);
+                    call.map(|c| c.session.me)
+                } else {
+                    let call = ports.incoming(b, epoch, dialog, invite(), false);
+                    call.map(|c| c.incoming.session.me)
+                };
+                assert!(owner.is_ok(), "{b:?} epoch {epoch} call {dialog}");
+                let version = 2 + dialog;
+                let seen = rt::Output::SdpVersion {
+                    binding: b,
+                    dialog,
+                    version,
+                };
+                ports.observe(&seen).unwrap();
+            }
+            live::close(ports, b, epoch).unwrap();
+        };
+        // One ends before it ever registered.
+        live::next_client(&mut ports, b).unwrap();
+        // The first client ends without a single call over IMS.
+        client(&mut ports, 1, 0);
+        live::next_client(&mut ports, b).unwrap();
+        client(&mut ports, 2, 4);
+        // Twice in a row, and with a call that still rings.
+        live::next_client(&mut ports, b).unwrap();
+        live::next_client(&mut ports, b).unwrap();
+        client(&mut ports, 3, 1);
+        live::next_client(&mut ports, b).unwrap();
+        client(&mut ports, 4, 4);
+        // The end of a client of another card changes nothing here.
+        let other = Binding {
+            generation: b.generation + 1,
+            ..b
+        };
+        live::next_client(&mut ports, other).unwrap();
+        // Nothing of an older client fits, whatever number it has.
+        for epoch in 1..=4 {
+            let late = ports.outgoing(b, epoch, 9, "+9990000003", false);
+            assert!(late.is_err());
+            assert!(ports.incoming(b, epoch, 9, invite(), false).is_err());
+        }
+    }
+}
+
+#[test]
+fn a_ringing_call_of_an_ended_client_does_not_block_the_next_one() {
+    let plan = Arc::new(DialPlan::from_xml(None, None));
+    let mut ports = live::new(Random, Recorder::default(), plan, |_, _| None, || 42);
+    for b in [A, B] {
+        let mut sim = Sim::new(b);
+        sim.grant(60);
+        sim.confirm();
+        for epoch in [1, 2] {
+            let view = live::ProfileView {
+                epoch,
+                ..live::checked_view(&sim.reg, b, 1, sim.now, ready(true)).unwrap()
+            };
+            ports.grant(view, sim.now, ready(true), POLICY).unwrap();
+            ports.outgoing_mut(b.slot).accepted(view, sim.now);
+            ports.set_voice(b, epoch, templates(), &[]).unwrap();
+            // Rings, and its client is gone before any receipt.
+            let invite = "INVITE sip:local@example.invalid SIP/2.0\r\n\r\n".to_owned();
+            assert!(ports.incoming(b, epoch, 1, invite, false).is_ok());
+            assert_eq!(live::next_client(&mut ports, b), Err(Error::InProgress));
+            live::close(&mut ports, b, epoch).unwrap();
+            live::next_client(&mut ports, b).unwrap();
+            let late = rt::Output::SdpVersion {
+                binding: b,
+                dialog: 1,
+                version: 9,
+            };
+            assert!(ports.observe(&late).is_err());
+        }
+    }
+}
+
 #[test]
 fn two_card_generations_use_their_own_voice_profile_and_media_owner() {
     const PLANS: &[u8] = br#"<serviceproviders>

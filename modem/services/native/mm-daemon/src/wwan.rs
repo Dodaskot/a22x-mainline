@@ -87,6 +87,13 @@ impl Controller {
         self.service.before_poll(bus, message)
     }
 
+    pub(crate) fn paired_choice_deadline_ns(&self) -> Option<u64> {
+        if self.settling.is_some() || !self.retiring_idle() {
+            return None;
+        }
+        self.service.paired_choice_deadline_ns()
+    }
+
     /// Call immediately after data.poll and before publishing the next
     /// view. Feed the returned radio update to the normal manager handler.
     /// A signal is not a D-Bus request and has no external method reply.

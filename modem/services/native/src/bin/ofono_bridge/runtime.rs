@@ -69,6 +69,7 @@ struct Bridge<'a> {
     bus: &'a Endpoint,
     peer: Peer<'a>,
     radios: Radios,
+    view_unsettled: bool,
     high: [u64; 2],
     sequence: u64,
     instance: u32,
@@ -333,7 +334,21 @@ impl Bridge<'_> {
             (Some(PROPS), Some("PropertiesChanged")) => {
                 let name = message.read1::<String>().map_err(|_| Fail::Shape)?;
                 match name.as_str() {
-                    MODEM | SIM | REG | EXT => self.refresh(),
+                    MODEM | SIM | REG => {
+                        use provider::Relevance::*;
+                        let path = message.path();
+                        match provider::relevance(message) {
+                            Refresh => self.refresh(),
+                            Lte | LteStrength(_) if !self.keep_lte(path.as_deref())? => {
+                                self.refresh()
+                            }
+                            Strength(value) | LteStrength(value) => {
+                                self.strength(path.as_deref(), value)
+                            }
+                            Lte | None => Ok(()),
+                        }
+                    }
+                    EXT => self.refresh(),
                     SMS => self.receive_update(message),
                     USSD => self.ussd_update(message),
                     CALL => self.call_changed(message),
@@ -520,6 +535,7 @@ fn start(connection: Connection, peer: Peer<'_>, policy: gate::Policy) -> Result
         bus: &bus,
         peer,
         radios: BTreeMap::new(),
+        view_unsettled: false,
         high: [0; 2],
         sequence: 0,
         instance,

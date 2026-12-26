@@ -68,7 +68,7 @@ fn invalid_local_context_cannot_produce_a_matching_copy() {
 fn folded_fields_and_quoted_commas_preserve_route_order() {
     let msg=ok("P-Associated-URI: \"X, Y\" <sip:registered@ims.invalid>,\r\n <tel:test>\r\nService-Route: \"One, Two\" <sip:one.invalid;lr>,\r\n\t<sip:two.invalid;lr>\r\nService-Route: <sip:three.invalid;lr>\r\n");
     let fields = registered_fields(&meta(OWN).render().unwrap(), &msg).unwrap();
-    assert_eq!(fields.identity, "tel:test");
+    assert_eq!(fields.identity, "sip:registered@ims.invalid");
     assert_eq!(
         fields.routes,
         [

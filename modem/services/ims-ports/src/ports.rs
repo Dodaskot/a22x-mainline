@@ -226,6 +226,24 @@ impl<E, I, O, A, G> Ports<E, I, O, A, G> {
         self.groups[i] = None;
         Ok(())
     }
+    /// The client of this line has ended and its last receipt is settled. The
+    /// next one counts its dialogs and packets from one again. The epoch
+    /// ceiling stays, so nothing of the old client fits the new one.
+    pub fn next_client(&mut self, binding: Binding) -> Result<(), Error> {
+        let line = &mut self.lines[binding.slot as usize];
+        // A client of another card, or one which never registered, left no
+        // count here. The next grant of a new card starts empty anyway.
+        if line.owner != Some(binding) {
+            return Ok(());
+        }
+        line.check(binding)?;
+        if line.active.is_some() {
+            return Err(Error::InProgress);
+        }
+        line.last_dialog = 0;
+        line.last_inline = 0;
+        Ok(())
+    }
     pub fn set_group(&mut self, binding: Binding, epoch: u64, group: G) -> Result<(), Error> {
         let i = binding.slot as usize;
         let active = self.lines[i].get_mut(binding, epoch)?;
@@ -396,7 +414,9 @@ impl<E: Entropy, I: Inline, O: Outgoing, A: Incoming, G: dispatch::Ports> dispat
         };
         let allowed = match source {
             Source::Subscription => active.reachable(self.now),
-            Source::Ussi => active.usable(self.now),
+            // An answer goes back as long as the path exists.
+            Source::Sms if answer => active.reachable(self.now),
+            Source::Ussi | Source::Sms => active.usable(self.now),
             _ => false,
         };
         if !allowed
@@ -426,19 +446,7 @@ impl<E: Entropy, I: Inline, O: Outgoing, A: Incoming, G: dispatch::Ports> dispat
         let active = self.lines[i].reserve(binding, epoch, dialog)?;
         let ctx = active.context(dialog, self.now)?;
         let result = self.outgoing[i].outgoing(ctx, number, multi, &mut self.entropy)?;
-        if !Arc::ptr_eq(ctx.profile, &result.profile)
-            || result.multi != multi
-            || result.session.sdp_id != ctx.sdp_id
-            || result.session.me != active.snapshot.path.local()
-            || result.session.pcscf != active.snapshot.peer()
-            || result.session.port != ctx.registration.port
-            || result.session.proxy_port != ctx.registration.proxy_port
-            || result.session.server != ctx.registration.server
-            || result.session.identity != ctx.registration.identity
-            || result.session.contact != ctx.registration.contact
-            || result.session.routes != ctx.registration.routes
-            || result.policy != ctx.policy
-        {
+        if result.multi != multi || !active.outgoing_matches(&ctx, &result) {
             return Err(Error::Stale);
         }
         active.sdp_dialog = Some(dialog);
@@ -516,5 +524,52 @@ impl<E: Entropy, I: Inline, O: Outgoing, A: Incoming, G: dispatch::Ports> dispat
             return None;
         }
         self.groups[i].as_mut()?.group(binding, epoch, dialog)
+    }
+    fn group_queued(
+        &mut self,
+        binding: Binding,
+        epoch: u64,
+        dialog: u64,
+        last_serial: u64,
+    ) -> Result<group::queued::Config, Error> {
+        let i = binding.slot as usize;
+        // An installed synchronous group keeps its own path.
+        let fresh = self.outgoing[i]
+            .fresh()
+            .filter(|_| self.groups[i].is_none())
+            .ok_or(Error::Unsupported)?;
+        let active = self.lines[i].get_mut(binding, epoch)?;
+        if !active.usable(self.now) || active.sdp_dialog != Some(dialog) || active.group_attempted {
+            return Err(Error::Stale);
+        }
+        active.group_attempted = true;
+        let config = group::queued::Config {
+            path: active.snapshot.group_path(),
+            server_port: active.snapshot.ps,
+            last_serial,
+            profile: Arc::clone(active.voice.as_ref().ok_or(Error::Unsupported)?),
+            fresh,
+        };
+        active.group_dialog = Some(dialog);
+        Ok(config)
+    }
+    fn group_outgoing(
+        &mut self,
+        binding: Binding,
+        epoch: u64,
+        dialog: u64,
+        number: &str,
+    ) -> Result<mo::Config, Error> {
+        let i = binding.slot as usize;
+        let active = self.lines[i].get(binding, epoch)?;
+        if active.group_dialog != Some(dialog) || self.groups[i].is_some() {
+            return Err(Error::Stale);
+        }
+        let ctx = active.context(dialog, self.now)?;
+        let result = self.outgoing[i].second(ctx, number, &mut self.entropy)?;
+        if !result.multi || !active.outgoing_matches(&ctx, &result) {
+            return Err(Error::Stale);
+        }
+        Ok(result)
     }
 }

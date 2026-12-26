@@ -15,6 +15,48 @@ use a22x_ims_runtime as rt;
 mod admission;
 pub(crate) use admission::Granted;
 
+/// Keep the application boundary distinct from local datagram submission
+/// and the modem's media receipts. Only fixed classes leave call_trace.
+pub(crate) fn trace_dialog(b: Binding, packet: &str, sent: Option<rt::Outcome>) {
+    let Some(t) = a22x_ims_access::call_trace(packet) else {
+        return;
+    };
+    shape(b, packet, sent);
+    let slot = b.slot as u8 + 1;
+    let stage = match sent {
+        None => "rx",
+        Some(rt::Outcome::Confirmed) => "queued",
+        Some(rt::Outcome::Rejected) => "rejected",
+        Some(rt::Outcome::Unknown) => "unknown",
+    };
+    eprintln!(
+        "a22x-modemd: ims{slot} sip {stage} {:?} {} {:?} rel={} pre={} des={} mandatory={} local={} remote={} confirm={} audio={} audio_c={} multi={}",
+        t.method, t.response, t.via, t.reliable, t.precondition, t.desired, t.mandatory,
+        t.local, t.remote, t.confirm, t.audio, t.audio_connection, t.multiple_media
+    );
+}
+
+/// The terms of a call message in fixed words, on a line of their own. Our
+/// requests get theirs where they leave, because a trial term can change them.
+fn shape(b: Binding, packet: &str, sent: Option<rt::Outcome>) {
+    let stage = match sent {
+        None => "rx",
+        Some(rt::Outcome::Confirmed) if packet.starts_with("SIP/2.0 ") => "sent",
+        Some(_) => return,
+    };
+    if let Some(shape) = a22x_ims_access::run_shape(packet, sent.is_some()) {
+        eprintln!("a22x-modemd: ims{} shape {stage} {shape}", b.slot.number());
+    }
+}
+
+/// A packet or a connection that ends here leaves one line with its class.
+pub(crate) fn dropped(b: Binding, what: &str, why: impl std::fmt::Debug) {
+    eprintln!(
+        "a22x-modemd: ims{} dropped {what} ({why:?})",
+        b.slot.number()
+    );
+}
+
 struct Pending {
     scope: Scope,
     until_ns: u64,
@@ -165,7 +207,19 @@ impl Ingress {
             }
             (initial.ticket, initial.source, initial.packet)
         } else {
-            match native.read(reg, session, now_ns)? {
+            let result = native.read(reg, session, now_ns);
+            for (note, why) in native.take_notes() {
+                use a22x_ims_channel_native::inbound::Note as Stream;
+                match (note, why) {
+                    // Each packet has its own lines already.
+                    (Stream::Received(_) | Stream::Reply(_), _) => {}
+                    (note, Some(why)) => dropped(b, "stream", (note, why)),
+                    (note, None) => {
+                        eprintln!("a22x-modemd: ims{} server stream {note:?}", b.slot.number());
+                    }
+                }
+            }
+            match result.inspect_err(|e| dropped(b, "packet", e))? {
                 None => return Ok(false),
                 Some(Incoming::Registration {
                     ticket,
@@ -176,6 +230,7 @@ impl Ingress {
                     let until_ns = reg
                         .profile(b, scope.registration_epoch, session, now_ns)?
                         .until_ns;
+                    trace_dialog(b, &packet.message, None);
                     self.text = packet.message;
                     self.pending = Some(Pending { scope, until_ns });
                     return Ok(true);

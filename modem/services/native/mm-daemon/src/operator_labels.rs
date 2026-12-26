@@ -56,7 +56,7 @@ impl Observation {
         self.owner.generation != 0 && self.epoch != 0 && self.state.unlocked()
     }
 
-    fn registered(self) -> bool {
+    pub(super) fn registered(self) -> bool {
         matches!(
             (self.state, self.registration),
             (LineState::Home, 1) | (LineState::Roaming, 5)
@@ -69,6 +69,8 @@ pub(super) struct Labels {
     observed: Option<Observation>,
     pub(super) sim: Label,
     pub(super) network: Label,
+    /// The country code of the network in which the line is registered.
+    pub(super) country: Option<u16>,
 }
 
 #[derive(Clone, Copy)]
@@ -89,12 +91,23 @@ impl Labels {
             return Self::default();
         }
         let current = serving.filter(|s| s.observation == observed && observed.registered());
+        let at_home = (observed.state, observed.registration) == (LineState::Home, 1);
+        let country = current
+            .map(|s| s.code)
+            .or(home.filter(|_| at_home))
+            .and_then(|code| code.get(..3)?.parse().ok());
+        let network = match current {
+            Some(s) => Label::resolve(plan, Some(s.code), s.preferred),
+            // Registered at home: the network is the home network of this
+            // very binding. SIM2 has no other source of the serving code.
+            None if at_home => Label::resolve(plan, home, None),
+            None => Label::default(),
+        };
         Self {
             observed: Some(observed),
             sim: Label::resolve(plan, home, None),
-            network: current.map_or_else(Label::default, |s| {
-                Label::resolve(plan, Some(s.code), s.preferred)
-            }),
+            network,
+            country,
         }
     }
 
@@ -175,7 +188,9 @@ mod tests {
         let a = Labels::new(&p, one, Some("00101"), None);
         let b = Labels::new(&p, two, Some("001002"), Some(sample(two)));
         assert_eq!(a.sim(one).unwrap().name, "Alpha");
-        assert!(a.network(one).unwrap().code.is_empty());
+        // Registered at home without a serving code: the home network.
+        assert_eq!(a.network(one).unwrap().code, "00101");
+        assert_eq!(a.network(one).unwrap().name, "Alpha");
         assert_eq!(b.sim(two).unwrap().name, "Beta");
         assert_eq!(b.network(two).unwrap().name, "Guest");
         assert_eq!(b.network(two).unwrap().code, "00103");
@@ -209,6 +224,15 @@ mod tests {
             }),
         );
         let new = Labels::new(&p, event(TWO, Roaming, 5), Some("001002"), None);
+        // The country is that of the network, never that of the card.
+        assert_eq!((old.country, new.country), (Some(1), None));
+        let abroad = event(ONE, Roaming, 5);
+        let serving = ServingCode {
+            code: "25501",
+            ..sample(abroad)
+        };
+        let abroad = Labels::new(&p, abroad, Some("00101"), Some(serving));
+        assert_eq!(abroad.country, Some(255));
         assert_eq!(new.sim.changes(&old.sim), (Some("001002"), Some("Beta")));
         assert_eq!(new.network.changes(&old.network), (Some(""), Some("")));
         let gone = Labels::new(
@@ -278,6 +302,12 @@ mod tests {
         let mismatch = event(ONE, Home, 5);
         let unlocked = Labels::new(&p, mismatch, Some("00101"), Some(sample(mismatch)));
         assert!(unlocked.network.name.is_empty());
+        // Neither roaming nor searching borrows the home network.
+        for (state, registration) in [(Roaming, 5), (Searching, 2), (Home, 2)] {
+            let now = event(TWO, state, registration);
+            let none = Labels::new(&p, now, Some("001002"), None);
+            assert!(none.network.code.is_empty() && none.network.name.is_empty());
+        }
     }
 
     #[test]
@@ -363,10 +393,12 @@ mod tests {
                 assert_eq!(accepted.network.name, "Public");
                 assert_eq!(accepted.network.code, valid);
             }
+            // Without a serving code a home registration shows the home
+            // network under its indexed name, not the preferred label.
             let unavailable = Labels::new(&plan, now, Some("00101"), None);
             assert_eq!(
                 unavailable.network.changes(&lookup("00101").network),
-                (Some(""), Some(""))
+                (None, Some("Alpha"))
             );
             assert_eq!(unavailable.sim.name, "Alpha");
         }

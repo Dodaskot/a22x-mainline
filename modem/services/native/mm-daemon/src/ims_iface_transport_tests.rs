@@ -31,9 +31,19 @@ impl Transport {
             epoch: 9,
             next: 0,
             stopped: false,
+            data_stop: false,
+            open: Default::default(),
+            reserved: 0,
+            untracked: 0,
             interface: None,
+            beside: false,
         };
         (io, root)
+    }
+
+    /// The line whose card the fixture confirms from now on.
+    pub(crate) fn fixture_line(&mut self, owner: Binding) {
+        self.endpoint = Endpoint::JournalOnly(owner);
     }
 }
 
@@ -302,7 +312,7 @@ fn home_secondary_and_op_markers_encode_distinct_operation_codes() {
 #[test]
 fn registration_queries_overlap_shared_operations_but_no_exclusive_claim() {
     use a22x_ims_access::Query;
-    let query = |io: &mut Transport, n| io.access_query(ONE, n, &Query::Identity, u64::MAX);
+    let query = |io: &mut Transport, n| io.access_query(ONE, n, &Query::Identity, true, u64::MAX);
     let (mut io, _) = Transport::interface_fixture(ONE);
     // This fixture has no device, so the marker is retired and none stays.
     assert_eq!(query(&mut io, 1), Err(Error::Unsupported));
@@ -326,4 +336,21 @@ fn registration_queries_overlap_shared_operations_but_no_exclusive_claim() {
     io.settle_interface(bearer, 6).unwrap();
     io.unknown();
     assert!(query(&mut io, 8).is_err());
+}
+
+/// The power hold sees a journaled write as pending from its marker until
+/// its settlement, and counts every reservation.
+#[test]
+fn a_marker_is_a_pending_write_until_it_is_settled() {
+    let (mut io, _) = Transport::interface_fixture(TWO);
+    assert_eq!(io.writes(), (false, 0, 0));
+    let a = io.reserve_interface(TWO, SERIAL).unwrap();
+    assert_eq!(io.writes(), (true, 1, 0));
+    io.confirm_interface(a, SERIAL).unwrap();
+    assert_eq!(io.writes(), (true, 1, 0));
+    io.settle_interface(a, SERIAL).unwrap();
+    assert_eq!(io.writes(), (false, 1, 0));
+    // A failed settlement leaves it pending, as the marker itself.
+    assert_eq!(io.settle_interface(a, SERIAL), Err(Error::Aborted));
+    assert_eq!(io.writes(), (false, 1, 0));
 }

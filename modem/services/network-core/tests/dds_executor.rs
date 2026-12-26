@@ -448,3 +448,251 @@ fn no_effect_without_a_current_grant_and_usable_request_serial() {
     assert_eq!(r.verified, [None; 2]);
     assert_eq!(m.calls.len(), 2);
 }
+
+#[test]
+fn returning_to_lte_requires_a_real_handoff_and_releases_only_the_previous_slot() {
+    for selected in Slot::ALL {
+        let i = selected as usize;
+        let old = Slot::ALL[1 - i];
+        let create = || {
+            let mut m = Model::new(selected);
+            let mut per_slot = [Some(NR); 2];
+            per_slot[i] = Some(LTE);
+            m.scope.preference = Preference::Known {
+                common: None,
+                per_slot,
+            };
+            m
+        };
+        let expected = [
+            Get(old),
+            Get(selected),
+            Set(old, 75, 11),
+            Get(old),
+            Get(selected),
+        ];
+        for previous in [None, Some((6, 0)), Some(LTE), Some(NR)] {
+            for next in [None, Some((6, 0)), Some(LTE), Some(NR)] {
+                for grant in [
+                    Authorization::Denied,
+                    Authorization::Inspect,
+                    Authorization::Apply,
+                ] {
+                    let mut m = create();
+                    let mut per_slot = [previous; 2];
+                    per_slot[i] = next;
+                    m.scope.preference = Preference::Known {
+                        common: None,
+                        per_slot,
+                    };
+                    m.scope.authorization = grant;
+                    let r = release_previous(&mut m, selected, LIMIT);
+                    if grant == Authorization::Apply
+                        && next == Some(LTE)
+                        && matches!(previous, Some(LTE | NR))
+                    {
+                        assert_eq!(r.stop, Stop::Complete);
+                        assert_eq!(r.verified, [Some(LTE); 2]);
+                        assert_eq!(m.calls, expected);
+                    } else {
+                        assert_ne!(r.stop, Stop::Complete);
+                        assert!(m.calls.is_empty());
+                    }
+                }
+            }
+        }
+        for change in [
+            (|s: &mut Scope| s.lane.switches = 0) as fn(&mut Scope),
+            |s| s.previous_down = None,
+            |s| s.selected = None,
+            |s| s.foreign_pending = true,
+            |s| s.preference = Preference::Unknown,
+        ] {
+            let mut m = create();
+            change(&mut m.scope);
+            assert_ne!(
+                release_previous(&mut m, selected, LIMIT).stop,
+                Stop::Complete
+            );
+            assert!(m.calls.is_empty());
+        }
+        for new in [3, 11, 75] {
+            for prior in [3, 11, 75] {
+                let mut m = create();
+                m.radio[i] = new;
+                m.radio[1 - i] = prior;
+                let r = release_previous(&mut m, selected, LIMIT);
+                if (new, prior) == (11, 75) {
+                    assert_eq!(r.stop, Stop::Complete);
+                    assert_eq!(m.calls, expected);
+                } else {
+                    assert_eq!(
+                        r.stop,
+                        if (new, prior) == (11, 11) {
+                            Stop::BothLte
+                        } else {
+                            Stop::OtherModes
+                        }
+                    );
+                    assert_eq!(m.calls, expected[..2]);
+                }
+            }
+        }
+        for n in 1..=5 {
+            let mut m = create();
+            m.corrupt = Some((n, |p| p.binding.generation += 1));
+            let r = release_previous(&mut m, selected, LIMIT);
+            assert_ne!(r.stop, Stop::Complete);
+            assert_eq!(m.calls, expected[..n]);
+            assert_eq!(r.verified, [None; 2]);
+        }
+    }
+}
+
+#[test]
+fn capping_the_selected_line_is_one_explicit_change_with_four_receipts() {
+    for slot in Slot::ALL {
+        let i = slot as usize;
+        let other = Slot::ALL[1 - i];
+        for auth in [
+            Authorization::Denied,
+            Authorization::Inspect,
+            Authorization::Apply,
+        ] {
+            for requested in [None, Some((6, 0)), Some(LTE), Some(NR)] {
+                for peer in [None, Some((6, 0)), Some(LTE), Some(NR)] {
+                    let mut m = Model::new(slot);
+                    m.radio = [11; 2];
+                    m.radio[i] = 75;
+                    let mut per_slot = [peer; 2];
+                    per_slot[i] = requested;
+                    m.scope.preference = Preference::Known {
+                        common: None,
+                        per_slot,
+                    };
+                    m.scope.authorization = auth;
+                    let r = limit_selected(&mut m, slot, LIMIT);
+                    if auth == Authorization::Apply
+                        && requested == Some(LTE)
+                        && matches!(peer, Some(LTE | NR))
+                    {
+                        assert_eq!(r.stop, Stop::Complete);
+                        assert_eq!(r.verified, [Some(LTE); 2]);
+                        assert_eq!(
+                            m.calls,
+                            [
+                                Get(other),
+                                Get(slot),
+                                Set(slot, 75, 11),
+                                Get(other),
+                                Get(slot)
+                            ]
+                        );
+                    } else {
+                        assert_ne!(r.stop, Stop::Complete);
+                        assert!(m.calls.is_empty());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_uncertain_limit_does_not_repeat_or_reenable_5g() {
+    for slot in Slot::ALL {
+        let make = || {
+            let mut m = Model::new(slot);
+            m.radio = [11; 2];
+            m.radio[slot as usize] = 75;
+            m.scope.preference = Preference::Known {
+                common: None,
+                per_slot: [Some(LTE); 2],
+            };
+            m
+        };
+        let mut m = make();
+        // A regular DDS request is not a request to cap the selected line.
+        assert_ne!(execute_selected(&mut m, slot, LIMIT).stop, Stop::Complete);
+        assert_eq!(m.calls.len(), 2);
+        let mut m = make();
+        m.radio[slot as usize] = 11;
+        assert_eq!(limit_selected(&mut m, slot, LIMIT).stop, Stop::BothLte);
+        assert_eq!(m.calls.len(), 2);
+        for error in [SetFailure::Unknown, SetFailure::Rejected] {
+            let mut m = make();
+            m.failed_set = Some((3, error));
+            let r = limit_selected(&mut m, slot, LIMIT);
+            assert_ne!(r.stop, Stop::Complete);
+            assert_eq!(m.calls.len(), 3);
+            assert_eq!(m.calls[2], Set(slot, 75, 11));
+            if error == SetFailure::Unknown {
+                assert_eq!(r.recovery, Recovery::Reconcile);
+                assert_eq!(r.verified, [None; 2]);
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_selection_can_enable_only_the_selected_slot_from_both_lte() {
+    for slot in Slot::ALL {
+        let i = slot as usize;
+        let peer = Slot::ALL[1 - i];
+        for auth in [
+            Authorization::Apply,
+            Authorization::Inspect,
+            Authorization::Denied,
+        ] {
+            for desired in [None, Some(LTE), Some(NR)] {
+                let mut m = Model::new(slot);
+                m.radio = [11, 11];
+                m.scope.authorization = auth;
+                m.scope.preference = Preference::Known {
+                    common: desired,
+                    per_slot: [None; 2],
+                };
+                let report = execute_selected(&mut m, slot, LIMIT);
+                if auth == Authorization::Apply && desired == Some(NR) {
+                    assert_eq!(report.stop, Stop::Complete);
+                    assert_eq!(report.original, [Some(LTE); 2]);
+                    assert_eq!(report.verified[i], Some(NR));
+                    assert_eq!(report.verified[1 - i], Some(LTE));
+                    assert_eq!(
+                        m.calls,
+                        [
+                            Get(peer),
+                            Get(slot),
+                            Set(slot, 11, 75),
+                            Get(peer),
+                            Get(slot)
+                        ]
+                    );
+                } else {
+                    assert_ne!(report.stop, Stop::Complete);
+                    assert!(m.calls.iter().all(|c| matches!(c, Get(_))));
+                }
+            }
+        }
+        let mut m = Model::new(slot);
+        m.radio = [11, 11];
+        m.scope.preference = Preference::Known {
+            common: None,
+            per_slot: [Some(NR); 2],
+        };
+        assert_eq!(execute_selected(&mut m, slot, LIMIT).stop, Stop::BothLte);
+        assert_eq!(m.calls, [Get(peer), Get(slot)]);
+        for error in [SetFailure::Rejected, SetFailure::Unknown] {
+            let mut m = Model::new(slot);
+            m.radio = [11, 11];
+            m.failed_set = Some((3, error));
+            let report = execute_selected(&mut m, slot, LIMIT);
+            assert_ne!(report.stop, Stop::Complete);
+            assert_ne!(report.recovery, Recovery::Manual);
+            assert_eq!(m.calls, [Get(peer), Get(slot), Set(slot, 11, 75)]);
+        }
+    }
+}
+
+#[path = "support/observed.rs"]
+mod observed;

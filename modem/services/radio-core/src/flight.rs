@@ -22,6 +22,12 @@ pub fn airplane(radios: impl IntoIterator<Item = Option<bool>>) -> bool {
 
 /// All fields are required from a single validated snapshot. Do not
 /// synthesize zeroes for absent counters.
+///
+/// "dpm_lost" is no part of it. It says how often the data block had lost its
+/// power in the deep sleep of the phone and was set up again, which is what
+/// every phone does at night. With it, nothing could be asked of SIM2 any
+/// more after the first such sleep: on 24.12. its IMS session was closed at
+/// 04:40, "Define waits (Stale)", and SIM2 had no VoLTE until a reboot.
 pub fn port_ready(mut get: impl FnMut(&str) -> Option<i64>) -> bool {
     get("d17c_ready") == Some(1)
         && [
@@ -34,7 +40,6 @@ pub fn port_ready(mut get: impl FnMut(&str) -> Option<i64>) -> bool {
             "d17q_bad1",
             "d17q_seq0",
             "d17q_bad0",
-            "dpm_lost",
             "irq_rc",
             "sms_bad",
         ]

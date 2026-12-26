@@ -35,7 +35,7 @@ pub fn registration(routes: &[String]) -> ussi::Registration<'_> {
         identity: "sip:caller@example.invalid",
         contact: "<sip:caller@[2001:db8::1]>",
         domain: "example.invalid",
-        server: "synthetic",
+        server: "s",
         me: "2001:db8::1",
         port: 4321,
         pcscf: "2001:db8::2",

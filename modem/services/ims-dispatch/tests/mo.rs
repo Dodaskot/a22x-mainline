@@ -140,6 +140,127 @@ fn local(v: &[Output]) -> usize {
         })
         .count()
 }
+/// Live 24.12.: 100 and then nothing, because the network looked for a phone
+/// in a cellar. No timer between the dialog and the worker ends that call.
+#[test]
+fn a_call_with_a_bare_100_goes_on_until_the_other_phone_is_found() {
+    for slot in Slot::ALL {
+        let (mut t, key, invite) = pending(slot);
+        complete(&mut t, key, Outcome::Confirmed);
+        t.now += 2 * SECOND;
+        let heard = t.now;
+        let trying = answer(&invite, 100).replace(";tag=peer", "");
+        assert!(t
+            .take(Input::Packet {
+                epoch: 1,
+                text: &trying,
+            })
+            .is_empty());
+        for second in 1..=60 {
+            t.now = heard + second * SECOND;
+            let out = t.take(Input::Tick);
+            assert!(
+                !out.iter().any(|o| matches!(
+                    o,
+                    Output::Send {
+                        source: Source::Voice(1),
+                        ..
+                    } | Output::Observe {
+                        value: Feedback::Voice { .. },
+                        ..
+                    }
+                )),
+                "{second}"
+            );
+            flush(&mut t, out);
+        }
+        let ring = t.take(Input::Packet {
+            epoch: 1,
+            text: &answer(&invite, 180),
+        });
+        let ring = flush(&mut t, ring);
+        assert!(ring.iter().any(|o| matches!(
+            o,
+            Output::Observe {
+                value: Feedback::Voice {
+                    report: VoiceReport::Ringing,
+                    ..
+                },
+                ..
+            }
+        )));
+    }
+}
+
+/// The user was told after 10 s that nobody answered. The INVITE arrived all
+/// the same: no phone may go on ringing, and no conversation may stay open.
+#[test]
+fn a_late_answer_to_a_silent_call_is_cancelled_or_released() {
+    for slot in Slot::ALL {
+        for code in [180, 200] {
+            let (mut t, key, invite) = pending(slot);
+            let asked = t.now;
+            complete(&mut t, key, Outcome::Confirmed);
+            let mut seen = Vec::new();
+            while t.now < asked + 10 * SECOND {
+                t.now =
+                    t.d.deadline_ns()
+                        .unwrap()
+                        .min(asked + 10 * SECOND)
+                        .max(t.now + 1);
+                for out in t.take(Input::Tick) {
+                    match out {
+                        Output::Send { key, .. } => {
+                            seen.extend(complete(&mut t, key, Outcome::Confirmed))
+                        }
+                        Output::Cp(intent) => seen.extend(t.accept(intent)),
+                        out => seen.push(out),
+                    }
+                }
+            }
+            let seen = flush(&mut t, seen);
+            let ended = |v: &[Output]| {
+                v.iter()
+                    .filter(|o| {
+                        matches!(
+                            o,
+                            Output::Observe {
+                                value: Feedback::Voice {
+                                    report: VoiceReport::Ended(_),
+                                    ..
+                                },
+                                ..
+                            }
+                        )
+                    })
+                    .count()
+            };
+            assert_eq!(ended(&seen), 1);
+            t.now += 700_000_000;
+            let late = t.take(Input::Packet {
+                epoch: 1,
+                text: &answer(&invite, code),
+            });
+            let (key, text, _) = send(&late);
+            if code == 180 {
+                assert!(text.starts_with("CANCEL "));
+                assert_eq!(header(text, "Call-ID"), header(&invite, "Call-ID"));
+                complete(&mut t, key, Outcome::Confirmed);
+                let end = t.take(Input::Packet {
+                    epoch: 1,
+                    text: &answer(&invite, 487),
+                });
+                assert!(send(&end).1.starts_with("ACK "));
+            } else {
+                assert!(text.starts_with("ACK "));
+                let bye = complete(&mut t, key, Outcome::Confirmed);
+                assert!(send(&bye).1.starts_with("BYE "));
+            }
+            assert_eq!(ended(&late), 0);
+        }
+    }
+}
+
 #[test]
 fn same_read_handles_final_or_provisional_before_the_single_report() {
     for slot in Slot::ALL {
@@ -249,11 +370,25 @@ fn reordered_receipts_do_not_create_a_response_or_reuse_the_invite() {
         ));
     }
 }
+/// The ACK of an answered call is refused, which still costs the registration.
+/// An INVITE which never left the phone does not, see `unsent_voice`.
+fn refused_ack(slot: Slot) -> (Test, Vec<Output>) {
+    let (mut t, key, invite) = pending(slot);
+    complete(&mut t, key, Outcome::Confirmed);
+    let text = answer(&invite, 200);
+    let ack = t.take(Input::Packet {
+        epoch: 1,
+        text: &text,
+    });
+    let (key, text, _) = send(&ack);
+    assert!(text.starts_with("ACK "));
+    let rejected = complete(&mut t, key, Outcome::Rejected);
+    (t, rejected)
+}
 #[test]
 fn failure_observation_is_unique_follows_cleanup_and_only_its_worker_owns_loss() {
     for slot in Slot::ALL {
-        let (mut t, key, _) = pending(slot);
-        let rejected = complete(&mut t, key, Outcome::Rejected);
+        let (mut t, rejected) = refused_ack(slot);
         assert!(!rejected.iter().any(|o| matches!(o, Output::Observe { .. })));
         let v = flush(&mut t, rejected);
         let feedback: Vec<_> = v
@@ -351,8 +486,7 @@ fn confirmed_rejected_and_uncertain_bye_use_the_real_two_second_limit() {
 fn missing_or_late_failure_echo_cannot_republish_or_create_another_operation() {
     for slot in Slot::ALL {
         for late in [false, true] {
-            let (mut t, key, _) = pending(slot);
-            let rejected = complete(&mut t, key, Outcome::Rejected);
+            let (mut t, rejected) = refused_ack(slot);
             let issued = flush(&mut t, rejected);
             assert_eq!(
                 issued
@@ -552,10 +686,15 @@ fn busy_reply(log: &[Output]) -> Key {
                 text,
             },
         ..
-    }] = log
+    }, Output::Publish(Event {
+        serial: None,
+        kind: EventKind::CallerRefused(Some(caller)),
+        ..
+    })] = log
     else {
-        panic!("one independent MT rejection");
+        panic!("one independent MT rejection and one report of it");
     };
+    assert_eq!(caller, "456");
     assert!(text.starts_with("SIP/2.0 486 Busy Here\r\n"));
     assert_eq!(header(text, "Call-ID"), "incoming@ims.invalid");
     assert_eq!(header(text, "CSeq"), "1 INVITE");
@@ -763,14 +902,14 @@ fn incoming_offer_during_final_mo_ack_cannot_vanish_with_the_old_driver() {
                     } | Output::Observe {
                         value: Feedback::Incoming { .. },
                         ..
-                    }
+                    } | Output::Publish(_)
                 )
             })
             .collect();
         assert_eq!(
             mt.len(),
-            1,
-            "incoming offer must not be discarded by MO cleanup"
+            2,
+            "incoming offer must be answered and reported despite MO cleanup"
         );
         let key = busy_reply(&mt);
         assert!(complete(&mut t, key, Outcome::Confirmed).is_empty());
@@ -828,5 +967,48 @@ fn unknown_busy_delivery_fences_both_sides_without_reissuing_either_packet() {
                 Err(Error::WrongState)
             ));
         }
+    }
+}
+
+#[test]
+fn a_caller_refused_on_the_busy_line_is_reported_once_per_attempt() {
+    for slot in Slot::ALL {
+        let mut t = connected(slot);
+        let reports = |out: &[Output]| -> Vec<Option<String>> {
+            out.iter()
+                .filter_map(|o| match o {
+                    Output::Publish(Event {
+                        kind: EventKind::CallerRefused(n),
+                        ..
+                    }) => Some(n.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let ask = |t: &mut Test, text: &str| {
+            let out = t.take(Input::Packet { epoch: 1, text });
+            let found = reports(&out);
+            for o in &out {
+                if let Output::Send { key, .. } = o {
+                    complete(t, *key, Outcome::Confirmed);
+                }
+            }
+            found
+        };
+        let invite = other_call("INVITE");
+        assert_eq!(ask(&mut t, &invite), [Some("456".to_owned())]);
+        // The same attempt repeated, its ACK and a request of a foreign dialog.
+        assert!(ask(&mut t, &invite).is_empty());
+        assert!(ask(&mut t, &other_call("ACK")).is_empty());
+        let foreign = invite.replace("incoming@", "foreign@").replace(
+            "To: <sip:test@ims.invalid>",
+            "To: <sip:test@ims.invalid>;tag=x",
+        );
+        assert!(ask(&mut t, &foreign).is_empty());
+        // A later attempt is another caller, here with a withheld number.
+        let hidden = invite
+            .replace("incoming@", "later@")
+            .replace("CSeq:", "Privacy: id\r\nCSeq:");
+        assert_eq!(ask(&mut t, &hidden), [None]);
     }
 }

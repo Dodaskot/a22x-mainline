@@ -68,6 +68,85 @@ fn talking(multi: bool, extra: &str) -> (Incoming, Binding) {
 }
 
 #[test]
+fn prepared_audio_with_a_ready_peer_waits_only_for_the_matching_prack() {
+    let qos = format!("{SDP}a=curr:qos local sendrecv\r\na=curr:qos remote none\r\na=des:qos mandatory local sendrecv\r\na=des:qos mandatory remote sendrecv\r\n");
+    for slot in [Slot::One, Slot::Two] {
+        for multi in [false, true] {
+            let cfg = config(slot, multi);
+            let b = cfg.owner;
+            let invite = request("INVITE", 1, "Supported: 100rel, precondition\r\n", &qos)
+                .replace("SIP/2.0/UDP", "SIP/2.0/TCP");
+            let (mut c, initial) = Incoming::new(cfg, 0, &invite).unwrap();
+            assert!(
+                matches!(&initial[..], [Intent::Reply(r), Intent::Prepare] if r.starts_with("SIP/2.0 100"))
+            );
+            let progress = c.observe(b, 1, Event::Prepared(true)).unwrap();
+            assert!(matches!(&progress[..], [Intent::Reply(r)]
+                if r.starts_with("SIP/2.0 183") && r.contains("a=curr:qos local sendrecv\r\n")
+                && r.contains("a=curr:qos remote sendrecv\r\n") && !r.contains("a=conf:qos")));
+            assert_eq!(c.phase(), Phase::Early);
+            let bad = request("PRACK", 2, "RAck: 2 1 INVITE\r\n", "");
+            assert!(
+                matches!(&c.observe(b, 2, Event::Request(&bad)).unwrap()[..],
+                [Intent::Reply(r)] if r.starts_with("SIP/2.0 481"))
+            );
+            assert_eq!(c.phase(), Phase::Early);
+            let prack = request("PRACK", 3, "RAck: 1 1 INVITE\r\n", "");
+            let out = c.observe(b, 3, Event::Request(&prack)).unwrap();
+            assert!(
+                matches!(&out[..], [Intent::Reply(ok), Intent::Reply(ring), Intent::CallList{ state: 5, .. }, Intent::Report(Report::Incoming(_))]
+                if ok.starts_with("SIP/2.0 200") && ring.starts_with("SIP/2.0 180"))
+            );
+            assert_eq!(c.phase(), Phase::Ringing);
+            assert!(
+                matches!(&c.observe(b, 4, Event::Request(&prack)).unwrap()[..],
+                [Intent::Reply(r)] if r.starts_with("SIP/2.0 200"))
+            );
+            assert!(matches!(
+                &c.observe(b, 5, Event::Answer).unwrap()[..],
+                [Intent::MediaStart(_)]
+            ));
+        }
+    }
+}
+
+#[test]
+fn no_ring_on_unprepared_or_ambiguous_audio_even_with_prack() {
+    for attrs in [
+        "a=curr:qos local none",
+        "a=curr:qos remote sendrecv",
+        "a=curr:qos local sendrecv-extra",
+        "a=curr:qos local sendrecv\r\na=curr:qos local none",
+        "a=curr:qos local sendrecv\r\na=inactive",
+        "m=video 2306 RTP/AVP 97\r\na=curr:qos local sendrecv",
+    ] {
+        let body = format!("{SDP}a=des:qos mandatory local sendrecv\r\n{attrs}\r\n");
+        let cfg = config(Slot::Two, false);
+        let b = cfg.owner;
+        let invite = request("INVITE", 1, "Require: precondition, 100rel\r\n", &body);
+        let (mut c, _) = Incoming::new(cfg, 0, &invite).unwrap();
+        let progress = c.observe(b, 1, Event::Prepared(true)).unwrap();
+        assert!(
+            matches!(&progress[..], [Intent::Reply(r)] if r.contains("a=conf:qos remote sendrecv"))
+        );
+        let prack = request("PRACK", 2, "RAck: 1 1 INVITE\r\n", "");
+        assert!(matches!(
+            &c.observe(b, 2, Event::Request(&prack)).unwrap()[..],
+            [Intent::Reply(_)]
+        ));
+        assert_eq!(c.phase(), Phase::Early);
+    }
+    let cfg = config(Slot::One, false);
+    let b = cfg.owner;
+    let body = format!("{SDP}a=des:qos mandatory local sendrecv\r\na=curr:qos local sendrecv\r\n");
+    let invite = request("INVITE", 1, "Require: precondition, 100rel\r\n", &body);
+    let (mut c, _) = Incoming::new(cfg, 0, &invite).unwrap();
+    let out = c.observe(b, 1, Event::Prepared(false)).unwrap();
+    assert!(matches!(out.first(), Some(Intent::Reply(r)) if r.starts_with("SIP/2.0 480")));
+    assert_eq!(c.phase(), Phase::Done);
+}
+
+#[test]
 fn separate_bindings_monotonic_time_and_no_replay() {
     let (mut a, one) = call(Slot::One, false, "");
     let (mut b, two) = call(Slot::Two, false, "");
@@ -332,4 +411,97 @@ fn malformed_messages_do_not_change_negotiation() {
     assert!(bye.render(5060, 7, 101, "bad\r\nTest: x").is_err());
     let message = bye.render(5060, 7, 101, "example").unwrap();
     assert!(message.starts_with("BYE sip:contact@example.invalid SIP/2.0\r\n"));
+}
+
+/// Only the INVITE of this call decides. The modem's call list and a call
+/// from the same number without the header stay as they were.
+#[test]
+fn a_forwarded_invite_is_marked_in_the_report_only() {
+    for (extra, forwarded) in [
+        ("", false),
+        (
+            "History-Info: <sip:local@example.invalid>;index=1\r\n",
+            false,
+        ),
+        (
+            "History-Info: <sip:first@example.invalid>;index=1,\
+             <sip:local@example.invalid;cause=302>;index=1.1\r\n",
+            true,
+        ),
+        (
+            "history-info: <sip:first@example.invalid>;index=1\r\n\
+             History-Info: <sip:local@example.invalid;cause=486>;index=1.1\r\n",
+            true,
+        ),
+        (
+            "History-Info: <sip:local@example.invalid?Reason=SIP%3Bcause%3D408>;index=1.1\r\n",
+            true,
+        ),
+        // Answered elsewhere or a plain redirect of the network is no
+        // forwarding by a subscriber.
+        (
+            "History-Info: <sip:local@example.invalid;cause=200>;index=1.1\r\n",
+            false,
+        ),
+        (
+            "History-Info: <sip:local@example.invalid;cause=3021>;index=1.1\r\n",
+            false,
+        ),
+        (
+            "Diversion: <sip:first@example.invalid>;reason=unconditional\r\n",
+            true,
+        ),
+        ("Diversion:\r\n", false),
+    ] {
+        for slot in Slot::ALL {
+            let (mut state, owner) = call(slot, false, extra);
+            let ring = state.observe(owner, 0, Event::Prepared(true)).unwrap();
+            let [Intent::Reply(_), Intent::CallList { number, .. }, Intent::Report(report)] =
+                ring.as_slice()
+            else {
+                panic!("one ring");
+            };
+            assert_eq!(number, "456");
+            let line = if forwarded {
+                "incoming 456;forwarded"
+            } else {
+                "incoming 456"
+            };
+            assert_eq!(report.to_string(), line, "{extra}");
+        }
+    }
+}
+
+/// Only a parameter of the Contact itself names the server of a conference.
+#[test]
+fn a_conference_server_is_marked_and_an_ordinary_contact_is_not() {
+    for (contact, conference) in [
+        ("<sip:room@example.invalid>;isfocus", true),
+        (
+            "<sip:room@example.invalid;gr>;+g.3gpp.icsi-ref=\"x;y\";IsFocus",
+            true,
+        ),
+        (
+            "\"A, B\" <sip:room@example.invalid>;isfocus;expires=9",
+            true,
+        ),
+        ("<sip:room@example.invalid;isfocus>", false),
+        ("<sip:isfocus@example.invalid>;text=\";isfocus\"", false),
+        ("<sip:room@example.invalid>;isfocused", false),
+    ] {
+        let extra = format!("Contact: {contact}\r\n");
+        for slot in Slot::ALL {
+            let (mut state, owner) = call(slot, false, &extra);
+            let ring = state.observe(owner, 0, Event::Prepared(true)).unwrap();
+            let Some(Intent::Report(report)) = ring.last() else {
+                panic!("one report");
+            };
+            let mark = if conference { ";conference" } else { "" };
+            assert_eq!(
+                report.to_string(),
+                format!("incoming 456{mark}"),
+                "{contact}"
+            );
+        }
+    }
 }

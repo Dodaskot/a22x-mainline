@@ -80,6 +80,7 @@ pub(in super::super) struct Protected {
     pub(in super::super) client: u16,
     pub(in super::super) proxy: u16,
     pub(in super::super) server: Box<str>,
+    pub(in super::super) naming: a22x_ims_access::Naming,
 }
 
 impl Protected {
@@ -287,6 +288,7 @@ impl Values for Once<'_> {
                 client_port: data.client,
                 proxy_port: data.proxy,
                 server: &data.server,
+                naming: data.naming,
             },
         ))
     }

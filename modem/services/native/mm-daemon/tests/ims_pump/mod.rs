@@ -692,7 +692,8 @@ fn pipe_receipt_never_confirms_an_external_command_or_retries_unknown() {
                 |_, _| Some(7),
                 |_, _, _| panic!("blocked by Unknown")
             ),
-            Err(Error::InProgress)
+            // The trace below has the refusal of this one action.
+            Ok(())
         );
         assert_eq!(
             *p.trace.borrow(),
@@ -780,6 +781,9 @@ fn control_verdict_and_next_step_never_share_a_journal_key() {
         let mut next = event(slot, Route::Execute);
         next.notice.operation = Some(Operation::Cp { key, step: 1 });
         next.notice.kind = NoticeKind::Action(Output::Cp(cp::Intent {
+            outgoing_start: None,
+            closes: false,
+            sound: None,
             binding,
             token: cp::Token {
                 serial: key.serial,

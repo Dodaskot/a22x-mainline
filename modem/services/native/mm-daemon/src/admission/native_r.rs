@@ -158,3 +158,28 @@ impl Profile {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{bytes, MAX_ELF};
+    use std::fs::{metadata, OpenOptions};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    #[test]
+    fn a_program_may_have_exactly_the_size_limit() {
+        let path = std::env::temp_dir().join(format!("a22x-elf-limit-{}", std::process::id()));
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o700)
+            .open(&path)
+            .unwrap();
+        let uid = metadata(&path).unwrap().uid();
+        let read = || bytes(&path, uid, Some(0o700), MAX_ELF).map(|b| b.len() as u64);
+        file.set_len(MAX_ELF).unwrap();
+        assert!(read().is_ok_and(|n| n == 6 << 20));
+        file.set_len(MAX_ELF + 1).unwrap();
+        assert!(read().is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
+}

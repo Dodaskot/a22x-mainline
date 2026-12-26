@@ -3,6 +3,7 @@ use a22x_ims_worker::{
     marker::{Bound, Marker},
     registration::{
         Action, Kind, Lease, Loss, Reason, ResultOf, State, READY_RADIO_RECHECK, RETRY,
+        UNKNOWN_CARD,
     },
     session::Network,
     Binding, Clock, Error, Slot, SECOND,
@@ -302,12 +303,35 @@ fn deactivation_drain_and_escalation() {
 }
 
 #[test]
+fn a_card_which_was_accepted_once_keeps_the_usual_pace() {
+    let mut s = State::new(ONE, at(0), Memory::default()).unwrap();
+    online(&mut s, at(0), 100);
+    let mut a = Vec::new();
+    s.removed(ONE, s.epoch(), at(0), Loss::Deactivated, true, &mut a)
+        .unwrap();
+    let mut time = 32;
+    for delay in RETRY.into_iter().chain([900, 900]) {
+        s.tick(ONE, at(time), false, &mut a).unwrap();
+        s.complete(s.pending().unwrap(), at(time), ResultOf::Refused, &mut a)
+            .unwrap();
+        s.complete(s.pending().unwrap(), at(time), ResultOf::Withdrawn, &mut a)
+            .unwrap();
+        time += delay;
+        s.tick(ONE, at(time - 1), false, &mut a).unwrap();
+        assert!(s.pending().is_none(), "{delay}");
+    }
+    s.tick(ONE, at(time), false, &mut a).unwrap();
+    assert!(s.pending().is_some());
+}
+
+#[test]
 fn backoff_caps_for_definite_refusal_only() {
     let mut s = State::new(ONE, at(0), Memory::default()).unwrap();
     let mut a = Vec::new();
     s.sample(ONE, at(0), network(true, 1, 2)).unwrap();
     let mut time = 0;
-    for delay in RETRY.into_iter().chain([900]) {
+    // Never accepted: some quick tries, then one an hour.
+    for delay in RETRY.into_iter().chain([UNKNOWN_CARD, UNKNOWN_CARD]) {
         s.tick(ONE, at(time), false, &mut a).unwrap();
         s.complete(s.pending().unwrap(), at(time), ResultOf::Refused, &mut a)
             .unwrap();

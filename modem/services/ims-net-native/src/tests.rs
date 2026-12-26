@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Synthetic port only. No file descriptors or Linux adapter are opened.
 use super::*;
+mod retirement;
+mod unfinished;
+mod v4;
 use controller::{
     Controller,
     Readiness::{Ready, Waiting},
@@ -116,8 +119,10 @@ fn alias_is_exactly_link_local_and_two_validated_slots() {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Action {
+    Retire,
     Configure(Setting),
     Add(u32),
+    Refresh(u32),
     Remove,
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -130,11 +135,16 @@ enum Damage {
     Source,
 }
 struct Fake {
+    evidence: retirement::Evidence,
     owner: Binding,
     lease: Option<Lease>,
-    attrs: [u32; 6],
+    attrs: [u32; 8],
     routes: Vec<Route>,
+    /// Remaining lifetime of each route of `routes`, by destination.
+    left: std::collections::HashMap<Ipv6Addr, u32>,
     foreign: Option<Ipv6Addr>,
+    /// Destinations whose entry has lost its preferred source.
+    orphans: Vec<Ipv6Addr>,
     stopped: bool,
     log: Vec<Action>,
     failure: Option<(usize, Damage)>,
@@ -142,14 +152,25 @@ struct Fake {
     replace_before: Option<usize>,
 }
 
+/// Two of the settings are one knob.
+fn place(which: Setting) -> usize {
+    match which {
+        Setting::Rest => Setting::Pause as usize,
+        _ => which as usize,
+    }
+}
+
 impl Default for Fake {
     fn default() -> Self {
         Self {
+            evidence: Default::default(),
             owner: owner(1),
             lease: Some(lease(1)),
-            attrs: [1, 1, 0, 0, 0, 0],
+            attrs: [1, 1, 0, 0, 0, 4, 3600, 0],
             routes: vec![],
+            left: Default::default(),
             foreign: None,
+            orphans: vec![],
             stopped: false,
             log: vec![],
             failure: None,
@@ -189,23 +210,28 @@ impl Port for Fake {
         Ok(self.owner.clone())
     }
     fn setting(&self, which: Setting) -> Result<u32> {
-        Ok(self.attrs[which as usize])
+        Ok(self.attrs[place(which)])
     }
     fn configure(&mut self, which: Setting) -> Result<()> {
         self.effect(Action::Configure(which), |p| {
-            p.attrs[which as usize] = which.value()
+            p.attrs[place(which)] = which.value()
         })
     }
-    fn lease(&self, owner: &Binding) -> Result<Option<Lease>> {
+    fn leases(&self, owner: &Binding) -> Result<Leases> {
         assert!(&self.owner == owner);
-        Ok(self.lease)
+        Ok(Leases {
+            usable: self.lease,
+            multiple: self.evidence.multiple(owner),
+        })
     }
     fn route(&self, r: Route) -> Result<Match> {
         assert!(r.iface == self.owner.iface);
         Ok(if self.foreign == Some(r.peer) {
             Match::Foreign
+        } else if self.orphans.contains(&r.peer) {
+            Match::Orphan
         } else if self.routes.contains(&r) {
-            Match::Exact
+            Match::Exact(self.left.get(&r.peer).copied().unwrap_or(42))
         } else if self.routes.iter().any(|v| v.peer == r.peer) {
             Match::Foreign
         } else {
@@ -221,13 +247,46 @@ impl Port for Fake {
             .peers
             .contains(&Some(r.peer)));
         assert!(self.lease.unwrap().source == r.source);
-        assert!(self.attrs == Setting::ORDER.map(Setting::value));
+        let mut set = Setting::ORDER.map(Setting::value);
+        // The questions of a line which has waited for long are rare.
+        if self.attrs[place(Setting::Rest)] == Setting::Rest.value() {
+            set[place(Setting::Rest)] = Setting::Rest.value();
+        }
+        assert!(self.attrs == set);
         assert_eq!(self.route(r)?, Match::Missing);
-        self.effect(Action::Add(valid_s), |p| p.routes.push(r))
+        self.effect(Action::Add(valid_s), |p| {
+            p.routes.push(r);
+            p.left.insert(r.peer, valid_s);
+        })
+    }
+    fn refresh(&mut self, r: Route, valid_s: u32) -> Result<()> {
+        assert!(matches!(self.route(r)?, Match::Exact(_)));
+        assert!(self.lease.unwrap().source == r.source);
+        self.effect(Action::Refresh(valid_s), |p| {
+            p.left.insert(r.peer, valid_s);
+        })
     }
     fn remove(&mut self, r: Route) -> Result<()> {
-        assert_eq!(self.route(r)?, Match::Exact);
-        self.effect(Action::Remove, |p| p.routes.retain(|v| *v != r))
+        assert!(matches!(self.route(r)?, Match::Exact(_) | Match::Orphan));
+        self.effect(Action::Remove, |p| {
+            if p.orphans.contains(&r.peer) {
+                p.orphans.retain(|v| *v != r.peer);
+                p.routes.retain(|v| v.peer != r.peer)
+            } else {
+                p.routes.retain(|v| *v != r)
+            }
+        })
+    }
+    fn primary_capture(&self, owner: &Binding) -> Result<cid3::Snapshot> {
+        self.evidence.capture(owner)
+    }
+    fn retire(&mut self, owner: &Binding, plan: &cid3::Plan) -> Result<()> {
+        assert!(plan.targets(owner.iface.index));
+        let old = plan.remove();
+        assert!(self.owner == *owner && self.routes.is_empty());
+        self.effect(Action::Retire, |p| {
+            p.lease = p.evidence.retire(owner, old);
+        })
     }
     fn stopping(&self) -> bool {
         self.stopped
@@ -240,18 +299,18 @@ fn stable_lane_is_idempotent_and_stop_releases_only_service_routes() {
         let mut c = Controller::new(mode);
         let mut p = Fake::default();
         assert_eq!(c.tick(&mut p), Ok(Ready));
-        assert_eq!(p.log[..6], Setting::ORDER.map(Action::Configure));
-        assert_eq!(p.log[6..], [Action::Add(42); 2]);
+        assert_eq!(p.log[..8], Setting::ORDER.map(Action::Configure));
+        assert_eq!(p.log[8..], [Action::Add(42); 2]);
         assert_eq!(c.tick(&mut p), Ok(Ready));
-        assert_eq!(p.log.len(), 8);
+        assert_eq!(p.log.len(), 10);
         p.stopped = true;
         assert_eq!(c.stop(&mut p), Ok(()));
         assert_eq!(c.stop(&mut p), Ok(()));
         if mode == Mode::Service {
-            assert_eq!(p.log[8..], [Action::Remove; 2]);
+            assert_eq!(p.log[10..], [Action::Remove; 2]);
             assert!(p.routes.is_empty());
         } else {
-            assert_eq!(p.log.len(), 8);
+            assert_eq!(p.log.len(), 10);
             assert_eq!(p.routes.len(), 2);
         }
     }
@@ -273,12 +332,12 @@ fn one_shot_waits_only_for_slaac_and_rejects_rebinding() {
     for _ in 0..7 {
         assert_eq!(c.tick(&mut p), Ok(Waiting))
     }
-    assert_eq!(p.log.len(), 6);
+    assert_eq!(p.log.len(), 8);
     assert_eq!(c.failed(Fault::Missing), Exit::Unknown);
     p.owner = owner(2);
     p.lease = Some(lease(2));
     assert_eq!(c.tick(&mut p), Err(Fault::Stale));
-    assert_eq!(p.log.len(), 6);
+    assert_eq!(p.log.len(), 8);
 }
 
 #[test]
@@ -302,7 +361,7 @@ fn changed_lifetime_before_dispatch_or_stop_never_delivers() {
             _ => p.owner.iface.inode += 1,
         }
         assert_eq!(c.stop(&mut p), Err(Fault::Stale));
-        assert_eq!(p.log.len(), 8);
+        assert_eq!(p.log.len(), 10);
     }
 }
 
@@ -316,8 +375,8 @@ fn uncertainty_latches_at_every_mutation_including_last_release() {
         Damage::Inode,
         Damage::Source,
     ] {
-        for mutation in 1..=10 {
-            if damage == Damage::Source && !(7..=8).contains(&mutation) {
+        for mutation in 1..=12 {
+            if damage == Damage::Source && !(9..=10).contains(&mutation) {
                 continue;
             }
             let mut c = Controller::new(Mode::Service);
@@ -325,7 +384,7 @@ fn uncertainty_latches_at_every_mutation_including_last_release() {
                 failure: Some((mutation, damage)),
                 ..Fake::default()
             };
-            if mutation <= 8 {
+            if mutation <= 10 {
                 assert_eq!(c.tick(&mut p), Err(Fault::Unknown))
             } else {
                 assert_eq!(c.tick(&mut p), Ok(Ready));
@@ -349,7 +408,7 @@ fn new_alias_never_reuses_old_source_even_if_iid_is_identical() {
     assert_eq!(c.tick(&mut p), Ok(Ready));
     p.owner = owner(2);
     assert_eq!(c.tick(&mut p), Ok(Waiting));
-    assert_eq!(p.log[8..], [Action::Remove; 2]);
+    assert_eq!(p.log[10..], [Action::Remove; 2]);
     assert!(p.routes.is_empty());
     p.lease = Some(lease(2));
     assert_eq!(c.tick(&mut p), Ok(Ready));
@@ -380,7 +439,7 @@ fn replacement_index_or_inode_cannot_inherit_source_or_ownership() {
             p.owner.iface.inode += 1
         }
         assert_eq!(c.tick(&mut p), Ok(Waiting));
-        assert_eq!(p.log.len(), 8);
+        assert_eq!(p.log.len(), 10);
         assert_eq!(c.stop(&mut p), Ok(()));
         assert_eq!(p.routes.len(), 2);
     }
@@ -409,7 +468,7 @@ fn preexisting_and_foreign_entries_are_never_adopted_or_replaced() {
     assert_eq!(c.tick(&mut p), Ok(Ready));
     p.foreign = Some(global(1, 4));
     assert_eq!(c.stop(&mut p), Ok(()));
-    assert_eq!(p.log[8..], [Action::Remove]);
+    assert_eq!(p.log[10..], [Action::Remove]);
     assert!(p.routes.len() == 1 && p.routes[0].peer == global(1, 4));
 }
 
@@ -419,10 +478,40 @@ fn no_reapply_on_external_policy_drift_and_lifetimes_stay_finite() {
     let mut p = Fake::default();
     p.lease.as_mut().unwrap().valid_s = u32::MAX;
     assert_eq!(c.tick(&mut p), Ok(Ready));
-    assert_eq!(p.log[6..], [Action::Add(MAX_ROUTE_SECONDS); 2]);
+    assert_eq!(p.log[8..], [Action::Add(MAX_ROUTE_SECONDS); 2]);
     p.attrs[0] = 1;
     assert_eq!(c.tick(&mut p), Err(Fault::Stale));
-    assert_eq!(p.log.len(), 8);
+    assert_eq!(p.log.len(), 10);
+}
+
+#[test]
+fn a_link_taken_down_with_its_session_is_set_up_again() {
+    for alias in [1, 2] {
+        let mut c = Controller::new(Mode::Service);
+        let mut p = Fake::default();
+        assert_eq!(c.tick(&mut p), Ok(Ready));
+        let done = p.log.len();
+        // Down: the kernel drops the address and the routes.
+        p.attrs[Setting::Up as usize] = 0;
+        p.routes.clear();
+        p.lease = None;
+        p.owner = owner(alias);
+        assert_eq!(c.tick(&mut p), Ok(Waiting));
+        assert_eq!(p.log[done..], [Action::Configure(Setting::Up)]);
+        // The address of the ended session cannot come back.
+        p.lease = Some(lease(1));
+        assert_eq!(c.tick(&mut p), Ok(Waiting));
+        p.lease = Some(lease(2));
+        assert_eq!(c.tick(&mut p), Ok(Ready));
+        assert!(p.routes.iter().all(|r| r.source == lease(2).source));
+        assert_eq!(p.log[done + 1..], [Action::Add(42), Action::Add(42)]);
+    }
+    // The one-shot lane has no life of its own: SIM2's owner decides.
+    let mut c = Controller::new(Mode::Sim2Once);
+    let mut p = Fake::default();
+    assert_eq!(c.tick(&mut p), Ok(Ready));
+    p.attrs[Setting::Up as usize] = 0;
+    assert_eq!(c.tick(&mut p), Err(Fault::Stale));
 }
 
 fn simulate(mode: Mode, fixture: Result<Fake>, stop_at: u64) -> (Exit, Vec<u64>) {
@@ -441,7 +530,8 @@ fn simulate(mode: Mode, fixture: Result<Fake>, stop_at: u64) -> (Exit, Vec<u64>)
             assert!(!d.is_zero());
             waits.push(d.as_secs());
             now.set(now.get() + d.as_secs());
-            assert!(now.get() < 100);
+            assert!(now.get() < 1000);
+            false
         },
         || Duration::from_secs(now.get()),
     );
@@ -470,13 +560,17 @@ fn one_shot_has_one_open_and_a_bounded_read_only_wait() {
     };
     assert_eq!(
         simulate(mode, Ok(unavailable), 20),
-        (Exit::Unavailable, vec![2; 6])
+        (Exit::Unavailable, vec![2, 2, 2, 2, 2, 2, 2, 1])
     );
     let pending = Fake {
         lease: None,
         ..Fake::default()
     };
-    assert_eq!(simulate(mode, Ok(pending), 20), (Exit::Unknown, vec![2; 6]));
+    // Its own settings are all read back: late, but nothing is uncertain.
+    assert_eq!(
+        simulate(mode, Ok(pending), 20),
+        (Exit::Unfinished, vec![2, 2, 2, 2, 2, 2, 2, 1])
+    );
     let cancelled = Fake {
         lease: None,
         ..Fake::default()
@@ -486,7 +580,7 @@ fn one_shot_has_one_open_and_a_bounded_read_only_wait() {
         (Exit::Unknown, vec![2; 2])
     );
     let uncertain = Fake {
-        failure: Some((7, Damage::LostAck)),
+        failure: Some((9, Damage::LostAck)),
         ..Fake::default()
     };
     assert_eq!(simulate(mode, Ok(uncertain), 20), (Exit::Unknown, vec![]));
@@ -500,7 +594,7 @@ fn foreground_loop_parks_after_unknown_and_verifies_orderly_shutdown() {
         (Exit::Success, vec![5, 5])
     );
     let stop_changed = Fake {
-        failure: Some((10, Damage::Alias)),
+        failure: Some((12, Damage::Alias)),
         ..Fake::default()
     };
     assert_eq!(
@@ -512,7 +606,7 @@ fn foreground_loop_parks_after_unknown_and_verifies_orderly_shutdown() {
         ..Fake::default()
     };
     assert_eq!(simulate(mode, Ok(lost), 8), (Exit::Unknown, vec![1; 8]));
-    let no_alias = Fake {
+    let no_alias = || Fake {
         owner: Binding {
             iface: owner(1).iface,
             alias: None,
@@ -520,9 +614,32 @@ fn foreground_loop_parks_after_unknown_and_verifies_orderly_shutdown() {
         ..Fake::default()
     };
     assert_eq!(
-        simulate(mode, Ok(no_alias), 10),
-        (Exit::Success, vec![5, 5])
+        simulate(mode, Ok(no_alias()), 10),
+        (Exit::Success, vec![1; 10])
     );
+    // Nothing happens for long: no reason to look every second any more.
+    let (exit, waits) = simulate(mode, Ok(no_alias()), 300);
+    assert_eq!(exit, Exit::Success);
+    assert_eq!(waits[..120], [1; 120]);
+    assert_eq!(waits[120..], [5; 36]);
+}
+
+/// The kernel does not report the name of a new session on a link which is
+/// there already. On 24 December it was seen 4 s late, while the network mode
+/// of SIM1 was changing, and the questions for a router were lost.
+#[test]
+fn a_new_session_on_an_old_link_is_seen_within_a_second() {
+    for old in [0, 30, 119] {
+        let mut p = Fake {
+            owner: Binding {
+                iface: owner(1).iface,
+                alias: None,
+            },
+            ..Fake::default()
+        };
+        p.lease = None;
+        assert_eq!(unfinished::seen(p, old), old + 1);
+    }
 }
 
 #[test]
@@ -542,7 +659,7 @@ fn unchanged_alias_requires_forward_source_generation_after_loss() {
     p.lease = Some(lease(3));
     assert_eq!(c.tick(&mut p), Ok(Ready));
     assert_eq!(
-        p.log[12..],
+        p.log[14..],
         [
             Action::Remove,
             Action::Remove,
@@ -554,4 +671,102 @@ fn unchanged_alias_requires_forward_source_generation_after_loss() {
     p.lease.as_mut().unwrap().source.created += 1 << 31;
     assert_eq!(c.tick(&mut p), Ok(Waiting));
     assert!(p.routes.is_empty());
+}
+
+#[test]
+fn service_renews_its_routes_at_half_life_and_not_before() {
+    let mut c = Controller::new(Mode::Service);
+    let mut p = Fake::default();
+    assert_eq!(c.tick(&mut p), Ok(Ready));
+    assert_eq!(p.log[8..], [Action::Add(42); 2]);
+    // More than half of the 42 s lifetime left: nothing to do.
+    for left in [42, 30, 22] {
+        p.left.values_mut().for_each(|v| *v = left);
+        assert_eq!(c.tick(&mut p), Ok(Ready));
+        assert_eq!(p.log.len(), 10);
+    }
+    // At half-life both entries are renewed in place, never re-created.
+    p.left.values_mut().for_each(|v| *v = 21);
+    assert_eq!(c.tick(&mut p), Ok(Ready));
+    assert_eq!(p.log[10..], [Action::Refresh(42); 2]);
+    assert_eq!(p.routes.len(), 2);
+    assert!(p.left.values().all(|v| *v == 42));
+    // Renewed: the next tick has nothing to do.
+    assert_eq!(c.tick(&mut p), Ok(Ready));
+    assert_eq!(p.log.len(), 12);
+    // Only one due: only that one.
+    *p.left.get_mut(&global(1, 5)).unwrap() = 3;
+    assert_eq!(c.tick(&mut p), Ok(Ready));
+    assert_eq!(p.log[12..], [Action::Refresh(42)]);
+    // The lane still releases them on stop.
+    p.stopped = true;
+    assert_eq!(c.stop(&mut p), Ok(()));
+    assert!(p.routes.is_empty());
+}
+
+#[test]
+fn one_shot_renews_existing_identical_routes_instead_of_refusing() {
+    // A later call for the same lane finds the routes of the first one.
+    let configured = || Fake {
+        attrs: Setting::ORDER.map(Setting::value),
+        routes: vec![
+            route(),
+            Route {
+                peer: global(1, 5),
+                ..route()
+            },
+        ],
+        left: [(global(1, 4), 7), (global(1, 5), 40)]
+            .into_iter()
+            .collect(),
+        ..Fake::default()
+    };
+    let mut c = Controller::new(Mode::Sim2Once);
+    let mut p = configured();
+    assert_eq!(c.tick(&mut p), Ok(Ready));
+    // No setting written, nothing added or removed: both lifetimes renewed.
+    assert_eq!(p.log, [Action::Refresh(42); 2]);
+    assert_eq!(p.routes.len(), 2);
+    assert!(p.left.values().all(|v| *v == 42));
+    assert_eq!(
+        simulate(Mode::Sim2Once, Ok(configured()), 20),
+        (Exit::Success, vec![])
+    );
+
+    // One lapsed, one still there: add the one, renew the other.
+    let mut p = configured();
+    p.routes.retain(|r| r.peer != global(1, 4));
+    let mut c = Controller::new(Mode::Sim2Once);
+    assert_eq!(c.tick(&mut p), Ok(Ready));
+    assert_eq!(p.log, [Action::Add(42), Action::Refresh(42)]);
+
+    // Anything not exactly ours is still never touched.
+    let mut p = configured();
+    p.foreign = Some(global(1, 5));
+    let mut c = Controller::new(Mode::Sim2Once);
+    assert_eq!(c.tick(&mut p), Err(Fault::Busy));
+    assert!(p.log.is_empty());
+    // An entry for an older source of the same lane is someone else's.
+    let mut p = configured();
+    p.routes[0].source = lease(2).source;
+    let mut c = Controller::new(Mode::Sim2Once);
+    assert_eq!(c.tick(&mut p), Err(Fault::Busy));
+    assert!(p.log.is_empty());
+}
+
+#[test]
+fn a_renewal_without_proof_of_the_new_lifetime_is_uncertain() {
+    for damage in [Damage::MissingReadback, Damage::LostAck, Damage::Source] {
+        let mut c = Controller::new(Mode::Service);
+        let mut p = Fake::default();
+        assert_eq!(c.tick(&mut p), Ok(Ready));
+        p.left.values_mut().for_each(|v| *v = 10);
+        p.failure = Some((11, damage));
+        assert_eq!(c.tick(&mut p), Err(Fault::Unknown));
+        assert_eq!(c.failed(Fault::Busy), Exit::Unknown);
+        assert_eq!(p.log[10..], [Action::Refresh(42)]);
+        // Latched: no further effect, not even the second renewal.
+        assert_eq!(c.tick(&mut p), Err(Fault::Unknown));
+        assert_eq!(p.log.len(), 11);
+    }
 }

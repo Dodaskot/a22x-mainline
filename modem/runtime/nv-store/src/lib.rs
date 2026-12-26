@@ -97,9 +97,12 @@ pub fn relative_ok(rest: &str) -> bool {
         })
 }
 
-/// All files of the modem by their full name.
+/// All files of the modem by their full name, and the size of drive `Z:`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct Store(BTreeMap<String, Vec<u8>>, BTreeSet<String>);
+pub struct Store(BTreeMap<String, Vec<u8>>, BTreeSet<String>, Option<u32>);
+
+/// The unit in which the modem is told the size of a drive: 8 sectors of 512.
+pub const DISK_UNIT: u64 = 4096;
 
 /// At most this many directories, which may be empty.
 pub const MAX_DIRS: usize = 48;
@@ -135,6 +138,20 @@ impl Store {
             return Err(Error::TooMany);
         }
         self.1.insert(path.to_owned());
+        Ok(())
+    }
+
+    /// Size of drive `Z:` in units of `DISK_UNIT`, as `statfs` gives it for
+    /// the mounted settings partition. The modem asks for it (DISKINFO).
+    pub fn disk(&self) -> Option<u32> {
+        self.2
+    }
+
+    pub fn set_disk(&mut self, units: u32) -> Result<()> {
+        if units == 0 {
+            return Err(Error::Invalid);
+        }
+        self.2 = Some(units);
         Ok(())
     }
 

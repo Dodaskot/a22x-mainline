@@ -1,4 +1,4 @@
-/* A22x SCO voice adapter. The graph thread only moves floats between explicit
+/* SPDX-License-Identifier: GPL-2.0-or-later */ /* A22x SCO voice adapter. The graph thread only moves floats between explicit
  * mono HFP ports and two bounded single-producer/single-consumer queues.
  * The main thread does sample-rate conversion and nonblocking PCM transfers.
  * There is no digital sidetone or path from speaker back to microphone. */

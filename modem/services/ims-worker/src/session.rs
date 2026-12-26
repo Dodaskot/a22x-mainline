@@ -24,16 +24,13 @@ pub struct Session {
     backup: Option<Ipv6Addr>,
 }
 
-fn valid(address: Ipv6Addr) -> bool {
-    !(address.is_unspecified()
-        || address.is_loopback()
-        || address.is_multicast()
-        || address.to_ipv4_mapped().is_some())
-}
+use crate::address::{same_version, usable as valid};
 
 impl Session {
     pub fn new(local: Ipv6Addr, primary: Ipv6Addr, backup: Option<Ipv6Addr>) -> Option<Self> {
-        if !valid(local) || !valid(primary) || backup.is_some_and(|p| !valid(p)) {
+        // The path to a proxy has the IP version of its own address.
+        let reachable = |p: Ipv6Addr| valid(p) && same_version(local, p);
+        if !valid(local) || !reachable(primary) || backup.is_some_and(|p| !reachable(p)) {
             return None;
         }
         Some(Self {

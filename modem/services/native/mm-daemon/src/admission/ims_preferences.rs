@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Read-only IMS selection for the paired owner. An unavailable preference
 //! denies IMS admission locally. It must not terminate MM or disable CS.
-use super::{bytes, mark, metadata, missing, regular, require, stamp, Fail, Profile, Result, Slot, Stamp};
+use super::super::missing;
+use super::{bytes, mark, metadata, regular, require, stamp, Fail, Profile, Result, Slot, Stamp};
 use a22x_ims_line_native::{Line, VoiceRow};
 use a22x_ims_runtime::Binding;
 use a22x_profile_index::{voice, Voice, MAX_DATA_BYTES};
 use a22x_profile_service::Home;
-use std::fs::OpenOptions;
+use std::fs::{Metadata, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::path::Path;
 
 const VOICE: &str = "etc/a22x/voice-sim";
 const VOLTE: &str = "etc/a22x/volte";
+/// The choice of one line, made in the settings, wins over the one above.
+/// Two files, so that a change of one line leaves the other client running.
+const MODEM_STATE: &str = "var/lib/a22x-modem";
+const VOLTE_LINE: [&str; 2] = ["var/lib/a22x-modem/volte-1", "var/lib/a22x-modem/volte-2"];
 // Without a voice choice the line of the data SIM carries calls, else SIM1.
 // Without a VoLTE choice VoLTE is on (W08/W09: a new system works at once).
 const DATA: &str = "etc/a22x/data-sim";
@@ -24,7 +30,12 @@ const SECOND: &str = "run/a22x-selected/lib/a22x-volte2/media-stock.json";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Preferences {
     pub(crate) selected: Slot,
+    // Outbound defaults choose where to dial. They do not designate
+    // the only subscription allowed to receive a cellular registration.
+    per_line: bool,
     pub(crate) switch_on: bool,
+    /// Switched off during a conversation, which still keeps its line.
+    held: bool,
     pub(crate) radio_blocked: bool,
     voice: Option<Stamp>,
     data: Option<Stamp>,
@@ -38,14 +49,54 @@ impl Preferences {
     /// Compare immediately before the action. The caller still checks its
     /// Binding, current MM generation, deadlines and operation journal.
     pub(crate) fn confirm(&self, profile: &Profile) -> Result<()> {
-        require(*self == profile.ims_preferences()?)
+        let current = if self.per_line {
+            profile.ims_line_preferences(self.selected)?
+        } else {
+            profile.ims_preferences()?
+        };
+        require(*self == if self.held { current.held() } else { current })
+    }
+
+    /// For a line whose IMS does not use the cell. Both switches are about
+    /// the cell, so a change of them does not end anything there.
+    pub(crate) fn over_wifi(self) -> Self {
+        Self {
+            switch_on: true,
+            held: false,
+            radio_blocked: false,
+            volte: None,
+            flight: None,
+            ..self
+        }
+    }
+
+    fn held(self) -> Self {
+        Self {
+            switch_on: true,
+            held: !self.switch_on,
+            ..self
+        }
+    }
+
+    /// What a conversation on this line goes on with after the choice of
+    /// VoLTE, and nothing else, has changed since `old`. Flight mode, a new
+    /// writer or another profile are never postponed.
+    pub(crate) fn during_call(self, old: Self) -> Option<Self> {
+        let rest = Self {
+            volte: old.volte,
+            switch_on: old.switch_on,
+            held: old.held,
+            ..self
+        };
+        (self.per_line && rest == old && old.switch_on && !old.radio_blocked).then(|| self.held())
     }
 
     fn unchanged(&self, profile: &Profile) -> Result<()> {
         require(
             present(profile, VOICE)? == self.voice
                 && (self.voice.is_some() || present(profile, DATA)? == self.data)
-                && present(profile, VOLTE)? == self.volte
+                && volte(profile, self.per_line.then_some(self.selected))?.map(|(id, _)| id)
+                    == self.volte
                 && marker(profile)? == self.flight
                 && profile.media_indices()?[self.selected as usize] == self.media
                 && mark(&metadata(
@@ -55,10 +106,28 @@ impl Preferences {
     }
 }
 
-fn setting(profile: &Profile, name: &str) -> Result<(Stamp, Vec<u8>)> {
+/// One no-follow observation per lookup. Only ENOENT selects a default.
+/// A second independent walk still brackets every settings snapshot.
+fn lookup(profile: &Profile, path: &Path) -> Result<Option<Metadata>> {
+    profile.parents(path)?;
+    match path.symlink_metadata() {
+        Ok(md) => Ok(Some(md)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(Fail::Policy),
+    }
+}
+
+fn present(profile: &Profile, name: &str) -> Result<Option<Stamp>> {
+    Ok(lookup(profile, &profile.root.join(name))?
+        .as_ref()
+        .map(mark))
+}
+
+fn optional(profile: &Profile, name: &str) -> Result<Option<(Stamp, Vec<u8>)>> {
     let path = profile.root.join(name);
-    profile.parents(&path)?;
-    let m = path.symlink_metadata().map_err(|_| Fail::Policy)?;
+    let Some(m) = lookup(profile, &path)? else {
+        return Ok(None);
+    };
     let mode = m.mode() & 0o7777;
     // The existing data-file contract permits owner-managed settings with
     // group/other read bits. No executable, special or extra write bits.
@@ -67,24 +136,21 @@ fn setting(profile: &Profile, name: &str) -> Result<(Stamp, Vec<u8>)> {
     let id = mark(&m);
     let value = bytes(&path, profile.uid, Some(mode), 4)?;
     require(stamp(&path)? == id)?;
-    Ok((id, value))
+    Ok(Some((id, value)))
 }
 
-/// The stamp of a setting, or None when the user never made that choice.
-fn present(profile: &Profile, name: &str) -> Result<Option<Stamp>> {
-    let path = profile.root.join(name);
-    profile.parents(&path)?;
-    if missing(&path) {
-        return Ok(None);
+fn volte(profile: &Profile, line: Option<Slot>) -> Result<Option<(Stamp, Vec<u8>)>> {
+    let own = match line {
+        // Without the directory there is no choice of a line yet.
+        Some(slot) if !missing(&profile.root.join(MODEM_STATE)) => {
+            optional(profile, VOLTE_LINE[slot as usize])?
+        }
+        _ => None,
+    };
+    match own {
+        Some(choice) => Ok(Some(choice)),
+        None => optional(profile, VOLTE),
     }
-    stamp(&path).map(Some)
-}
-
-fn optional(profile: &Profile, name: &str) -> Result<Option<(Stamp, Vec<u8>)>> {
-    if present(profile, name)?.is_none() {
-        return Ok(None);
-    }
-    setting(profile, name).map(Some)
 }
 
 fn slot(value: &[u8]) -> Result<Slot> {
@@ -96,17 +162,12 @@ fn slot(value: &[u8]) -> Result<Slot> {
 }
 
 fn marker(profile: &Profile) -> Result<Option<Stamp>> {
-    let path = profile.root.join(FLIGHT);
-    profile.parents(&path)?;
-    match path.symlink_metadata() {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(Fail::Policy),
-        Ok(m) => {
-            regular(&m, profile.uid, m.mode() & 0o7777)?;
-            require(m.mode() & 0o7133 == 0 && m.len() == 0)?;
-            Ok(Some(mark(&m)))
-        }
-    }
+    let Some(m) = lookup(profile, &profile.root.join(FLIGHT))? else {
+        return Ok(None);
+    };
+    regular(&m, profile.uid, m.mode() & 0o7777)?;
+    require(m.mode() & 0o7133 == 0 && m.len() == 0)?;
+    Ok(Some(mark(&m)))
 }
 
 // One allocation, cleared on every exit including failed reads and parsing.
@@ -200,6 +261,30 @@ fn checked_line<'a>(
 impl Profile {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn ims_preferences(&self) -> Result<Preferences> {
+        self.read_ims_preferences(None)
+    }
+
+    /// Whether VoLTE is on for this slot, and for one without a choice.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn volte_now(&self, slot: Slot) -> Option<(bool, bool)> {
+        let on = |line| match volte(self, line).ok()?.as_ref().map(|(_, v)| v.as_slice()) {
+            None | Some(b"on" | b"on\n") => Some(true),
+            Some(b"off" | b"off\n") => Some(false),
+            Some(_) => None,
+        };
+        Some((on(Some(slot))?, on(None)?))
+    }
+
+    /// Where the settings keep the choice of one line.
+    pub(crate) fn volte_choice(&self, slot: Slot) -> std::path::PathBuf {
+        self.root.join(VOLTE_LINE[slot as usize])
+    }
+
+    pub(crate) fn ims_line_preferences(&self, slot: Slot) -> Result<Preferences> {
+        self.read_ims_preferences(Some(slot))
+    }
+
+    fn read_ims_preferences(&self, line: Option<Slot>) -> Result<Preferences> {
         self.ims_authority()?;
         let writer = mark(&metadata(self.writer_lock.as_ref().ok_or(Fail::Policy)?)?);
         let voice_choice = optional(self, VOICE)?;
@@ -211,9 +296,10 @@ impl Profile {
             (Some((_, value)), _) | (None, Some((_, value))) => slot(value)?,
             (None, None) => Slot::One,
         };
+        let selected = line.unwrap_or(selected);
         let voice = voice_choice.map(|(id, _)| id);
         let data = data_choice.map(|(id, _)| id);
-        let volte_choice = optional(self, VOLTE)?;
+        let volte_choice = volte(self, line)?;
         let switch_on = match volte_choice.as_ref().map(|(_, v)| v.as_slice()) {
             None => true,
             Some(b"on" | b"on\n") => true,
@@ -222,9 +308,11 @@ impl Profile {
         };
         let volte = volte_choice.map(|(id, _)| id);
         let flight = marker(self)?;
-        let result = Preferences {
+        let mut result = Preferences {
             selected,
+            per_line: line.is_some(),
             switch_on,
+            held: false,
             radio_blocked: flight.is_some(),
             voice,
             data,
@@ -235,6 +323,12 @@ impl Profile {
         };
         self.ims_authority()?;
         result.unchanged(self)?;
+        // Validate the default files on each read. A new valid default
+        // does not revoke a worker bound to this exact slot and HOME.
+        if line.is_some() {
+            result.voice = None;
+            result.data = None;
+        }
         Ok(result)
     }
 
@@ -303,6 +397,13 @@ impl Profile {
     }
 }
 
+/// Synthetic files for a bench of the whole manager: both lines admitted,
+/// no worker and no node.
+#[cfg(test)]
+pub(crate) fn bench_profile() -> Profile {
+    tests::bench()
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::super::JOURNAL;
@@ -346,7 +447,9 @@ mod tests {
         for (binding, other, port) in [(ONE, TWO, 6110), (TWO, ONE, 6210)] {
             let prefs = Preferences {
                 selected: binding.slot,
+                per_line: false,
                 switch_on: true,
+                held: false,
                 radio_blocked: false,
                 voice: Some(stamp(1)),
                 data: None,
@@ -479,6 +582,15 @@ mod tests {
         p.acquire_writer().unwrap();
         p
     }
+    pub(super) fn bench() -> Profile {
+        let mut p = pair();
+        p.mode_read = true;
+        DirBuilder::new()
+            .mode(0o700)
+            .create(p.root.join(MODEM_STATE))
+            .unwrap();
+        p
+    }
     fn pair() -> Profile {
         synthetic(table("6110").as_bytes(), table("6210").as_bytes())
     }
@@ -491,6 +603,212 @@ mod tests {
             dst.metadata().unwrap().mode() & 0o7777,
         );
         fs::rename(src, dst).unwrap();
+    }
+
+    #[test]
+    #[ignore = "isolated synthetic UID 0 / GID 0"]
+    fn both_registrations_survive_a_valid_default_change_but_still_check_policy() {
+        let p = pair();
+        let a = p.ims_line_preferences(Slot::One).unwrap();
+        let b = p.ims_line_preferences(Slot::Two).unwrap();
+        assert!(a.selected == Slot::One && b.selected == Slot::Two);
+        assert!(a.switch_on && b.switch_on && !a.radio_blocked && !b.radio_blocked);
+        assert!(p.ims_preferences().unwrap().selected == Slot::One);
+        put(&p.root.join(VOICE), b"2\n", 0o600);
+        assert!(p.ims_preferences().unwrap().selected == Slot::Two);
+        a.confirm(&p).unwrap();
+        b.confirm(&p).unwrap();
+        put(&p.root.join(VOICE), b"3", 0o600);
+        assert!(a.confirm(&p).is_err() && b.confirm(&p).is_err());
+        put(&p.root.join(VOICE), b"2", 0o600);
+        a.confirm(&p).unwrap();
+        b.confirm(&p).unwrap();
+        put(&p.root.join(VOLTE), b"on?", 0o600);
+        assert!(a.confirm(&p).is_err() && b.confirm(&p).is_err());
+        put(&p.root.join(VOLTE), b"off", 0o600);
+        assert!(a.confirm(&p).is_err() && b.confirm(&p).is_err());
+        for slot in Slot::ALL {
+            assert!(!p.ims_line_preferences(slot).unwrap().switch_on);
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated synthetic UID 0 / GID 0"]
+    fn a_volte_choice_during_a_call_waits_for_its_end() {
+        let p = pair();
+        DirBuilder::new()
+            .mode(0o700)
+            .create(p.root.join(MODEM_STATE))
+            .unwrap();
+        for slot in Slot::ALL {
+            let line = || p.ims_line_preferences(slot).unwrap();
+            let old = line();
+            put(&p.volte_choice(slot), b"off\n", 0o644);
+            assert!(old.confirm(&p).is_err() && !line().switch_on);
+            let kept = line().during_call(old).unwrap();
+            assert!(kept.switch_on && kept != line());
+            kept.confirm(&p).unwrap();
+            // Every further look at the same choice agrees with the first.
+            assert!(line().during_call(kept) == Some(kept));
+            // Switched on again before the end: nothing is left to do.
+            put(&p.volte_choice(slot), b"on\n", 0o644);
+            assert!(kept.confirm(&p).is_err());
+            assert!(line().during_call(kept) == Some(line()));
+            // Flight mode and the other SIM are no such choice.
+            let old = line();
+            put(&p.volte_choice(slot), b"off\n", 0o644);
+            put(&p.root.join(FLIGHT), b"", 0o600);
+            assert!(line().during_call(old).is_none());
+            fs::remove_file(p.root.join(FLIGHT)).unwrap();
+            assert!(line().during_call(old).is_some());
+            let other = Slot::ALL[1 - slot as usize];
+            let other = p.ims_line_preferences(other).unwrap();
+            assert!(other.during_call(old).is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated synthetic UID 0 / GID 0"]
+    fn the_volte_choice_of_one_line_leaves_the_other_client_alone() {
+        let p = pair();
+        let lines = || Slot::ALL.map(|s| p.ims_line_preferences(s).unwrap());
+        // No directory, then an empty one: the choice of the phone counts.
+        assert!(lines().iter().all(|l| l.switch_on));
+        DirBuilder::new()
+            .mode(0o700)
+            .create(p.root.join(MODEM_STATE))
+            .unwrap();
+        let [one, two] = lines();
+        put(&p.volte_choice(Slot::Two), b"off\n", 0o644);
+        // Only the worker of the second line loses its decision.
+        one.confirm(&p).unwrap();
+        assert!(two.confirm(&p).is_err());
+        let [one, two] = lines();
+        assert!(one.switch_on && !two.switch_on);
+        // The choice of the whole phone still carries the first line only.
+        put(&p.root.join(VOLTE), b"off\n", 0o600);
+        assert!(one.confirm(&p).is_err());
+        two.confirm(&p).unwrap();
+        put(&p.volte_choice(Slot::One), b"on\n", 0o644);
+        let [one, two] = lines();
+        assert!(one.switch_on && !two.switch_on);
+        assert!(!p.ims_preferences().unwrap().switch_on);
+        // An unreadable choice stops this line, not the other one.
+        put(&p.volte_choice(Slot::Two), b"maybe", 0o644);
+        assert!(p.ims_line_preferences(Slot::Two).is_err());
+        one.confirm(&p).unwrap();
+        fs::remove_file(p.volte_choice(Slot::Two)).unwrap();
+        assert!(!p.ims_line_preferences(Slot::Two).unwrap().switch_on);
+    }
+
+    #[test]
+    #[ignore = "isolated synthetic UID 0 / GID 0"]
+    fn network_services_need_the_exact_word_of_the_administrator() {
+        use a22x_line_services::Allowed;
+        let p = pair();
+        assert_eq!(p.line_services(), Allowed::Nothing);
+        let path = p.root.join("etc/a22x/line-services");
+        for (word, allowed) in [
+            (b"read\n".as_slice(), Allowed::Read),
+            (b"read", Allowed::Read),
+            (b"change\n", Allowed::Change),
+            (b"change", Allowed::Change),
+            (b"", Allowed::Nothing),
+            (b"yes\n", Allowed::Nothing),
+            (b"Change\n", Allowed::Nothing),
+            (b"change \n", Allowed::Nothing),
+            (b"change\nread\n", Allowed::Nothing),
+        ] {
+            put(&path, word, 0o644);
+            assert_eq!(p.line_services(), allowed);
+        }
+        put(&path, b"change\n", 0o666);
+        assert_eq!(p.line_services(), Allowed::Nothing);
+        fs::remove_file(&path).unwrap();
+        symlink(p.root.join(VOICE), &path).unwrap();
+        assert_eq!(p.line_services(), Allowed::Nothing);
+    }
+
+    /// A new installation has several calls on one SIM. The file can only take
+    /// that away, and an unclear file does.
+    #[test]
+    #[ignore = "isolated synthetic UID 0 / GID 0"]
+    fn several_calls_on_one_sim_are_on_until_the_file_says_no() {
+        let p = pair();
+        let path = p.root.join("var/lib/a22x-modem/ims-groups");
+        let folder = path.parent().unwrap();
+        if !folder.exists() {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o755)
+                .create(folder)
+                .unwrap();
+        }
+        assert!(p.ims_groups());
+        for (text, on) in [
+            (b"1\n".as_slice(), true),
+            (b"0\n", false),
+            (b"off\n", false),
+            (b"1", false),
+            (b"", false),
+            (b"1\n1\n", false),
+        ] {
+            put(&path, text, 0o644);
+            assert_eq!(p.ims_groups(), on, "{text:?}");
+        }
+        put(&path, b"1\n", 0o666);
+        assert!(!p.ims_groups(), "writable by others");
+        fs::remove_file(&path).unwrap();
+        symlink(p.root.join(VOICE), &path).unwrap();
+        assert!(!p.ims_groups());
+        fs::remove_file(&path).unwrap();
+        assert!(p.ims_groups());
+    }
+
+    #[test]
+    #[ignore = "isolated synthetic UID 0 / GID 0"]
+    fn a_carrier_table_of_the_administrator_replaces_that_of_the_release() {
+        let p = pair();
+        assert!(p.access_points().is_none() && p.carrier_profiles().is_none());
+        let shared = p.root.join("run/a22x/share/a22x");
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(&shared)
+            .unwrap();
+        put(&shared.join("access-points"), b"release", 0o644);
+        assert_eq!(p.access_points(), Some(Ok(b"release".to_vec())));
+        assert!(p.carrier_profiles().is_none());
+        let own = p.root.join("etc/a22x/access-points");
+        put(&own, b"own", 0o600);
+        assert_eq!(p.access_points(), Some(Ok(b"own".to_vec())));
+        // Empty, or open to others: still not that of the release.
+        put(&own, b"", 0o644);
+        assert_eq!(p.access_points(), Some(Ok(Vec::new())));
+        put(&own, b"own", 0o666);
+        assert_eq!(p.access_points(), Some(Err(())));
+        fs::remove_file(&own).unwrap();
+        symlink(shared.join("access-points"), &own).unwrap();
+        assert_eq!(p.access_points(), Some(Err(())));
+        fs::remove_file(&own).unwrap();
+        assert_eq!(p.access_points(), Some(Ok(b"release".to_vec())));
+    }
+
+    #[test]
+    #[ignore = "isolated synthetic UID 0 / GID 0"]
+    fn replacing_either_immutable_profile_revokes_the_paired_seal() {
+        for target in [FIRST, SECOND] {
+            let p = pair();
+            let a = p.ims_line_preferences(Slot::One).unwrap();
+            let b = p.ims_line_preferences(Slot::Two).unwrap();
+            assert!(a.media != b.media);
+            a.confirm(&p).unwrap();
+            b.confirm(&p).unwrap();
+            // The common package is admitted as an immutable pair. Hot
+            // replacement of a SIM does not replace these files.
+            replace(&p, target);
+            assert!(a.confirm(&p).is_err() && b.confirm(&p).is_err());
+        }
     }
 
     #[test]
@@ -776,5 +1094,37 @@ mod tests {
         }
         let p = synthetic(b"{}", b"{}");
         assert!(!p.ims_line(ONE, HOME).unwrap().policy().from_profile);
+    }
+
+    #[test]
+    #[ignore = "isolated synthetic UID 0 / GID 0"]
+    fn both_live_lines_recheck_ancestors_and_the_data_fallback_on_every_pass() {
+        let p = pair();
+        fs::remove_file(p.root.join(VOICE)).unwrap();
+        put(&p.root.join(DATA), b"1\n", 0o600);
+        let live = Slot::ALL.map(|s| p.ims_line_preferences(s).unwrap());
+        let check = |allowed| {
+            for prefs in &live {
+                assert_eq!(prefs.confirm(&p).is_ok(), allowed);
+            }
+        };
+        check(true);
+        // A valid outbound change is independent of the two registrations.
+        put(&p.root.join(DATA), b"2\n", 0o600);
+        check(true);
+        put(&p.root.join(DATA), b"x\n", 0o600);
+        check(false);
+        put(&p.root.join(DATA), b"2\n", 0o600);
+        check(true);
+        let parent = p.root.join("etc");
+        fs::set_permissions(&parent, Permissions::from_mode(0o770)).unwrap();
+        check(false);
+        fs::set_permissions(&parent, Permissions::from_mode(0o700)).unwrap();
+        check(true);
+        // All leaf and mutable directory identities are unchanged.
+        let moved = p.root.join("moved");
+        fs::rename(&parent, &moved).unwrap();
+        symlink(&moved, &parent).unwrap();
+        check(false);
     }
 }

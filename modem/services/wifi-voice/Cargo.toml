@@ -1,0 +1,19 @@
+[package]
+name = "a22x-wifi-voice"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "GPL-2.0-or-later"
+description = "Sound of a call over Wi-Fi: codec, microphone and speaker in the session of the user"
+
+[dependencies]
+a22x-ims-rtp = { path = "../ims-rtp" }
+libc = "=0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

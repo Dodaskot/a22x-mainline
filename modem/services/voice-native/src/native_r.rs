@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Native R screen and HFP admission. No modem operation or bus activation.
+//! The calls and SIMs published by the MM service, as the screen worker needs
+//! them. The HFP file admission is only in the `native-r` build. No modem
+//! operation or bus activation.
+#[cfg(feature = "native-r")]
 mod files;
+#[cfg(feature = "native-r")]
 mod policy;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use files::{hfp_program, system, Seal};
+#[cfg(feature = "native-r")]
+pub(crate) use files::{hfp_program, system};
 
-use crate::bus::{Bus, DBUS, ROOT};
 use crate::{invalid, sensor::OUTPUT, Result};
 use dbus::arg::{ArgType, Array, Dict, Iter};
 use dbus::{Message, Path};
@@ -24,13 +28,9 @@ const SMS: &str = "/org/freedesktop/ModemManager1/SMS/";
 const MAX_OBJECTS: usize = 256;
 const SHAPE: &str = "unexpected MM authority snapshot";
 
-// Check the PID supplied by the existing voice parent before opening any
-// process handle. The unique name must still be current after pinning.
-pub fn initial_owner(bus: &Bus, mm: &str, pid: u32) -> Result<bool> {
-    let (uid,): (u32,) = bus.call(DBUS, ROOT, DBUS, "GetConnectionUnixUser", (mm,), 220)?;
-    let (actual,): (u32,) = bus.call(DBUS, ROOT, DBUS, "GetConnectionUnixProcessID", (mm,), 220)?;
-    Ok(uid == 0 && pid > 1 && actual == pid)
-}
+/// MM call states used here.
+const ACTIVE: i32 = 4;
+const TERMINATED: i32 = 7;
 
 type Object = Path<'static>;
 type Line = (Object, u32, u64, u32);
@@ -48,7 +48,7 @@ pub fn read_calls(msg: &Message) -> Result<Vec<Object>> {
         return Err(invalid(SHAPE));
     }
     let paths: Array<'_, Object, Iter<'_>> = value.read().map_err(|_| invalid(SHAPE))?;
-    Ok(paths.take(2).collect())
+    Ok(paths.take(MAX_OBJECTS).collect())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -134,33 +134,42 @@ impl Snapshot {
         Ok(())
     }
 
-    fn earpiece(&self, probe: &impl Probe) -> Result<bool> {
-        let mut calls = self
-            .children
+    fn calls(&self) -> impl Iterator<Item = &(Object, Child)> {
+        self.children
             .iter()
-            .filter(|(path, _)| path.starts_with(CALL));
-        let Some((call, (slot, _, false))) = calls.next() else {
+            .filter(|(path, _)| path.starts_with(CALL))
+    }
+
+    /// Exactly one accepted call on either SIM. An ended call stays listed
+    /// until an application deletes it, and does not count. A second live
+    /// call in any state, also a ringing one, needs the screen.
+    fn earpiece(&self, probe: &impl Probe) -> Result<bool> {
+        let mut active = None;
+        for (call, (slot, _, pending)) in self.calls() {
+            match probe.state(call)? {
+                TERMINATED => {}
+                ACTIVE if active.is_none() && !pending => active = Some((call, slot)),
+                _ => return Ok(false),
+            }
+        }
+        let Some((active, line)) = active else {
             return Ok(false);
         };
-        if calls.next().is_some() {
-            return Ok(false);
-        }
-        for (modem, (_, s, _, flags)) in &self.lines {
+        for (modem, (_, slot, _, flags)) in &self.lines {
             // A locked/absent SIM has no authority row or Voice property.
-            if flags & 1 == 0 || flags & 32 != 0 {
+            if flags & 1 == 0 {
                 return Ok(false);
             }
-            let expected = if s == slot {
-                std::slice::from_ref(call)
-            } else {
-                &[]
-            };
-            if probe.calls(modem)? != expected {
+            let listed = probe.calls(modem)?;
+            if listed.contains(active) != (slot == line) {
                 return Ok(false);
             }
-        }
-        if probe.state(call)? != 4 {
-            return Ok(false);
+            // A call from before a radio restart has no authority row.
+            for call in &listed {
+                if !self.calls().any(|(path, _)| path == call) && probe.state(call)? != TERMINATED {
+                    return Ok(false);
+                }
+            }
         }
         for key in OUTPUT {
             if probe.audio(key)? {

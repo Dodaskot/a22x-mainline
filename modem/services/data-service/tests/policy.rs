@@ -455,3 +455,281 @@ fn a_new_card_must_not_reuse_the_previous_automatic_profile() {
     let mut u = service.confirm(replacement, 25 * S, s, apn()).unwrap();
     assert!(matches!(u.effects.pop(),Some(Effect::Switch{op,..}) if op.binding==replacement));
 }
+
+#[test]
+fn secondary_lte_after_submitted_requires_its_new_binding_dwell_and_apn() {
+    fn sample(now: u64, b: Binding, profile: Binding) -> Snapshot {
+        let mut s = cut(now, TWO, ONE);
+        let two = s.lines[1].as_mut().unwrap();
+        two.binding = b;
+        two.rat = net::PacketRat::Lte;
+        two.registration = Some(bearer::Registration {
+            binding: b,
+            packet: 6,
+            advertised: 5,
+        });
+        two.profile = net::ProfileWork::Submitted(profile);
+        s.files.session = None;
+        s.files.status.pdn = Some(0);
+        s.files.lane.as_mut().unwrap().phase = 0;
+        s
+    }
+    let mut service = service();
+    let _ = service.observe(TWO, S, sample(S, TWO, TWO)).unwrap();
+    let b = Binding {
+        generation: TWO.generation + 1,
+        ..TWO
+    };
+    let _ = service.bind(b).unwrap();
+    let _ = service.observe(b, 2 * S, sample(2 * S, b, TWO)).unwrap();
+    let _ = service.observe(b, 3 * S, sample(3 * S, b, b)).unwrap();
+    for (when, apn, switch) in [
+        (3 * S + S / 2 - 1, true, false),
+        (3 * S + S / 2, false, false),
+        (4 * S, true, true),
+    ] {
+        let apn = apn.then(|| net::Apn::new(6, "example", "", "").unwrap());
+        let u = service.confirm(b, when, sample(when, b, b), apn).unwrap();
+        assert_eq!(u.effects.len(), usize::from(switch));
+        if switch {
+            assert!(
+                matches!(u.effects[0], Effect::Switch { op, from } if op.binding==b && from.slot==Slot::One)
+            );
+        }
+    }
+}
+
+fn packet_cut(at: u64, mono: u64, rat: net::PacketRat) -> Snapshot {
+    let mut sample = cut(at, TWO, ONE);
+    sample.files.monotonic_ms = mono;
+    sample.lines[1].as_mut().unwrap().rat = rat;
+    sample
+}
+
+#[test]
+fn secondary_packet_dwell_requires_both_clocks_after_each_rat_transition() {
+    use net::PacketRat::{Lte, Other, Standalone};
+    let classes = [Other(1), Other(2), Other(3), Lte, Standalone];
+    for start in classes {
+        for target in classes {
+            if target == start {
+                continue;
+            }
+            for sleep in [false, true] {
+                let mut s = service();
+                let _ = s.observe(ONE, S, packet_cut(S, 1000, start)).unwrap();
+                // Every old class would already have matured.
+                let at = 12 * S;
+                let mono = 12_000;
+                let _ = s.observe(ONE, at, packet_cut(at, mono, target)).unwrap();
+                let ms = if matches!(target, Lte | Standalone) {
+                    500
+                } else {
+                    10_000
+                };
+                let delay = ms * 1_000_000;
+                let boot = if sleep {
+                    at + delay + 30 * S
+                } else {
+                    at + delay - 1
+                };
+                let ticks = mono + ms - u64::from(sleep);
+                let profile = || Some(net::Apn::new(6, "example", "", "").unwrap());
+                let early = s
+                    .confirm(TWO, boot, packet_cut(boot, ticks, target), profile())
+                    .unwrap();
+                assert!(
+                    early.effects.is_empty(),
+                    "early {start:?}→{target:?}, suspend={sleep}"
+                );
+                let now = boot + 1_000_000;
+                let done = s
+                    .confirm(TWO, now, packet_cut(now, mono + ms, target), profile())
+                    .unwrap();
+                assert!(
+                    matches!(done.effects.as_slice(),[Effect::Switch{op,..}] if op.binding==TWO),
+                    "late {start:?}→{target:?}, suspend={sleep}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn standalone_cannot_switch_after_a_torn_confirmation_or_an_unresolved_profile() {
+    use net::PacketRat::*;
+    for cause in [
+        "rat", "packet", "roaming", "absent", "disabled", "pending", "owner", "card", "proof",
+        "flight", "data", "apn",
+    ] {
+        let mut s = service();
+        let _ = s.observe(ONE, S, packet_cut(S, 1000, Standalone)).unwrap();
+        let at = 2 * S;
+        let mut cut = packet_cut(at, 2000, Standalone);
+        let line = cut.lines[1].as_mut().unwrap();
+        let mut apn = Some(net::Apn::new(6, "example", "", "").unwrap());
+        match cause {
+            "rat" => line.rat = Lte,
+            "packet" => line.registration = None,
+            "roaming" => line.registration.as_mut().unwrap().advertised = 5,
+            "absent" => line.present = false,
+            "disabled" => line.profile = net::ProfileWork::Disabled,
+            "pending" => line.profile = net::ProfileWork::Pending,
+            "owner" => line.profile = net::ProfileWork::Submitted(ONE),
+            "card" => line.ready = false,
+            "proof" => line.rat = Unconfirmed,
+            "flight" => cut.files.radio_on = false,
+            "data" => cut.files.mobile_enabled = false,
+            "apn" => apn = None,
+            _ => unreachable!(),
+        }
+        let result = s.confirm(TWO, at, cut, apn).unwrap();
+        assert!(
+            result.effects.is_empty() && s.pending().is_none(),
+            "{cause}"
+        );
+        if cause != "apn" {
+            let _ = s
+                .observe(ONE, 3 * S, packet_cut(3 * S, 3000, Standalone))
+                .unwrap();
+            let at = 3 * S + S / 2 - 1;
+            let early = s
+                .confirm(
+                    TWO,
+                    at,
+                    packet_cut(at, 3499, Standalone),
+                    Some(net::Apn::new(6, "example", "", "").unwrap()),
+                )
+                .unwrap();
+            assert!(early.effects.is_empty(), "{cause}");
+        }
+    }
+}
+
+#[test]
+fn changed_rat_at_confirm_starts_both_clocks_with_the_new_cut_only() {
+    use net::PacketRat::{Lte, Other, Standalone};
+    for (old, new, wait) in [
+        (Lte, Standalone, 500),
+        (Standalone, Lte, 500),
+        (Standalone, Other(3), 10000),
+        (Other(3), Standalone, 500),
+    ] {
+        let mut s = service();
+        let _ = s.observe(ONE, S, packet_cut(S, 1000, old)).unwrap();
+        let profile = || Some(net::Apn::new(6, "example", "", "").unwrap());
+        for (elapsed, release) in [(0, false), (wait - 1, false), (wait, true)] {
+            let at = 12 * S + elapsed * 1_000_000;
+            let out = s
+                .confirm(TWO, at, packet_cut(at, 12_000 + elapsed, new), profile())
+                .unwrap();
+            assert_eq!(
+                out.effects.len(),
+                usize::from(release),
+                "{old:?}→{new:?} after {elapsed}"
+            );
+            if release {
+                assert!(matches!(out.effects[0],Effect::Switch{op,..} if op.binding==TWO));
+            }
+        }
+    }
+}
+
+/// Only one card is in the phone and it is not the chosen one. Its data comes
+/// up by the ordinary way, for as long as the chosen card is away. The choice
+/// of the user is not rewritten and nothing waits for the empty slot.
+#[test]
+fn the_only_card_gets_the_data_until_the_chosen_one_is_back() {
+    for (alone, away) in [(TWO, ONE), (ONE, TWO)] {
+        let only = |at: u64, physical| {
+            let mut s = cut(at, alone, physical);
+            s.files.stand_in = true;
+            s.lines[away.slot as usize] = None;
+            s
+        };
+        let mut service = Service::default();
+        let _ = service.bind(alone).unwrap();
+        let mut moved = None;
+        for step in 1..=200 {
+            let at = 40 * S + step * S / 5;
+            let _ = service.observe(alone, at, only(at, away)).unwrap();
+            assert_eq!(service.selected(), Some(alone.slot));
+            assert_eq!(service.stored_choice(), Some(away.slot));
+            assert!(!service.choice_unsettled());
+            let apn = (alone == TWO).then(|| net::Apn::new(6, "data.test", "", "").unwrap());
+            let at = at + 1;
+            let out = service.confirm(alone, at, only(at, away), apn).unwrap();
+            assert!(!out.effects.iter().any(|e| matches!(e, Effect::Store(_))));
+            if let [Effect::Switch { op, from }] = out.effects.as_slice() {
+                assert_eq!((op.binding, from.slot), (alone, away.slot));
+                moved = Some((*op, at + 1));
+                break;
+            }
+        }
+        let (op, at) = moved.expect("the only card never got the data");
+        let _ = service
+            .complete(op, at, Outcome::Confirmed, only(at, alone))
+            .unwrap();
+        assert_eq!(service.owner(), Some(alone.slot));
+
+        // The chosen card is back: its choice counts again, unasked.
+        let _ = service.bind(away).unwrap();
+        let at = at + S;
+        let _ = service.observe(alone, at, cut(at, away, alone)).unwrap();
+        assert_eq!(service.selected(), Some(away.slot));
+        assert_eq!(service.stored_choice(), Some(away.slot));
+        assert!(!service.choice_unsettled());
+    }
+}
+
+/// Both cards are in the phone and the other one stands in for a while. The
+/// data moves there and back by the same way, and the choice is not written.
+#[test]
+fn a_loan_moves_the_lane_there_and_back_beside_the_chosen_card() {
+    for (chosen, other) in [(TWO, ONE), (ONE, TWO)] {
+        let view = |at: u64, loan: bool, physical| {
+            let mut s = cut(at, if loan { other } else { chosen }, physical);
+            s.files.stand_in = loan;
+            s
+        };
+        let mut service = Service::default();
+        let _ = service.bind(ONE).unwrap();
+        let _ = service.bind(TWO).unwrap();
+        let mut step = 200;
+        for (loan, from, to) in [(true, chosen, other), (false, other, chosen)] {
+            let mut moved = None;
+            for _ in 0..200 {
+                step += 1;
+                let at = step * S / 5;
+                let _ = service.observe(from, at, view(at, loan, from)).unwrap();
+                assert_eq!(service.selected(), Some(to.slot));
+                assert_eq!(service.stored_choice(), Some(chosen.slot));
+                assert!(!service.choice_unsettled());
+                let apn = (to == TWO).then(|| net::Apn::new(6, "data.test", "", "").unwrap());
+                let out = service
+                    .confirm(to, at + 1, view(at + 1, loan, from), apn)
+                    .unwrap();
+                assert!(!out.effects.iter().any(|e| matches!(e, Effect::Store(_))));
+                if let [Effect::Switch { op, .. }] = out.effects.as_slice() {
+                    assert_eq!(op.binding, to);
+                    moved = Some((*op, at + 2));
+                    break;
+                }
+            }
+            let (op, at) = moved.expect("the data never moved");
+            let _ = service
+                .complete(op, at, Outcome::Confirmed, view(at, loan, to))
+                .unwrap();
+            assert_eq!(service.owner(), Some(to.slot));
+        }
+    }
+}
+
+#[test]
+fn a_snapshot_cannot_claim_a_stand_in_for_two_different_sims() {
+    let mut service = service();
+    let mut s = cut(S, TWO, ONE);
+    s.files.stand_in = true;
+    s.files.explicit = Some(Slot::One);
+    assert!(matches!(service.observe(ONE, S, s), Err(Error::Stale)));
+}

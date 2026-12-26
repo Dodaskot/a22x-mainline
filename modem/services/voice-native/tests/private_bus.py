@@ -24,7 +24,10 @@ MM = "org.freedesktop.ModemManager1"
 MROOT = "/org/freedesktop/ModemManager1"
 VOICE = MM + ".Modem.Voice"
 CALL = MM + ".Call"
-CROOT = MROOT + "/Call/50"
+AUTHORITY = "org.a22x.ModemAuthority1"
+FIRST = (1 << 32) + 1
+CROOT = f"{MROOT}/Call/{FIRST}"
+SECOND = f"{MROOT}/Call/{FIRST + 1}"
 AUDIO = "org.a22x.CallAudio"
 LOGIN = "org.freedesktop.login1"
 LROOT = "/org/freedesktop/login1"
@@ -95,19 +98,45 @@ class Modem(Props):
     def StateChanged(self, old, current, reason):
         pass
 
+    # mode: (state of the second call, its SIM)
+    TWO = {"simultaneous": (4, 1), "waiting": (3, 1), "other-sim-waiting": (3, 2), "old-call": (7, 2)}
+
+    @signal(AUTHORITY, signature="")
+    def Changed(self):
+        pass
+
+    @method(AUTHORITY, in_signature="", out_signature="ua{o(outu)}a{o(utb)}")
+    def GetSnapshot(self):
+        mode = self.state.mode
+        flags = 0x47 | (32 if mode == "sms-uncertain" else 0)
+        lines = {dbus.ObjectPath(f"{MROOT}/Modem/{i}"): dbus.Struct(
+            (dbus.ObjectPath(f"{MROOT}/SIM/{i}"), dbus.UInt32(i + 1), dbus.UInt64(7 + i), dbus.UInt32(flags)),
+            signature="outu") for i in range(2)}
+        row = lambda sim, pending=False: dbus.Struct(
+            (dbus.UInt32(sim), dbus.UInt64(6 + sim), dbus.Boolean(pending)), signature="utb")
+        calls = dbus.Dictionary(signature="o(utb)")
+        if mode != "empty":
+            calls[dbus.ObjectPath(CROOT)] = row(2 if mode == "second-sim" else 1, mode == "pending")
+        if mode in self.TWO:
+            calls[dbus.ObjectPath(SECOND)] = row(self.TWO[mode][1])
+        return dbus.UInt32(2 if mode == "malformed-snapshot" else 1), lines, calls
+
     @method(PROPS, in_signature="ss", out_signature="v")
     def Get(self, iface, key):
         mode = self.state.mode
         if iface == VOICE and key == "Calls":
-            assert self.path == MROOT + "/Modem/0"
-            paths = {"empty": [], "simultaneous": [CROOT, CROOT + "1"],
-                     "unknown": [CROOT + "x"]}.get(mode, [CROOT])
+            sim = int(self.path[-1]) + 1
+            paths = [CROOT] if sim == (2 if mode == "second-sim" else 1) and mode not in ["empty", "roster"] else []
+            if mode in self.TWO and self.TWO[mode][1] == sim:
+                paths.append(SECOND)
             return dbus.Array([dbus.ObjectPath(path) for path in paths], signature="o")
         if iface == CALL and key == "State":
+            if self.path == SECOND:
+                return dbus.Int32(self.TWO[mode][0])
             assert self.path == CROOT
             if mode == "malformed-state":
                 return dbus.UInt32(4)
-            return dbus.Int32(7 if mode == "inactive-call" else 4)
+            return dbus.Int32({"inactive-call": 7, "ringing": 3, "dialing": 1, "held": 5}.get(mode, 4))
         assert iface == AUDIO and self.path == MROOT
         if key == "Speaker" and mode == "malformed-speaker":
             return dbus.Int32(0)
@@ -153,6 +182,14 @@ class Control(Props):
         if name == "emit-far":
             st.sensor.PropertiesChanged(SENSOR, {"ProximityNear": dbus.Boolean(False)}, [])
             st.sensor.connection.flush()
+        if name == "emit-changed":
+            st.mm.Changed()
+        if name == "emit-other-sim":
+            st.other.PropertiesChanged(VOICE, {"Calls": dbus.Array([], signature="o")}, [])
+        if name == "covered-device":
+            st.sensor.PropertiesChanged(SENSOR, {"HasProximity": dbus.Boolean(True),
+                                                 "ProximityNear": dbus.Boolean(True)}, [])
+            st.sensor.connection.flush()
         if name == "emit-state":
             st.call.StateChanged(4, 7, 6)
         if name == "replace-sensor":
@@ -192,6 +229,8 @@ def exercise(root, address, command):
         st = State(root)
         st.login = [Login(primary, name, st) for name in [LROOT, SEAT, SESSION, USER]]
         st.modem = Modem(primary, MROOT + "/Modem/0", st)
+        st.other = Modem(primary, MROOT + "/Modem/1", st)
+        st.second = Modem(primary, SECOND, st)
         st.mm = Modem(primary, MROOT, st)
         st.call = Modem(primary, CROOT, st)
         st.sensor = Sensor(aux, SROOT, st)
@@ -199,7 +238,9 @@ def exercise(root, address, command):
         env = {"HOME": str(root), "PATH": "/usr/bin:/bin", "LANG": "C",
                "DBUS_SYSTEM_BUS_ADDRESS": address, "DBUS_SESSION_BUS_ADDRESS": address,
                "A22X_VOICE_TEST_DIR": str(root), "A22X_VOICE_FIXTURE_PID": str(os.getpid())}
-        with subprocess.Popen(command + ["--ignored", "--test-threads=1", "private_"],
+        # The shell stands for the voice process between service and worker.
+        shell = ["/usr/bin/bash", "-c", '"$@"; exit $?', "voice"]
+        with subprocess.Popen(shell + command + ["--ignored", "--test-threads=1", "private_"],
                               env=env, stdin=subprocess.DEVNULL) as child:
             try:
                 context = GLib.MainContext.default()

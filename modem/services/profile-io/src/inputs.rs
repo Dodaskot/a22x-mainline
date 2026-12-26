@@ -3,7 +3,7 @@
 //! chooses the source descriptors. No path is taken from a D-Bus reply.
 use super::sys::{self, Dir, Owner, Stamp};
 use super::{Error, Result};
-use a22x_profile_service::{File as Input, Inputs};
+use a22x_profile_service::{CardApn, CarrierTable, File as Input, Inputs, Slot};
 use std::ffi::CStr;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -17,7 +17,11 @@ const INITIAL_LIMIT: u64 = 65536;
 const PROVIDERS: &CStr = c"serviceproviders.xml";
 const ANDROID: &CStr = c"apns-conf.xml";
 const INITIAL: &CStr = c"initial-apns.json";
+const CATALOGUE: &CStr = c"data-catalogue";
+const COMMON: &[u8] = b"common-internet-v1\n";
 const MANUAL: &CStr = c"apn";
+/// A data index without any network.
+const EMPTY: &[u8] = b"{}";
 const MANUAL_LIMIT: u64 = 128;
 
 /// Supplied and verified by the MM owner. Directory descriptors must be
@@ -158,6 +162,8 @@ pub struct Storage {
     android: Source,
     data: Option<Source>,
     initial: Option<Source>,
+    common: Option<Source>,
+    table: CarrierTable,
     observed: Option<(Policy, Arc<()>)>,
     sealed: bool,
     catalogues_id: Option<Arc<()>>,
@@ -166,6 +172,7 @@ pub struct Storage {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Policy {
     initial: Option<Stamp>,
+    common: Option<Stamp>,
     manual: Option<Stamp>,
     disabled: Option<Stamp>,
 }
@@ -191,6 +198,8 @@ impl Storage {
             android,
             data,
             initial: None,
+            common: None,
+            table: CarrierTable::default(),
             observed: None,
             sealed: true,
             catalogues_id: None,
@@ -202,6 +211,7 @@ impl Storage {
     fn policy(&self) -> Result<Policy> {
         Ok(Policy {
             initial: self.policy.entry(INITIAL)?,
+            common: self.policy.entry(CATALOGUE)?,
             manual: self.policy.entry(MANUAL)?,
             disabled: self.run.entry(c"a22x-data-off")?,
         })
@@ -218,6 +228,8 @@ impl Storage {
 
     fn revoke(&mut self) {
         self.initial = None;
+        self.common = None;
+        let _ = self.table.set_common(None);
         self.observed = None;
         self.catalogues_id = None;
     }
@@ -249,14 +261,43 @@ impl Storage {
             }
             self.initial = next;
         }
+        if current.common != self.common.as_ref().map(|s| s.stamp) {
+            let next = Source::from_dir(&self.policy, CATALOGUE, 0o600, COMMON.len() as u64)?;
+            if next.as_ref().map(|s| s.stamp) != current.common {
+                return Err(Error::Stale);
+            }
+            let catalogues = match &next {
+                Some(file) if file.value.as_slice() == COMMON => {
+                    Some((self.mbpi.value.as_slice(), self.android.value.as_slice()))
+                }
+                Some(_) => return Err(Error::Protocol),
+                None => None,
+            };
+            self.table.set_common(catalogues)?;
+            self.common = next;
+        }
         self.confirm_seal()?;
         if let Some(value) = &self.initial {
             value.verify(&self.policy, INITIAL)?;
+        }
+        if let Some(file) = &self.common {
+            file.verify(&self.policy, CATALOGUE)?;
         }
         if self.policy()? != current {
             return Err(Error::Stale);
         }
         Ok(current)
+    }
+
+    /// The automatic access point of each network, protocol and name.
+    fn names(&mut self, homes: &[String]) -> Result<Vec<Option<(u8, String)>>> {
+        let (inputs, _) = self.snapshot()?;
+        let names = homes.iter().map(|home| {
+            let apn = inputs.indexed(home)?;
+            let (kind, name, ..) = apn.fields();
+            Some((kind, name.to_owned()))
+        });
+        Ok(names.collect())
     }
 
     pub fn snapshot(&mut self) -> Result<(Inputs<'_>, bool)> {
@@ -277,14 +318,18 @@ impl Storage {
             self.observed = None;
         }
         let (_, revision) = self.observed.get_or_insert_with(|| (policy, Arc::new(())));
-        fn input(s: &Source) -> Input<'_> {
-            Input::Bytes(s.value.as_slice())
-        }
         Ok((
             Inputs {
                 mbpi: &self.mbpi.value,
                 android: &self.android.value,
-                data: self.data.as_ref().map_or(Input::Missing, input),
+                data: match &self.data {
+                    _ if policy.manual.is_none() && !self.table.is_empty() => {
+                        let data = self.data.as_ref().map_or(EMPTY, |data| &data.value);
+                        Input::Common(data, &self.table)
+                    }
+                    Some(data) => Input::Bytes(&data.value),
+                    None => Input::Missing,
+                },
                 initial: Input::ObservedInitial {
                     bytes: self.initial.as_ref().map(|s| s.value.as_slice()),
                     revision,
@@ -296,7 +341,67 @@ impl Storage {
     }
 }
 
+/// How the choice for a card relates to what was there without it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardUse {
+    /// The administrator's own access point comes first.
+    Manual,
+    /// The data index settles this network. The choice only informs.
+    Index,
+    /// The choice for the card is in use.
+    Card,
+    /// There is no choice, or two cards of one network disagree.
+    Nothing,
+}
+
 impl super::Files {
+    /// Set or withdraw the access point which a carrier table has for the
+    /// card in `slot`. Returns its use, the name in use for its network and
+    /// whether any automatic selection changed.
+    pub fn card_apn(
+        &mut self,
+        slot: Slot,
+        card: Option<CardApn>,
+    ) -> Result<(CardUse, Option<String>, bool)> {
+        let storage = &mut self.storage;
+        let home = card.as_ref().map(|c| c.home().to_owned());
+        let old = storage.table.set_card(slot, None);
+        let homes: Vec<String> = old
+            .iter()
+            .map(|c| c.home().to_owned())
+            .chain(home.clone())
+            .collect();
+        storage.table.set_card(slot, old);
+        let before = storage.names(&homes);
+        // From here on the old card is gone, whatever can be read now.
+        storage.table.set_card(slot, card);
+        let after = storage.names(&homes)?;
+        let changed = before.ok().as_ref() != Some(&after);
+        if changed {
+            // A prepared attach must not outlive the choice it came from.
+            storage.observed = None;
+        }
+        let Some(home) = home else {
+            return Ok((CardUse::Nothing, None, changed));
+        };
+        if storage.snapshot()?.0.override_exists {
+            return Ok((CardUse::Manual, None, changed));
+        }
+        // What the index alone says, without either card.
+        let cards = Slot::ALL.map(|s| storage.table.set_card(s, None));
+        let index = storage.names(std::slice::from_ref(&home));
+        for (slot, card) in Slot::ALL.into_iter().zip(cards) {
+            storage.table.set_card(slot, card);
+        }
+        let used = after.into_iter().next_back().flatten();
+        let how = match &used {
+            None => CardUse::Nothing,
+            Some(_) if index?.first() == Some(&used) => CardUse::Index,
+            Some(_) => CardUse::Card,
+        };
+        Ok((how, used.map(|(_, name)| name), changed))
+    }
+
     /// Validate the admitted sources before allowing reuse of the public
     /// XML plan. Unchanged files are checked by stamps, never read in full
     /// again. Consumers keep only a Weak reference to this owner's seal.

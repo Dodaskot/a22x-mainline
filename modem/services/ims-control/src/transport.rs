@@ -105,7 +105,7 @@ impl Expected {
 /// Raw records, peer addresses and call-list strings never enter history.
 pub(super) struct History {
     pub key: Key,
-    steps: [Option<(Command, Expected)>; 7],
+    steps: [Option<(Command, Expected)>; cp::MAX_STEPS],
     last: u8,
     registration: Option<Registration>,
 }
@@ -114,7 +114,7 @@ impl History {
     fn new(key: Key) -> Self {
         Self {
             key,
-            steps: [None; 7],
+            steps: [None; cp::MAX_STEPS],
             last: 0,
             registration: None,
         }
@@ -250,7 +250,7 @@ impl Control {
         if self.revoked || self.blocked.is_some() {
             return Err(Error::WrongState);
         }
-        if step.key.serial == 0 || step.step as usize >= 7 {
+        if step.key.serial == 0 || step.step as usize >= cp::MAX_STEPS {
             return Err(Error::Protocol);
         }
         let deadline_ns = now

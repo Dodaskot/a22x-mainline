@@ -101,6 +101,31 @@ impl Protocol {
         }
     }
 
+    /// The SMS centre last read on this exact binding, as a number. Pure
+    /// read of the cache: never asks the modem and never writes a centre.
+    /// None when it was not read for this generation or is not decodable.
+    pub fn centre(&self, owner: Binding) -> Option<String> {
+        let cache = self.centres[owner.slot as usize]
+            .as_ref()
+            .filter(|c| c.owner == owner)?;
+        let (&toa, digits) = cache.prefix.get(1..)?.split_first()?;
+        if toa & 0x70 == 0x50 || digits.is_empty() || digits.len() > 11 {
+            return None;
+        }
+        let mut number = String::new();
+        if toa & 0x70 == 0x10 {
+            number.push('+');
+        }
+        for nibble in digits.iter().flat_map(|b| [b & 15, b >> 4]) {
+            match nibble {
+                0..=9 => number.push(char::from(b'0' + nibble)),
+                0xf => break,
+                _ => return None,
+            }
+        }
+        Some(number)
+    }
+
     pub fn phase(&self) -> Option<Phase> {
         self.waiting.map(|p| p.phase)
     }
@@ -293,6 +318,46 @@ impl Protocol {
         Ok(Step::Rejected)
     }
 
+    /// The end of an issued part which another transport has carried. It has
+    /// no place in the modem's event ring, so no cursor moves.
+    pub fn settle(
+        &mut self,
+        core: &mut Backend,
+        ticket: Ticket,
+        accepted: Option<u8>,
+        now_ns: u64,
+    ) -> Result<Step, Error> {
+        let p = self
+            .waiting
+            .filter(|p| p.ticket == ticket && p.phase == Phase::Submit)
+            .ok_or(Error::Stale)?;
+        let result = self.expire(core, now_ns)?;
+        if result != Step::Ignored {
+            return Ok(result);
+        }
+        let Some(reference) = accepted else {
+            return self.reject(core, p, now_ns);
+        };
+        self.accepted(core, p, reference, now_ns)
+    }
+
+    fn accepted(
+        &mut self,
+        core: &mut Backend,
+        p: Pending,
+        reference: u8,
+        now_ns: u64,
+    ) -> Result<Step, Error> {
+        let last = core.accept_sms_part(p.ticket, p.part, reference, p.issued_ns, now_ns)?;
+        self.waiting = None;
+        Ok(if last {
+            Step::Confirmed { reference }
+        } else {
+            self.ready = Some((p.ticket, now_ns));
+            Step::Ready
+        })
+    }
+
     pub fn observe(
         &mut self,
         core: &mut Backend,
@@ -351,16 +416,7 @@ impl Protocol {
                 if data[1] != 0 || data[2] != 0 {
                     return self.reject(core, p, now_ns);
                 }
-                let final_part =
-                    core.finish_sms_part(p.ticket, p.part, Outcome::Confirmed, now_ns)?;
-                self.waiting = None;
-                Ok(if final_part {
-                    core.set_sms_reference(p.ticket, data[3])?;
-                    Step::Confirmed { reference: data[3] }
-                } else {
-                    self.ready = Some((p.ticket, now_ns));
-                    Step::Ready
-                })
+                self.accepted(core, p, data[3], now_ns)
             }
             _ => Ok(Step::Ignored),
         }
@@ -400,5 +456,37 @@ fn retiring_reader_drops_only_its_prefix_and_high_water() {
         assert_eq!(protocol.cursors[lane].floor, None);
         assert!(protocol.centres[1 - lane].is_some());
         assert_eq!(protocol.cursors[1 - lane].floor, Some(517));
+    }
+}
+
+#[cfg(test)]
+mod centre_read {
+    use super::*;
+    use crate::subscription::Slot;
+    fn owner() -> Binding {
+        Binding {
+            slot: Slot::One,
+            generation: 4,
+        }
+    }
+    #[test]
+    fn the_cached_centre_is_read_only_and_bound_to_its_generation() {
+        let mut p = Protocol::default();
+        assert_eq!(p.centre(owner()), None);
+        p.centres[0] = Some(Centre {
+            owner: owner(),
+            prefix: vec![3, 0x91, 0x21, 0xf3],
+        });
+        assert_eq!(p.centre(owner()).as_deref(), Some("+123"));
+        let next = Binding {
+            generation: 5,
+            ..owner()
+        };
+        assert_eq!(p.centre(next), None);
+        p.centres[0] = Some(Centre {
+            owner: owner(),
+            prefix: vec![2, 0xd0, 0x21],
+        });
+        assert_eq!(p.centre(owner()), None, "alphanumeric is not a number");
     }
 }

@@ -131,6 +131,8 @@ pub enum Kind {
     Sim,
     Operator,
     Auto,
+    /// No connection stands for this card: the carrier table alone.
+    Table,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -268,6 +270,10 @@ impl<P> Candidate<P> {
 #[derive(Default)]
 pub(crate) struct Ranking<P> {
     restricted: bool,
+    /// A connection which itself names the attach profile of this card.
+    attach_named: bool,
+    /// A connection of this device which stays off abroad.
+    home_only: bool,
     malformed: bool,
     duplicate: bool,
     reserved: Option<Candidate<P>>,
@@ -299,7 +305,9 @@ impl<P: Copy> Ranking<P> {
                 || g.initial_eps_bearer_configure)
         {
             self.restricted = true;
+            self.attach_named |= g.has_initial_apn || g.initial_eps_bearer_configure;
         }
+        self.home_only |= g.device_id == ctx.device && g.home_only;
         let reserved = marked(v) && g.device_id == ctx.device;
         // Filter candidates only after applying the existing safety veto.
         // The reader stores the complete stamp even for rows filtered here.
@@ -376,6 +384,38 @@ impl<P: Copy> Ranking<P> {
             path: selected.path,
             home_only: selected.home_only,
         })
+    }
+
+    /// Whether the attach profile of the carrier table may go to the modem.
+    /// It belongs to the card, not to a connection: without it the network
+    /// refuses LTE and the card stays on 2G. So a connection of the slot
+    /// which was made for another card, or none at all, is no refusal. The
+    /// user's own attach profile and a ban on roaming are.
+    pub(crate) fn finish_attach(self, ctx: Context<'_>) -> Result<Choice<Option<P>>, Reject> {
+        if self.attach_named {
+            return Err(Reject::Restricted);
+        }
+        if self.home_only && ctx.roaming != Some(false) {
+            return Err(Reject::HomeOnly);
+        }
+        Ok(match self.finish(ctx, true) {
+            Ok(choice) => choice.some(),
+            Err(_) => Choice {
+                kind: Kind::Table,
+                path: None,
+                home_only: false,
+            },
+        })
+    }
+}
+
+impl<P> Choice<P> {
+    pub(crate) fn some(self) -> Choice<Option<P>> {
+        Choice {
+            kind: self.kind,
+            path: Some(self.path),
+            home_only: self.home_only,
+        }
     }
 }
 

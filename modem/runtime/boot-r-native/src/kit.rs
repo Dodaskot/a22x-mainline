@@ -8,6 +8,7 @@ use super::{
 };
 use a22x_boot_units_native as units;
 use a22x_bootformat_native::{Entry, pack_newc, xz_compress};
+use a22x_kernel_set_native as group;
 use a22x_platform_native as platform;
 use a22x_release_pins as pins;
 use a22x_selector::native_r::{self as provider, Release, Source};
@@ -48,8 +49,42 @@ const SCRIPTS: [&str; 9] = [
 /// First in the session bus's search order through the generator below it.
 const SERVICES: &str = "run/a22x/share/dbus-1/services";
 const CALL_AUDIO: &str = "org.mobian_project.CallAudio.service";
+const TABLES: &str = "run/a22x/share/a22x";
+const POWER: &str = "run/a22x/bin/t2-powerd";
 const GENERATORS: &str = "run/systemd/user-environment-generators";
 const GENERATOR: &str = "70-a22x-data-dirs";
+
+/// The programs which refuse to start beside any other text of the MM unit.
+const UNIT_READERS: [&str; 3] = ["a22x-mm-launch", "a22x-runtime", "a22x-ofono-owner"];
+
+fn holds(program: &[u8], pin: &[u8]) -> bool {
+    program.windows(pin.len()).any(|bytes| bytes == pin)
+}
+
+/// Some programs have the hash of another file compiled in. An image where
+/// they do not belong together would only fail on the telephone: the modem
+/// service would not start, or Wi-Fi or Bluetooth would be missing.
+fn belong(
+    unit: &[u8],
+    readers: [&[u8]; 3],
+    connectivity: [&[u8]; 3],
+    selector: &[u8],
+) -> Result<()> {
+    let text = base::digest(unit);
+    need(
+        readers.iter().all(|p| holds(p, text.as_bytes())),
+        "unit-and-programs",
+    )?;
+    let names = [
+        "bluetooth-and-selector",
+        "wifi-and-selector",
+        "consys-and-selector",
+    ];
+    for (module, name) in connectivity.into_iter().zip(names) {
+        need(holds(selector, &sha256(module.to_vec())), name)?;
+    }
+    Ok(())
+}
 
 fn put(tree: &mut Entries, name: &str, permissions: u32, data: Vec<u8>) -> Result<()> {
     need(
@@ -162,6 +197,16 @@ fn session(tree: &mut Entries) -> Result<()> {
     Ok(())
 }
 
+/// Data for the service which belong to the release, not to this phone.
+fn tables(tree: &mut Entries, input: &Inputs) -> Result<()> {
+    for (name, data) in input.tables() {
+        tree.entry(TABLES.to_owned())
+            .or_insert_with(|| Entry::empty(0o040755));
+        put(tree, &format!("{TABLES}/{name}"), 0o644, data.to_vec())?;
+    }
+    Ok(())
+}
+
 fn add_provider(tree: &mut Entries, key: &str, data: Vec<u8>, mode: u32) -> Result<()> {
     let path = format!("{}/{key}", Source::Boot.path());
     for (n, _) in path.match_indices('/').skip(2) {
@@ -244,15 +289,56 @@ fn complete(tree: &mut Entries, input: &Inputs, modules: Vec<Vec<u8>>) -> Result
             take(tree, &format!("{dir}/{name}"), 0o100600)?;
         }
     }
-    // The modem module, then the Bluetooth one, which has a copy for each
-    // kernel. The connectivity service checks that one against its own pin.
-    let places: [&[&str]; 2] = [&[base::RUNTIME], &base::BLUETOOTH];
+    // The modem module, then those of Bluetooth, Wi-Fi and the chip under
+    // both, which have a copy for each kernel. The connectivity service
+    // checks these against its own pins.
+    let places: [&[&str]; 4] = [
+        &[base::RUNTIME],
+        &base::BLUETOOTH,
+        &base::WIFI,
+        &base::CONSYS,
+    ];
     for (data, paths) in modules.into_iter().zip(places) {
         for path in paths {
             tree.get_mut(*path).ok_or("module-place")?.data = data.clone().into();
         }
     }
-    units::replace(tree, input.get("a22x-modemd-r1.service.in")?)?;
+    // n103 on (W06 step 1): the owner of the first start is inside this
+    // runtime.ko, its two former modules from the base image go. n104 on
+    // (step 2): the cold initializer is inside too, its module goes as well.
+    // n105 on (step 3): the power restore is inside too, its module goes.
+    let set = base::module_set(base::file(tree, base::RUNTIME, 0o600)?)?;
+    if set != group::Set::Five {
+        for name in group::OWNER {
+            take(tree, &format!("{}/{name}", platform::KERNEL_DIR), 0o100600)?;
+        }
+    }
+    if matches!(set, group::Set::Two | group::Set::One) {
+        take(
+            tree,
+            &format!("{}/{}", platform::KERNEL_DIR, group::COLD),
+            0o100600,
+        )?;
+    }
+    if set == group::Set::One {
+        take(
+            tree,
+            &format!("{}/{}", platform::KERNEL_DIR, group::POWER),
+            0o100600,
+        )?;
+    }
+    let unit = input.get("a22x-modemd-r1.service.in")?;
+    let mut readers: [&[u8]; 3] = [&[]; 3];
+    for (place, name) in readers.iter_mut().zip(UNIT_READERS) {
+        *place = input.get(name)?;
+    }
+    let connectivity = [
+        base::file(tree, base::BLUETOOTH[0], 0o644)?,
+        base::file(tree, base::WIFI[0], 0o644)?,
+        base::file(tree, base::CONSYS[0], 0o644)?,
+    ];
+    belong(unit, readers, connectivity, input.get(leaf(base::CONN))?)?;
+    units::replace(tree, unit)?;
     legacy(tree)?;
     let choice = provider(tree, input)?;
     // The base image's own SMS writer gives way to the one built with this
@@ -262,7 +348,13 @@ fn complete(tree: &mut Entries, input: &Inputs, modules: Vec<Vec<u8>>) -> Result
         put(tree, path, 0o755, input.get(leaf(path))?.to_vec())?;
     }
     put(tree, base::TRIAL, 0o755, input.get("a22x-modem")?.to_vec())?;
+    if let Some(data) = input.power() {
+        let old = tree.get_mut(POWER).ok_or("power-place")?;
+        need(old.mode == 0o100755, "power-mode")?;
+        old.data = data.to_vec();
+    }
     session(tree)?;
+    tables(tree, input)?;
     let ims = platform::ims_pair(
         sha256(input.get("a22x-ims")?.to_vec()),
         sha256(input.get("a22x-ims-net")?.to_vec()),
@@ -282,10 +374,11 @@ fn complete(tree: &mut Entries, input: &Inputs, modules: Vec<Vec<u8>>) -> Result
     // No list of file hashes in the BOOT (W07): the init checks the archive
     // itself. The kernel set's own hash list from the base goes too.
     need(
-        tree.remove(&format!("{}/kernel-set.json", platform::KERNEL_DIR)).is_some(),
+        tree.remove(&format!("{}/kernel-set.json", platform::KERNEL_DIR))
+            .is_some(),
         "kernel-set-json",
     )?;
-    base::group_present(tree)?;
+    base::group_present(tree, set)?;
     let note = base::note(base::file(tree, base::RUNTIME, 0o600)?)?;
     put(tree, platform::MODULE_NOTE, 0o600, note)?;
     platform::check_inputs(|path| {
@@ -541,5 +634,33 @@ mod tests {
         put(&mut tree, "dir/test", 0o755, vec![42]).unwrap();
         assert!(put(&mut tree, "dir/test", 0o755, vec![1]).is_err());
         assert_eq!(tree["dir/test"].data, vec![42]);
+    }
+}
+
+#[cfg(test)]
+mod pins_tests {
+    use super::*;
+
+    #[test]
+    fn an_image_whose_programs_do_not_know_its_files_is_refused() {
+        let unit = b"[Unit]\n".as_slice();
+        let modules = [b"bt".as_slice(), b"wifi", b"consys"];
+        let reader = format!("..{}..", base::digest(unit)).into_bytes();
+        let mut selector = b"..".to_vec();
+        for module in modules {
+            selector.extend(sha256(module.to_vec()));
+        }
+        let good = [reader.as_slice(); 3];
+        assert!(belong(unit, good, modules, &selector).is_ok());
+        for i in 0..3 {
+            let mut one = good;
+            one[i] = b"another program";
+            assert!(belong(unit, one, modules, &selector).is_err());
+            let mut other = modules;
+            other[i] = b"another module";
+            assert!(belong(unit, good, other, &selector).is_err());
+        }
+        assert!(belong(b"[Unit]\n\n", good, modules, &selector).is_err());
+        assert!(belong(unit, good, modules, b"").is_err());
     }
 }

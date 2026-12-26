@@ -1,11 +1,12 @@
 use super::{
-    audio::{Audio, Mode},
+    audio::{Audio, Mode, Refused},
     sip,
     timers::{Kind, Repeat},
-    Control, Error, Key, Leg, Packet, Phase, Result, State, SECOND,
+    Control, Error, Key, Leg, Packet, Phase, Result, Start, State, SECOND,
 };
 use std::collections::BTreeSet;
 use std::fmt::Write;
+use std::net::Ipv6Addr;
 
 struct Renewal {
     target: Option<String>,
@@ -74,10 +75,11 @@ impl State {
     fn negotiation_error(
         &mut self,
         message: &str,
-        error: Error,
+        (error, why): Refused,
         tag: Option<&str>,
         io: &mut dyn Control,
     ) -> Result {
+        eprintln!("a22x-ims: an offer is refused: {why} ({error:?})");
         if error == Error::Timeout {
             self.reply(message, 422, "Min-SE: 90\r\n", "", tag, io)?;
         } else {
@@ -146,6 +148,9 @@ impl State {
             .position(|tx| sip::matches_response(&tx.packet, message))
         {
             self.byes.remove(index);
+            return Ok(());
+        }
+        if self.refer_answered(message, status, io)? {
             return Ok(());
         }
         let Some(leg) = self.legs.iter_mut().find(|l| l.dialog.cid == cid) else {
@@ -231,7 +236,8 @@ impl State {
         if !matches!(
             method,
             "INVITE" | "BYE" | "CANCEL" | "ACK" | "PRACK" | "UPDATE"
-        ) {
+        ) && !(method == "NOTIFY" && self.of_conference(message))
+        {
             io.idle_request(message);
             return Ok(());
         }
@@ -281,8 +287,9 @@ impl State {
             if leg.local_stop {
                 self.leave(key, "local", true, true, io)?;
             } else if leg.phase == Phase::Answering {
-                leg.phase = Phase::Active;
-                Self::event(io, key, "active", "");
+                self.talking(key, io)?;
+            } else {
+                self.retune(key, io)?;
             }
             return Ok(());
         }
@@ -316,8 +323,15 @@ impl State {
             return Ok(());
         }
         leg.remote_seq = Some(seq);
+        if method == "NOTIFY" {
+            self.simple(message, 200, None, io)?;
+            return self.notified(message, io);
+        }
         if method == "BYE" {
             self.simple(message, 200, None, io)?;
+            if self.replaced(key, io)? {
+                return Ok(());
+            }
             if waiting {
                 self.reject(key, 487, "remote", io)
             } else {
@@ -362,11 +376,15 @@ impl State {
         if self.legs.len() != 1
             || self.change.is_some()
             || self.retry.is_some()
+            || self.dialing.is_some()
+            || self.conference.is_some()
             || primary.is_none_or(|leg| {
                 leg.local_stop || leg.awaiting_ack.is_some() || leg.pending_resume
             })
         {
-            return self.simple(invite, 486, Some(&tag), io);
+            self.simple(invite, 486, Some(&tag), io)?;
+            io.caller_refused(invite);
+            return Ok(());
         }
         if self.reply(invite, 100, "", "", None, io)?.is_none() {
             return Ok(());
@@ -406,7 +424,10 @@ impl State {
         }
         let mut leg = match self.start_waiting(invite, &tag, io) {
             Ok(leg) => leg,
-            Err(error) => return self.negotiation_error(invite, error, Some(&tag), io),
+            Err(error) => {
+                let why = (error, "a waiting call");
+                return self.negotiation_error(invite, why, Some(&tag), io);
+            }
         };
         let mut extra = format!(
             "Contact: {}\r\nAlert-Info: <urn:alert:service:call-waiting>\r\n",
@@ -431,16 +452,34 @@ impl State {
         Ok(())
     }
 
-    fn renewal(leg: &mut Leg, message: &str, method: &str) -> Result<Renewal> {
-        let target = sip::target(message)?.map(str::to_owned);
-        let timer = sip::lifetime(message)?;
+    /// The CSeq keeps offers in their order. The origin line does not matter
+    /// here: a network can repeat its first description, or change it, without
+    /// a higher version (Vodafone, 25.12.2026: a call that was held and given
+    /// a shorter list could not be resumed). Nor does the last offer. What
+    /// counts is the codec in use.
+    fn renewal(
+        leg: &mut Leg,
+        message: &str,
+        method: &str,
+        legacy: bool,
+        me: Ipv6Addr,
+        io: &mut dyn Control,
+    ) -> std::result::Result<Renewal, Refused> {
+        let target = sip::target(message).map_err(|e| (e, "contact"))?;
+        let target = target.map(str::to_owned);
+        let timer = sip::lifetime(message).map_err(|e| (e, "session timer"))?;
         let media = if !sip::body(message).is_empty() {
-            let peer = Audio::parse(sip::sdp_body(message)?.to_owned())?;
-            if !leg.peer.precedes(&peer)
-                || !leg.peer.same_stream(&peer)
-                || !peer.offered(&leg.local)
+            let body = sip::sdp_body(message).map_err(|e| (e, "kind of the body"))?;
+            let peer = match legacy {
+                true => Audio::parse(body.to_owned()).map_err(|e| (e, "description"))?,
+                false => Audio::again(body.to_owned())?,
+            };
+            if legacy
+                && !(leg.peer.precedes(&peer)
+                    && leg.peer.same_stream(&peer)
+                    && peer.offered(&leg.local))
             {
-                return Err(Error::Unsupported);
+                return Err((Error::Unsupported, "another description"));
             }
             let mode = if leg.phase == Phase::Held {
                 if matches!(peer.mode, Mode::Duplex | Mode::Receive) {
@@ -448,14 +487,25 @@ impl State {
                 } else {
                     Mode::Inactive
                 }
-            } else if peer.mode == Mode::Duplex {
-                Mode::Duplex
             } else {
-                return Err(Error::Unsupported);
+                // RFC 3264 6.1: a conversation the other side holds stays
+                // connected with the mirrored direction.
+                match peer.mode {
+                    Mode::Duplex => Mode::Duplex,
+                    _ if legacy => return Err((Error::Unsupported, "a hold")),
+                    Mode::Send => Mode::Receive,
+                    Mode::Receive => Mode::Send,
+                    Mode::Inactive => Mode::Inactive,
+                }
             };
-            Some((leg.new_sdp(mode)?, peer))
+            let local = if legacy {
+                leg.new_sdp(mode).map_err(|e| (e, "our description"))?
+            } else {
+                leg.answer_offer(mode, &peer, me, io)?
+            };
+            Some((local, peer))
         } else if method == "INVITE" {
-            return Err(Error::Unsupported);
+            return Err((Error::Unsupported, "no description"));
         } else {
             None
         };
@@ -482,9 +532,13 @@ impl State {
             return self.simple(message, 491, None, io);
         }
         if !matches!(leg.phase, Phase::Active | Phase::Held) {
-            return self.simple(message, 488, None, io);
+            let why = (Error::Unsupported, "the call is not up");
+            return self.negotiation_error(message, why, None, io);
         }
-        let renewal = match Self::renewal(self.leg_mut(key)?, message, method) {
+        let legacy = self.legacy;
+        let me = self.config.me;
+        let leg = self.leg_mut(key)?;
+        let renewal = match Self::renewal(leg, message, method, legacy, me, io) {
             Ok(renewal) => renewal,
             Err(error) => return self.negotiation_error(message, error, None, io),
         };
@@ -504,6 +558,7 @@ impl State {
         if let Some(target) = renewal.target {
             leg.dialog.target = target;
         }
+        let held = leg.peer.holds();
         if let Some((local, peer)) = renewal.media {
             leg.local = local;
             leg.peer = peer;
@@ -513,6 +568,37 @@ impl State {
         if method == "INVITE" {
             leg.awaiting_ack = Some(seq);
             leg.repeat = Some(Repeat::new(reply, now, Kind::Ok));
+        }
+        let holds = leg.peer.holds();
+        if holds != held && leg.phase == Phase::Active {
+            let detail = if holds {
+                "held-by-peer"
+            } else {
+                "resumed-by-peer"
+            };
+            Self::event(io, key, "active", detail);
+        }
+        let leg = self.leg(key).ok_or(Error::NotFound)?;
+        // The other side uses a new number once it has our answer.
+        if leg.awaiting_ack.is_some() && leg.format != leg.agreed() {
+            return Ok(());
+        }
+        self.retune(key, io)
+    }
+
+    /// Only a two-way stream that moved, or has another number, needs a new
+    /// channel. A held peer may point at its music source for a while. The
+    /// channel is closed and opened as between two calls.
+    pub(super) fn retune(&mut self, key: Key, io: &mut dyn Control) -> Result {
+        let leg = self.leg(key).ok_or(Error::NotFound)?;
+        if self.playing == Some(key)
+            && self.starting.is_none()
+            && leg.phase == Phase::Active
+            && leg.peer.mode == Mode::Duplex
+            && (leg.peer.endpoint != leg.endpoint || leg.format != leg.agreed())
+        {
+            self.release(io)?;
+            self.acquire(Start::Renew(key), io)?;
         }
         Ok(())
     }

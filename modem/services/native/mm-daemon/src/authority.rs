@@ -9,6 +9,7 @@ use a22x_telephony::{
 
 #[path = "authority_query.rs"]
 mod query;
+pub(super) use query::Names;
 #[path = "authority_view.rs"]
 mod view;
 pub(super) use view::View;
@@ -21,6 +22,10 @@ mod cycle;
 mod sms_reply_owners;
 
 type Gate = std::result::Result<(), Error>;
+
+pub(super) fn mobile_rights(flags: u32) -> u32 {
+    flags & 0x03
+}
 
 fn require_authority(
     owns_manager: bool,
@@ -56,6 +61,33 @@ pub(super) struct Pending {
 }
 
 impl Pending {
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(super) fn on(&self, slot: Slot) -> bool {
+        self.owner.slot == slot
+    }
+
+    /// The event of a hold or resume which the network has refused.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(super) fn hold_refused(&self) -> Option<(Binding, &'static str)> {
+        if self.request.member().as_deref() != Some("A22xSetHeld") {
+            return None;
+        }
+        let hold = self.request.read1::<bool>().ok()?;
+        let event = if hold {
+            "hold-refused"
+        } else {
+            "resume-refused"
+        };
+        Some((self.owner, event))
+    }
+
+    /// The line of a request for a data connection.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(super) fn for_data(&self) -> Option<Binding> {
+        let (interface, member) = (self.request.interface()?, self.request.member()?);
+        crate::bearers::contains(&interface, &member).then_some(self.owner)
+    }
+
     #[cfg(all(feature = "service", not(feature = "guest")))]
     pub(super) fn direct(&self, owner: Binding) -> Option<&Message> {
         (self.owner == owner && self.pair.is_none()).then_some(&self.request)
@@ -180,8 +212,13 @@ impl Manager<'_> {
             None if self.policy.is_none() => Some(true),
             None => None,
         };
+        #[cfg(all(test, feature = "service", not(feature = "guest")))]
+        let radio_on = radio_on.or(self.line_status.lab.as_ref().map(|_| true));
         #[cfg(feature = "guest")]
         let radio_on = self.policy.is_none().then_some(true);
+        #[cfg(all(feature = "swu", not(feature = "guest")))]
+        self.authority
+            .observe_air(Slot::ALL.map(|slot| self.wifi_allowed(slot)));
         let backend = &self.backend;
         Ok(self.authority.update(current, radio_on, || {
             backend.objects().map(|o| o.id.raw()).max().unwrap_or(0)
@@ -196,9 +233,23 @@ impl Manager<'_> {
         })
     }
 
+    /// Whose calls the bus sees: also those of a slot without a usable card.
+    pub(super) fn call_binding(&self, slot: Slot) -> Option<Binding> {
+        let owner = self.backend.line(slot).owner;
+        self.projected_binding(slot)
+            .or(self.backend.helps(owner).then_some(owner))
+    }
+
     pub(super) fn authority_binding(&self, slot: Slot) -> Option<Binding> {
         self.projected_binding(slot)
             .filter(|b| self.authority.epoch(slot as usize, b.generation).is_some())
+    }
+
+    /// For what needs the mobile radio itself.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(super) fn ground_binding(&self, slot: Slot) -> Option<Binding> {
+        self.authority_binding(slot)
+            .filter(|_| !self.authority.in_air(slot as usize))
     }
 
     pub(super) fn authority_matches(&self, owner: Binding, epoch: u64) -> bool {
@@ -237,11 +288,20 @@ impl Manager<'_> {
                 completion.result = Err(Error::Aborted);
             }
         }
+        if let Ok(api::Response::SmsSent { id, .. }) = completion.result {
+            // Delivery reports are matched against the references the modem
+            // just confirmed. A tracking failure never fails the Send.
+            if let (Some(rx), Ok(clock)) = (self.work.incoming.as_mut(), a22x_n084_io::clock()) {
+                let _ = rx
+                    .inbox
+                    .track_sms(&self.backend, pending.owner, id, clock.boot_ns);
+            }
+        }
         let physical = self.backend.line(pending.owner.slot).owner;
         let current = self.generations();
         if physical == pending.owner && pending.valid(&self.authority, current) {
             api::per_sim::guard_reply(pending.owner, &pending.request, &mut completion, |owner| {
-                if self.projected_binding(owner.slot) != Some(owner)
+                if self.call_binding(owner.slot) != Some(owner)
                     || self.confirm_transport_owner().is_err()
                 {
                     return false;
@@ -254,13 +314,13 @@ impl Manager<'_> {
                     // Private synthetic transport has no hardware witness.
                     return true;
                 }
-                io.confirm_line(owner).is_ok()
+                io.confirm_call(owner).is_ok()
             });
         }
         pending.finish(completion, physical, &self.authority, current)
     }
 
-    /// Only Authority1 and its paired adapter use these serials. SIM and
+    /// Authority1 uses these serials only for this bus owner. SIM and
     /// transport receipts always refer to the unchanged backend owner.
     pub fn generations(&self) -> [u64; 2] {
         let current = self.authority.generations();
@@ -302,24 +362,61 @@ impl Manager<'_> {
         self.authority.observe_flags(flags)
     }
 
-    pub(super) fn snapshot(&self) -> (Bound, Children) {
-        let flags = self.snapshot_flags();
-        let bindings = Slot::ALL
+    fn bound_lines(&self, flags: [u32; 2]) -> Bound {
+        Slot::ALL
             .into_iter()
             .filter_map(|slot| {
                 let owner = self.authority_binding(slot)?;
                 let epoch = self.authority.epoch(slot as usize, owner.generation)?;
-                let flags = flags[slot as usize];
                 Some((
                     modem(slot),
-                    (sim(slot), u32::from(slot.number()), epoch, flags),
+                    (
+                        sim(slot),
+                        u32::from(slot.number()),
+                        epoch,
+                        flags[slot as usize],
+                    ),
                 ))
             })
-            .collect();
+            .collect()
+    }
+
+    pub(super) fn snapshot(&self) -> (Bound, Children) {
         (
-            bindings,
+            self.bound_lines(self.snapshot_flags()),
             self.children_with(|o| self.authority_child_epoch(o)),
         )
+    }
+
+    /// The desktop needs to detect slot reuse even when an application
+    /// missed a removal. Publish only paths, epochs and voice/SMS bits.
+    /// No state transition, adapter grant, child or subscriber identity.
+    pub(super) fn mobile_lines(&self) -> Bound {
+        // The bench has no worker which could hold the rights of a line.
+        #[cfg(all(test, feature = "service", not(feature = "guest")))]
+        if self.line_status.lab.is_some() {
+            return self.bound_lines([3; 2]);
+        }
+        let flags = Slot::ALL.map(|slot| {
+            self.authority_binding(slot)
+                .map_or(0, |owner| mobile_rights(self.work.flags(owner)))
+        });
+        self.bound_lines(flags)
+    }
+
+    pub(super) fn mobile_lines_request(
+        &self,
+        request: &Message,
+    ) -> std::result::Result<(), MethodErr> {
+        require_authority(self.owns_mm_kept(), || match self.policy {
+            Some(policy) => {
+                !policy.waiting_for_pair()
+                    && self
+                        .request_uid(request)
+                        .is_some_and(|uid| policy.profile.client(uid).is_ok())
+            }
+            None => self.authorize_adapter(request, false),
+        })
     }
 
     pub(super) fn authority_request(
@@ -327,9 +424,14 @@ impl Manager<'_> {
         request: &Message,
         mutating: bool,
     ) -> std::result::Result<(), MethodErr> {
-        require_authority(query::owns_manager(self.connection), || {
-            self.authorize_adapter(request, mutating)
-        })
+        // A read of the snapshot uses the kept answer; anything that can
+        // act asks the bus again.
+        let owns = if mutating {
+            self.owns_mm()
+        } else {
+            self.owns_mm_kept()
+        };
+        require_authority(owns, || self.authorize_adapter(request, mutating))
     }
 
     pub(super) fn authorize_adapter(&self, request: &Message, mutating: bool) -> bool {
@@ -337,13 +439,13 @@ impl Manager<'_> {
             request.sender().as_deref(),
             self.uid,
             mutating,
-            |sender| query::uid(self.connection, sender),
+            |sender| self.user(sender),
             |sender| {
                 if let Some(policy) = self.policy {
                     return policy
                         .permit_write(self.connection, Some((sender, self.generations())));
                 }
-                query::owns_adapter(self.connection, sender)
+                self.adapter_is(sender)
             },
         )
     }
@@ -354,7 +456,7 @@ impl Manager<'_> {
 
     pub(super) fn published_in(&self, object: &Object, view: &super::publish::InboxView) -> bool {
         let owner = object.owner;
-        if self.projected_binding(owner.slot) != Some(owner) {
+        if self.call_binding(owner.slot) != Some(owner) {
             return false;
         }
         match object.state {
@@ -363,9 +465,35 @@ impl Manager<'_> {
         }
     }
 
+    /// Flight mode takes the rights of every line. ModemManager's own methods
+    /// keep one thing: to create a call for help, and to end it again. Its
+    /// Start is what ends flight mode, see `leave_flight`.
+    fn for_help(&self, command: &Command, wrapped: bool) -> bool {
+        let owner = command.owner;
+        let line = self.backend.helps(owner);
+        if line && !wrapped && matches!(command.action, Action::HangupAll) {
+            return true;
+        }
+        let number = match &command.action {
+            Action::CreateCall(number) => a22x_voice_service::cs::wire::normalize(number).ok(),
+            // Elsewhere a Start has the rights of its line.
+            Action::Start(_) if !line => None,
+            Action::Start(id) | Action::Hangup(id) | Action::DeleteCall(id) => {
+                let object = self.backend.object(*id).ok();
+                object.map(|o| o.number.clone())
+            }
+            _ => None,
+        };
+        let card = self.backend.line(owner.slot).state != LineState::Absent;
+        (self.work.flight || line)
+            && !wrapped
+            && self.call_binding(owner.slot) == Some(owner)
+            && number.is_some_and(|n| a22x_voice_service::cs::wire::emergency(&n, card))
+    }
+
     pub(super) fn check_request(&mut self, command: &Command, wrapped: bool) -> Gate {
         let owner = command.owner;
-        if self.authority_binding(owner.slot) != Some(owner) {
+        if self.authority_binding(owner.slot) != Some(owner) && !self.for_help(command, wrapped) {
             return Err(Error::WrongState);
         }
         let child = |id| {
@@ -390,12 +518,13 @@ impl Manager<'_> {
             // D18 voice_modem rejects a second call on this shared radio
             // only after checking the destination. A pending action on
             // an existing object still has its own InProgress semantics.
-            if self.work.voice.owns_ims()
+            // An IMS group with room for one more call is the exception.
+            let busy = self.work.voice.owns_ims()
                 || self
                     .backend
                     .objects()
-                    .any(|o| matches!(o.state, State::Call(phase, _) if phase != CallState::Ended))
-            {
+                    .any(|o| matches!(o.state, State::Call(phase, _) if phase != CallState::Ended));
+            if busy && !self.work.add_available(&self.backend, owner) {
                 a22x_voice_service::cs::wire::normalize(number)?;
                 return Err(Error::Rejected);
             }
@@ -417,7 +546,7 @@ impl Manager<'_> {
         }
         // Direct MM and Authority1 both cross the sender/UID round trips.
         // Reconfirm the same physical line, including for new drafts.
-        io.confirm_line(owner)
+        io.confirm_call(owner)
     }
 }
 

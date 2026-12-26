@@ -21,12 +21,24 @@ mod link;
 #[allow(dead_code)]
 #[path = "../../../network-core/tests/support/mod.rs"]
 mod network_fixture;
+#[cfg(all(test, feature = "service", not(feature = "guest")))]
+#[path = "one_card_tests.rs"]
+mod one_card_tests;
+#[cfg(all(test, feature = "service", not(feature = "guest")))]
+#[path = "only_card_move_tests.rs"]
+mod only_card_move_tests;
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[path = "primary_first.rs"]
+mod primary_first;
 #[cfg(not(feature = "guest"))]
 #[path = "primary_switch.rs"]
 mod primary_switch;
 #[allow(dead_code)]
 #[path = "recovery.rs"]
 mod recovery;
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[path = "data_renew.rs"]
+mod renew;
 #[cfg(all(feature = "service", not(feature = "guest")))]
 #[path = "wwan.rs"]
 mod wwan;
@@ -44,10 +56,30 @@ use a22x_data_service::{
 use a22x_link_io as links;
 use a22x_n084_io::clock;
 use dbus::{blocking::Connection, Message};
+#[cfg(all(feature = "service", not(feature = "guest")))]
+pub(crate) use renew::Parts;
 use std::time::Duration;
 
 type Result<T> = std::result::Result<T, Error>;
 const SAMPLE: u64 = 150_000_000;
+
+/// Reasons which can be reported without rendering a session, a path,
+/// a preference, a marker or a modem record.
+#[cfg(not(feature = "guest"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ModeGap {
+    Busy,
+    Clock,
+    Files(files::Error),
+    Selection,
+    Session,
+    Lane,
+    Owner,
+    Peer,
+    Offline,
+    Registration,
+    Fault,
+}
 
 #[cfg(not(feature = "guest"))]
 enum Selection {
@@ -100,7 +132,103 @@ impl LaneCheck {
     }
 }
 
+/// A held MM Connect and a confirmed profile are not evidence of a lane
+/// move. Name each barrier separately, without reading the modem again.
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[derive(Clone, Copy, Debug)]
+enum LaneStage {
+    Sample,
+    Confirm,
+    Admit,
+    Handoff,
+}
+
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[derive(Default)]
+struct LaneNotes {
+    last: [Option<&'static str>; 4],
+    count: u16,
+}
+
+#[cfg(all(feature = "service", not(feature = "guest")))]
+impl LaneNotes {
+    fn note(&mut self, stage: LaneStage, why: &'static str) {
+        let old = &mut self.last[stage as usize];
+        if *old != Some(why) && self.count < 160 {
+            self.count += 1;
+            *old = Some(why);
+            #[cfg(not(test))]
+            eprintln!("a22x-modemd: SIM2 data lane {stage:?} ({why})");
+        }
+    }
+}
+
+/// How long a doubtful report keeps the connection of SIM1. The next look at
+/// the modem comes after a quarter of a second and mostly has the answer. A
+/// connection which is really gone is not shown any longer than this.
+const DOUBT_NS: u64 = 1_500_000_000;
+
+/// Since when the module cannot vouch for the packet registration of SIM1.
+/// Live 25.12.2026: 17 times in a day, mostly after a call or a message, the
+/// data went down for a second over one such report between good ones.
+#[derive(Default)]
+pub(crate) struct Doubt {
+    since: Option<u64>,
+    /// It lasted too long and ended the connection.
+    over: bool,
+}
+
+impl Doubt {
+    /// The registration which the existing connection may go on with. A plain
+    /// answer of the modem, good or bad, ends the doubt at once.
+    pub(crate) fn proof(&mut self, input: &crate::source::Publication, now: u64) -> Option<u8> {
+        let plain = input.packet_known();
+        let doubtful = input
+            .doubtful_ps
+            .filter(|_| !plain && input.continuing_ps.is_none());
+        let Some(code) = doubtful else {
+            *self = Self::default();
+            return input.continuing_ps;
+        };
+        let since = *self.since.get_or_insert(now);
+        self.over |= now.saturating_sub(since) >= DOUBT_NS;
+        (!self.over).then_some(code)
+    }
+
+    /// The next look at the modem must not wait. Once it is over it may: a
+    /// module which never answers again keeps no phone awake.
+    pub(crate) fn open(&self) -> bool {
+        self.since.is_some() && !self.over
+    }
+}
+
+/// A registered line is not started anew more often than this.
+#[cfg(all(feature = "service", not(feature = "guest")))]
+fn may_renew(last: Option<u64>, now: u64) -> bool {
+    last.is_none_or(|at| now.saturating_sub(at) >= 60_000_000_000)
+}
+
+#[cfg(all(test, feature = "service", not(feature = "guest")))]
+#[test]
+fn a_registered_line_is_renewed_at_most_once_a_minute() {
+    const S: u64 = 1_000_000_000;
+    assert!(may_renew(None, 5 * S));
+    assert!(!may_renew(Some(5 * S), 5 * S) && !may_renew(Some(5 * S), 64 * S));
+    assert!(may_renew(Some(5 * S), 65 * S));
+}
+
 pub struct Controller {
+    /// About the packet registration of SIM1 alone.
+    doubt: Doubt,
+    /// Only a failing passive view in this dispatch turn can defer an
+    /// already-issued final mode change. Never retained across poll calls.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    mode_sample_error: Option<files::Error>,
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    lane_notes: LaneNotes,
+    /// When the line of SIM2 was last published anew for its owner.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    renewed_at: Option<u64>,
     service: service::Service,
     recovery: recovery::Controller,
     #[cfg(not(feature = "service"))]
@@ -109,11 +237,17 @@ pub struct Controller {
     profiles: crate::profiles::Profiles,
     files: files::Files,
     #[cfg(all(feature = "service", not(feature = "guest")))]
-    second_home: std::cell::Cell<Option<(Binding, a22x_profile_service::Home)>>,
+    homes: LineHomes,
     #[cfg(all(feature = "service", not(feature = "guest")))]
     moving_since: std::cell::Cell<Option<u64>>,
     link: link::LinkSlot<links::Link>,
+    /// The last named refusal of a switch to SIM1, and when.
+    #[cfg_attr(any(not(feature = "service"), feature = "guest"), allow(dead_code))]
+    refusal_note: Option<(String, u64)>,
     bindings: [Option<Binding>; 2],
+    /// `files.only()` is a loan and not the only card.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    borrowed: bool,
     staged: Option<Effect>,
     /// Since when the staged effect waits for a free modem.
     unissued: Option<u64>,
@@ -127,6 +261,8 @@ pub struct Controller {
     next: u64,
     resample: bool,
     request_confirm: Option<LaneCheck>,
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    rest: renew::Rest,
 }
 
 /// One line per refused data request, so a silent refusal has a name.
@@ -136,6 +272,46 @@ fn note_refusal(_owner: Binding, _reason: &str) {
         "a22x-modemd: data request SIM{} refused: {_reason}",
         _owner.slot.number()
     );
+}
+
+/// A data request for `slot` waits for the data instead of an answer:
+/// - the settings may have chosen this SIM, and the choice is not read or
+///   stored yet (GNOME Settings changes the profiles, then activates one);
+/// - the data is moving to this SIM (Store or Switch under way);
+/// - this SIM is chosen, but the data is still on the other one.
+///
+/// Anything else is decided by the ordinary rules.
+#[cfg_attr(any(feature = "guest", not(feature = "service")), allow(dead_code))]
+fn move_waits(
+    slot: Slot,
+    chosen: Option<Slot>,
+    moving: Option<Slot>,
+    unsettled: bool,
+    carrier: Option<Slot>,
+) -> bool {
+    if chosen != Some(slot) {
+        moving == Some(slot) || unsettled
+    } else {
+        carrier.is_some_and(|c| c != slot)
+    }
+}
+
+/// The same refusal is named again only after this long. The data service
+/// asks for the switch every second while the modem is busy.
+const NOTE_NS: u64 = 30_000_000_000;
+
+/// Whether a repeated refusal has to be named again: a new reason, or the
+/// old one after `NOTE_NS`.
+#[cfg_attr(any(not(feature = "service"), feature = "guest"), allow(dead_code))]
+fn renewed_note(last: &mut Option<(String, u64)>, reason: String, now: u64) -> bool {
+    if last
+        .as_ref()
+        .is_some_and(|(old, at)| *old == reason && now.saturating_sub(*at) < NOTE_NS)
+    {
+        return false;
+    }
+    *last = Some((reason, now));
+    true
 }
 
 fn stale<T>(_: T) -> Error {
@@ -162,11 +338,248 @@ fn same_link(slot: Slot, before: files::Snapshot, after: files::Snapshot) -> boo
     service_files(before).same_link(slot, service_files(after))
 }
 
+// The interface alias can survive a PDN loss throughout the initial
+// link probes. Their success is not a current grant to change the link.
+fn can_begin_link_change(
+    slot: Slot,
+    before: files::Snapshot,
+    fresh: files::Snapshot,
+    now: u64,
+    until: u64,
+) -> bool {
+    now < until
+        && now
+            .checked_sub(fresh.now_ns)
+            .is_some_and(|age| age <= SAMPLE)
+        && same_link(slot, before, fresh)
+}
+
+// Only after a veto or a failed receipt check. This describes the
+// first difference by class, never the values or the setup grant.
+#[cfg(any(test, feature = "service"))]
+fn link_change_reason(
+    slot: Slot,
+    before: files::Snapshot,
+    after: Option<files::Snapshot>,
+) -> &'static str {
+    let Some(after) = after else { return "no-cut" };
+    match () {
+        _ if before.status.pdn != after.status.pdn => "pdn",
+        _ if before.status.stamps_ms != after.status.stamps_ms => "pdn-epoch",
+        _ if before.status.faults != after.status.faults => "fault",
+        _ if before.lane != after.lane => "lane",
+        _ if before.selected != after.selected
+            || before.explicit != after.explicit
+            || before.owner != after.owner =>
+        {
+            "selection"
+        }
+        _ if before.radio_on != after.radio_on || before.mobile_enabled != after.mobile_enabled => {
+            "policy"
+        }
+        _ if slot == Slot::One
+            && (before.status.registered != after.status.registered
+                || before.status.state != after.status.state) =>
+        {
+            "registration"
+        }
+        _ if before.session != after.session => "session",
+        _ if before.dns64 != after.dns64 => "dns",
+        _ => "clock-or-incomplete",
+    }
+}
+
+#[cfg(all(feature = "service", not(feature = "guest")))]
+fn move_pending(
+    chosen: Option<Slot>,
+    lane: Option<Slot>,
+    possible: bool,
+    since: &std::cell::Cell<Option<u64>>,
+    now_ns: u64,
+) -> bool {
+    // What a move takes at most from the registration on: 10 s of quiet for a
+    // card on 2G, then two answers of the modem which the module awaits for
+    // 5 s each. Whoever waits longer waits for a move that has failed.
+    const LIMIT_NS: u64 = 20_000_000_000;
+    if chosen.is_none() || lane.is_none() || chosen == lane {
+        since.set(None);
+        return false;
+    }
+    if !possible {
+        // A short loss of the network does not grant a second full wait.
+        return false;
+    }
+    let first = since.get().unwrap_or(now_ns);
+    since.set(Some(first));
+    now_ns.saturating_sub(first) < LIMIT_NS
+}
+
+#[cfg(all(test, feature = "service", not(feature = "guest")))]
+#[test]
+fn a_line_waits_for_the_data_only_while_it_can_really_move() {
+    const S: u64 = 1_000_000_000;
+    for (chosen, lane) in [(Slot::Two, Slot::One), (Slot::One, Slot::Two)] {
+        let since = std::cell::Cell::new(None);
+        let ask = |possible, at| move_pending(Some(chosen), Some(lane), possible, &since, at);
+        // The chosen SIM has no network: the other line starts at once.
+        for at in 1..100 {
+            assert!(!ask(false, at * S));
+        }
+        assert!(ask(true, 100 * S));
+        assert!(!ask(false, 110 * S));
+        assert!(ask(true, 119 * S));
+        assert!(!ask(true, 120 * S));
+        // The data has arrived, the next move has its own time.
+        assert!(!move_pending(
+            Some(chosen),
+            Some(chosen),
+            true,
+            &since,
+            150 * S
+        ));
+        assert!(ask(true, 151 * S));
+    }
+}
+
+#[cfg(all(test, feature = "service", not(feature = "guest")))]
+#[test]
+fn only_a_confirmed_empty_slot_makes_the_other_card_the_only_one() {
+    use a22x_mm_sim_state::Status::*;
+    let all = [
+        Unknown, NoReport, Ready, Absent, Error, Pin, Puk, Blocked, Locked,
+    ];
+    for a in all {
+        for b in all {
+            let known = |s| !matches!(s, Unknown | NoReport);
+            let expected = match (a, b) {
+                _ if !known(a) || !known(b) => None,
+                (Ready, Absent) => Some(Some(Slot::One)),
+                (Absent, Ready) => Some(Some(Slot::Two)),
+                _ => Some(None),
+            };
+            assert_eq!(only_card([Some(a), Some(b)]), expected);
+            // For a call or a message a locked card is no line either.
+            let line = match (a, b) {
+                _ if !known(a) || !known(b) => None,
+                (Ready, Ready) => None,
+                (Ready, _) => Some(Slot::One),
+                (_, Ready) => Some(Slot::Two),
+                _ => None,
+            };
+            assert_eq!(only_line([Some(a), Some(b)]), line);
+        }
+        assert_eq!(only_card([None, Some(a)]), None);
+        assert_eq!(only_card([Some(a), None]), None);
+        assert_eq!(only_line([None, Some(a)]), None);
+        assert_eq!(only_line([Some(a), None]), None);
+    }
+}
+
+/// The one ready card while the other slot is known to have none: empty,
+/// locked or faulty. None also while a card is still being read, so that
+/// nobody decides for the user before the second line appears.
+#[cfg(all(feature = "service", not(feature = "guest")))]
+pub(crate) fn only_line(cards: [Option<a22x_mm_sim_state::Status>; 2]) -> Option<Slot> {
+    use a22x_mm_sim_state::Status::{NoReport, Ready, Unknown};
+    let without = |card| !matches!(card, None | Some(NoReport | Unknown | Ready));
+    match cards {
+        [Some(Ready), other] if without(other) => Some(Slot::One),
+        [other, Some(Ready)] if without(other) => Some(Slot::Two),
+        _ => None,
+    }
+}
+
+/// The one card in the phone. The outer None: a slot is not known yet, which
+/// changes nothing. A locked or faulty card is a card, its owner may still
+/// enter the code.
+#[cfg(all(feature = "service", not(feature = "guest")))]
+pub(crate) fn only_card(cards: [Option<a22x_mm_sim_state::Status>; 2]) -> Option<Option<Slot>> {
+    use a22x_mm_sim_state::Status::{Absent, NoReport, Ready, Unknown};
+    match cards {
+        [None | Some(NoReport | Unknown), _] | [_, None | Some(NoReport | Unknown)] => None,
+        [Some(Ready), Some(Absent)] => Some(Some(Slot::One)),
+        [Some(Absent), Some(Ready)] => Some(Some(Slot::Two)),
+        _ => Some(None),
+    }
+}
+
+/// What is known of the home network of each card, per binding.
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[derive(Default)]
+struct LineHomes {
+    card: [Option<(Binding, a22x_profile_service::Home)>; 2],
+    used: [std::cell::Cell<Option<(Binding, a22x_profile_service::Home)>>; 2],
+}
+
+#[cfg(all(feature = "service", not(feature = "guest")))]
+impl LineHomes {
+    fn read(&mut self, owner: Binding, home: a22x_profile_service::Home) {
+        self.card[owner.slot as usize] = Some((owner, home));
+    }
+
+    fn card(&self, owner: Binding) -> Option<a22x_profile_service::Home> {
+        self.card[owner.slot as usize]
+            .filter(|(card, _)| *card == owner)
+            .map(|(_, home)| home)
+    }
+
+    /// The first answer stays for this card: a client in use is not ended
+    /// because a second source names the same network later.
+    fn line(
+        &self,
+        owner: Binding,
+        lookup: impl FnOnce() -> Option<a22x_profile_service::Home>,
+    ) -> Option<a22x_profile_service::Home> {
+        let used = &self.used[owner.slot as usize];
+        if let Some((_, home)) = used.get().filter(|(card, _)| *card == owner) {
+            return Some(home);
+        }
+        let home = self.card(owner).or_else(lookup)?;
+        used.set(Some((owner, home)));
+        Some(home)
+    }
+}
+
+#[cfg(all(test, feature = "service", not(feature = "guest")))]
+#[test]
+fn a_line_needs_only_its_own_card_for_the_home_network() {
+    let home = |code: &str| a22x_profile_service::Home::new(code).unwrap();
+    for slot in Slot::ALL {
+        let owner = Binding {
+            slot,
+            generation: 3,
+        };
+        // No pair, so no lookup. The card is enough, for each slot.
+        let mut homes = LineHomes::default();
+        assert!(homes.line(owner, || None).is_none());
+        homes.read(owner, home("00101"));
+        assert!(homes.line(owner, || panic!("no lookup needed")) == Some(home("00101")));
+        // The other line gets nothing from it, nor does the next card here.
+        let peer = Binding {
+            slot: Slot::ALL[1 - slot as usize],
+            ..owner
+        };
+        let next = Binding {
+            generation: 4,
+            ..owner
+        };
+        assert!(homes.line(peer, || None).is_none());
+        assert!(homes.line(next, || None).is_none());
+        // A lookup that answered first stays: the client is not restarted.
+        let mut homes = LineHomes::default();
+        assert!(homes.line(owner, || Some(home("00101"))) == Some(home("00101")));
+        homes.read(owner, home("001001"));
+        assert!(homes.line(owner, || None) == Some(home("00101")));
+        assert!(homes.card(owner) == Some(home("001001")));
+    }
+}
+
 fn service_files(f: files::Snapshot) -> service::Files {
     service::Files {
         lane: f.lane,
         selected: f.selected,
         explicit: f.explicit,
+        stand_in: f.stand_in,
         owner: f.owner,
         radio_on: f.radio_on,
         mobile_enabled: f.mobile_enabled,
@@ -176,6 +589,15 @@ fn service_files(f: files::Snapshot) -> service::Files {
         monotonic_ms: f.monotonic_ms,
         now_ns: f.now_ns,
     }
+}
+
+/// A timer that asks for a lane sample withholds the IMS observation of its
+/// own turn. The confirmation right after it can then miss only that
+/// observation. One more turn follows such a timer, never a loop of them, and
+/// a call, message, dialogue or open write is no such gap.
+#[cfg(all(feature = "service", not(feature = "guest")))]
+fn follow_lane_timer(timed: bool, refused: bool, only_gap: impl FnOnce() -> bool) -> bool {
+    timed && refused && only_gap()
 }
 
 #[cfg(all(feature = "service", not(feature = "guest")))]
@@ -192,6 +614,72 @@ fn primary_connectivity(
         && sample.now_ns != 0
         && now_ns.checked_sub(sample.now_ns)? < SAMPLE)
         .then(|| (view.config.connected(), !sample.mobile_enabled))
+}
+
+/// The open session of the data SIM with no handover of any kind around it.
+#[cfg(all(feature = "service", not(feature = "guest")))]
+fn settled_session(f: &files::Snapshot) -> Option<crate::stall::Session> {
+    let lane = f
+        .lane
+        .filter(|l| l.phase == 5 && (l.want, l.step, l.fail) == (0, 0, 0))?;
+    (f.selected == Some(lane.slot)
+        && f.owner == Some(lane.slot)
+        && f.radio_on
+        && f.mobile_enabled
+        && f.session.is_some())
+    .then_some(crate::stall::Session {
+        slot: lane.slot,
+        stamps_ms: f.status.stamps_ms,
+        switches: lane.switches,
+    })
+}
+
+#[cfg(all(test, feature = "service", not(feature = "guest")))]
+#[test]
+fn only_an_undisturbed_session_of_the_data_sim_can_be_judged() {
+    let lane = a22x_network_core::Lane::parse("lane=0 phase=5 want=0 step=0 fail=0 switches=2");
+    let good = files::Snapshot {
+        lane,
+        selected: Some(Slot::One),
+        owner: Some(Slot::One),
+        radio_on: true,
+        mobile_enabled: true,
+        session: Some(Default::default()),
+        ..Default::default()
+    };
+    assert_eq!(settled_session(&good).map(|s| s.switches), Some(2));
+    for raw in [
+        "lane=1 phase=5 want=0 step=0 fail=0 switches=1",
+        "lane=0 phase=3 want=0 step=0 fail=0 switches=2",
+        "lane=0 phase=5 want=1 step=0 fail=0 switches=2",
+        "lane=0 phase=5 want=0 step=4 fail=0 switches=2",
+        "lane=0 phase=5 want=0 step=0 fail=2 switches=2",
+    ] {
+        let lane = a22x_network_core::Lane::parse(raw);
+        assert!(lane.is_some());
+        assert_eq!(settled_session(&files::Snapshot { lane, ..good }), None);
+    }
+    for i in 0..6 {
+        let mut f = good;
+        match i {
+            0 => f.lane = None,
+            1 => f.selected = Some(Slot::Two),
+            2 => f.owner = Some(Slot::Two),
+            3 => f.radio_on = false,
+            4 => f.mobile_enabled = false,
+            _ => f.session = None,
+        }
+        assert_eq!(settled_session(&f), None, "{i}");
+    }
+    let second = files::Snapshot {
+        lane: a22x_network_core::Lane::parse(
+            "lane=1 phase=5 want=0 step=0 fail=0 switches=1 renewed=0",
+        ),
+        selected: Some(Slot::Two),
+        owner: Some(Slot::Two),
+        ..good
+    };
+    assert_eq!(settled_session(&second).map(|s| s.slot), Some(Slot::Two));
 }
 
 #[cfg(all(test, feature = "service", not(feature = "guest")))]
@@ -296,6 +784,26 @@ fn primary_template_rechecks_the_whole_data_snapshot_and_both_clocks() {
     }
 }
 
+/// The access point for a move of the data to SIM2, with the reason of a
+/// refusal. The engine of the attach profile has none for a lone card.
+#[cfg(not(feature = "guest"))]
+fn move_selection<'a>(
+    profiles: &'a mut crate::profiles::Profiles,
+    only: Option<Option<a22x_profile_service::Home>>,
+    owner: Binding,
+    source: &crate::source::Source,
+    work: &mut Work,
+) -> std::result::Result<a22x_network_core::Apn<'a>, &'static str> {
+    #[cfg(feature = "service")]
+    if let Some(home) = only {
+        return profiles
+            .lone_apn(owner, home.ok_or("home of the only card")?, source, work)
+            .ok_or("access point of the only card");
+    }
+    let _ = only;
+    profiles.checked_selection(owner, source, work)
+}
+
 impl Controller {
     /// Lack of an observation cannot certify a powered radio. A data-only
     /// disable leaves this independent value unchanged.
@@ -304,10 +812,21 @@ impl Controller {
         self.sample.as_ref().map(|sample| sample.radio_on)
     }
 
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn mobile_broadband(&self) -> Option<bool> {
+        self.service.mobile_broadband()
+    }
+
     /// Home network, automatic access point and LTE profile of SIM1.
     #[cfg(all(feature = "service", not(feature = "guest")))]
     pub(crate) fn primary_access(&mut self, owner: Binding) -> Option<crate::profiles::Access> {
-        self.profiles.primary_access(owner)
+        let home = self.primary_home(owner)?;
+        self.profiles.home_access(home)
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn new_card_access(&mut self, digits: [u8; 6]) -> Option<crate::profiles::Access> {
+        self.profiles.new_card_access(digits)
     }
 
     #[cfg(all(feature = "service", not(feature = "guest")))]
@@ -316,10 +835,130 @@ impl Controller {
             .is_some_and(|s| s.owner == Some(Slot::One) && s.session.is_some())
     }
 
-    /// The SIM which the user chose for mobile data.
+    /// An internet session of either SIM is open.
     #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn session_open(&self) -> bool {
+        self.sample.is_some_and(|s| s.session.is_some())
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    fn secondary_session(&self) -> bool {
+        self.sample
+            .is_some_and(|s| s.owner == Some(Slot::Two) && s.session.is_some())
+    }
+
+    /// The settled session of the data SIM, by the module's own record of it.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn settled_session(&self) -> Option<crate::stall::Session> {
+        settled_session(&self.sample?).filter(|s| self.mode_connected(s.slot))
+    }
+
+    /// No change of the bearer, its interface or the choice is under way.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn bearer_rests(&self) -> bool {
+        self.passive_bearer() && self.service.uncertain().is_none()
+    }
+
+    /// The SIM which the user chose for mobile data.
+    #[cfg_attr(feature = "guest", allow(dead_code))]
     pub(crate) fn data_sim(&self) -> Option<Slot> {
         self.service.selected()
+    }
+
+    /// Nobody is changing the choice, and the file says what the profiles do.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn choice_settled(&self) -> bool {
+        self.service.stored_choice().is_some() && !self.service.choice_unsettled()
+    }
+
+    /// What the user chose, also while the only card stands in for it.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn stored_sim(&self) -> Option<Slot> {
+        self.service.stored_choice()
+    }
+
+    /// The mobile data switch of each SIM. None: not read, or not clear.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn profiles_enabled(&self) -> [Option<bool>; 2] {
+        self.service.profiles_enabled()
+    }
+
+    /// Mobile data and the radio are on for the phone as a whole.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn mobile_data_on(&self) -> bool {
+        self.service.mobile_data_on()
+    }
+
+    /// The SIM which carries mobile data now.
+    #[cfg_attr(any(feature = "guest", not(feature = "service")), allow(dead_code))]
+    pub(crate) fn carrier(&self) -> Option<Slot> {
+        self.service.carrier()
+    }
+
+    /// The data choice in the settings may be on its way.
+    #[cfg_attr(any(feature = "guest", not(feature = "service")), allow(dead_code))]
+    pub(crate) fn choice_unsettled(&self) -> bool {
+        self.service.choice_unsettled()
+    }
+
+    /// Connects held by the MM owner, per SIM: the activation after a data
+    /// move leaves them their turn.
+    #[cfg_attr(any(feature = "guest", not(feature = "service")), allow(dead_code))]
+    pub(crate) fn set_held(&mut self, held: [bool; 2]) {
+        self.service.set_held(held);
+    }
+
+    /// Test both possible home codes against one validated provider catalogue.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn catalogue_knows(&mut self, codes: [&str; 2]) -> [bool; 2] {
+        self.profiles.catalogue_knows(codes)
+    }
+
+    /// The access point which the carrier table has for a card, or None
+    /// when that card is gone.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn card_apn(
+        &mut self,
+        slot: Slot,
+        card: Option<a22x_profile_service::CardApn>,
+        work: &mut Work,
+    ) -> Result<(a22x_profile_io::CardUse, Option<String>)> {
+        self.profiles.card_apn(slot, card, work)
+    }
+
+    /// SIM1's home network code from its own EF_IMSI and EF_AD.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn sim1_card_home(&mut self, owner: Binding, home: a22x_profile_service::Home) {
+        self.profiles.sim1_card_home(owner, home);
+    }
+
+    /// An exact card code can only narrow an independent SIM2 lookup.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn constrain_secondary_home(
+        &mut self,
+        owner: Binding,
+        home: a22x_profile_service::Home,
+    ) {
+        if self.bindings[Slot::Two as usize] == Some(owner) && self.radio_on() == Some(true) {
+            self.profiles.constrain_secondary_home(owner, home);
+        }
+    }
+
+    /// The SIM which mobile data is moving to, as the user chose.
+    #[cfg_attr(any(feature = "guest", not(feature = "service")), allow(dead_code))]
+    pub(crate) fn moving_to(&self) -> Option<Slot> {
+        self.service.moving_to()
+    }
+
+    /// NetworkManager got SimWrong for this SIM and stops asking for it.
+    pub(crate) fn connect_refused(&mut self, slot: Slot) {
+        self.service.connect_refused(slot);
+    }
+
+    /// Any other refusal, which NetworkManager counts as a failed attempt.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn connect_failed(&mut self, slot: Slot) {
+        self.service.connect_failed(slot);
     }
 
     #[cfg(all(feature = "service", not(feature = "guest")))]
@@ -362,23 +1001,28 @@ impl Controller {
         profiles: crate::profiles::Profiles,
     ) -> Self {
         Self {
+            doubt: Doubt::default(),
             recovery: recovery::Controller::default(),
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            mode_sample_error: None,
             #[cfg(not(feature = "service"))]
             watched: None,
-            service: if cfg!(all(feature = "service", not(feature = "guest"))) {
-                service::Service::monitored()
-            } else {
-                Default::default()
-            }
-            .with_staged_links(),
+            service: Self::fresh_service(),
             profiles,
             files,
             #[cfg(all(feature = "service", not(feature = "guest")))]
-            second_home: std::cell::Cell::new(None),
+            homes: LineHomes::default(),
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            lane_notes: LaneNotes::default(),
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            renewed_at: None,
             #[cfg(all(feature = "service", not(feature = "guest")))]
             moving_since: std::cell::Cell::new(None),
             link: link::LinkSlot(Ok(link)),
+            refusal_note: None,
             bindings: [None; 2],
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            borrowed: false,
             staged: None,
             unissued: None,
             settling: None,
@@ -389,7 +1033,19 @@ impl Controller {
             next: 0,
             resample: true,
             request_confirm: None,
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            rest: Default::default(),
         }
+    }
+
+    #[cfg(not(feature = "guest"))]
+    fn fresh_service() -> service::Service {
+        if cfg!(all(feature = "service", not(feature = "guest"))) {
+            service::Service::monitored()
+        } else {
+            Default::default()
+        }
+        .with_staged_links()
     }
     fn receive(&mut self, work: &mut Work, update: Update) -> Result<()> {
         // A Disconnect or policy change can race the gap between the
@@ -399,7 +1055,7 @@ impl Controller {
         if self.live.is_some_and(|(op, _, _)| pending != Some(op))
             || self.service.uncertain().is_some()
         {
-            work.io()?.unknown();
+            work.io()?.data_unknown();
             work.completed.extend(
                 update
                     .replies
@@ -420,7 +1076,7 @@ impl Controller {
                     self.unissued = None;
                 }
                 Err(e) => {
-                    work.io()?.unknown();
+                    work.io()?.data_unknown();
                     return Err(e);
                 }
             }
@@ -471,6 +1127,11 @@ impl Controller {
                 self.directed = None;
             }
         }
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        if let Some(timing) = self.service.take_reconnect_time() {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "a22x-modemd: {timing}");
+        }
         Ok(())
     }
     pub fn bind(&mut self, work: &mut Work, b: Binding) -> Result<()> {
@@ -479,6 +1140,15 @@ impl Controller {
         }
         #[cfg(not(feature = "guest"))]
         self.profiles.bind(work, b)?;
+        self.bind_data(work, b)
+    }
+
+    /// The lines which the data side knows now.
+    pub(crate) fn owners(&self) -> [Option<Binding>; 2] {
+        self.bindings
+    }
+
+    fn bind_data(&mut self, work: &mut Work, b: Binding) -> Result<()> {
         self.recovery.bind(b)?;
         self.files.bind(b).map_err(stale)?;
         if let Some(link) = self.link.current()? {
@@ -490,16 +1160,24 @@ impl Controller {
     }
     /// SIM2 lost its profile owner without a physical change. Never during
     /// an operation or a connection on that line.
+    ///
+    /// `serves`: the line has a client, which registers anew afterwards. So
+    /// that is not done again and again if the owner does not stay.
     #[cfg(all(feature = "service", not(feature = "guest")))]
-    pub fn renewal_due(&mut self) -> bool {
+    pub fn renewal_due(&mut self, flight: bool, serves: bool) -> bool {
         let Ok(now) = clock() else { return false };
-        self.profiles.renewal_due(now.boot_ns)
+        let due = self.profiles.renewal_due(now.boot_ns, flight)
             && self.staged.is_none()
             && self.live.is_none()
             && self.service.pending().is_none()
             && !self
                 .sample
                 .is_some_and(|s| s.owner == Some(Slot::Two) && s.session.is_some())
+            && (!serves || may_renew(self.renewed_at, now.boot_ns));
+        if due {
+            self.renewed_at = Some(now.boot_ns);
+        }
+        due
     }
 
     pub fn interrupt(&mut self, work: &mut Work, b: Binding) -> Result<()> {
@@ -525,7 +1203,7 @@ impl Controller {
     }
     fn reconcile_recovery(&mut self, work: &mut Work) -> Result<()> {
         if self.recovery.uncertain().is_some() {
-            work.io()?.unknown();
+            work.io()?.data_unknown();
             return Err(Error::Aborted);
         }
         if let Some(update) = self.recovery.take_update() {
@@ -537,7 +1215,7 @@ impl Controller {
                 || self.bindings[0] != Some(op.binding)
                 || update.outcome == Outcome::Unknown
             {
-                work.io()?.unknown();
+                work.io()?.data_unknown();
                 return Err(Error::Aborted);
             }
             #[cfg(all(feature = "service", not(feature = "guest")))]
@@ -591,13 +1269,20 @@ impl Controller {
     pub(crate) fn primary_home(&self, owner: Binding) -> Option<a22x_profile_service::Home> {
         if owner.slot != Slot::One
             || self.bindings[0] != Some(owner)
-            || self.bindings[1].is_none()
             || self.radio_on() != Some(true)
             || self.service.uncertain().is_some()
         {
             return None;
         }
-        self.profiles.primary_home(owner)
+        // The lookup in the modem needs a pair. It waits for the other card,
+        // and starts again when that one changes. The card itself has named
+        // the same network before, and asks for nobody.
+        let found = (!self.alone(owner))
+            .then(|| self.profiles.primary_home(owner))
+            .flatten();
+        #[cfg(feature = "service")]
+        let found = found.or_else(|| self.card_home(owner));
+        found
     }
 
     #[cfg(not(feature = "guest"))]
@@ -625,39 +1310,162 @@ impl Controller {
     }
     /// The data is on its way to the other SIM. A VoLTE start uses the same
     /// command port and holds the radio busy, so it lets the data go first.
-    /// Not for ever: a card whose data never comes still gets its calls.
+    /// Not for ever: a card whose data never comes still gets its calls. And
+    /// not for a card without a network or after a refused move: nothing can
+    /// move then, and the other line has no reason to wait.
     #[cfg(all(feature = "service", not(feature = "guest")))]
     pub(crate) fn lane_moving(&self, now_ns: u64) -> bool {
-        const LIMIT_NS: u64 = 45_000_000_000;
         // What the user has chosen, and where the modem's data lane is now.
         let chosen = self.service.selected();
-        let lane = self.sample.and_then(|s| s.lane).map(|l| l.slot);
-        if chosen.is_none() || lane.is_none() || chosen == lane {
-            self.moving_since.set(None);
-            return false;
-        }
-        let since = self.moving_since.get().unwrap_or(now_ns);
-        self.moving_since.set(Some(since));
-        now_ns.saturating_sub(since) < LIMIT_NS
+        let lane = self.sample.and_then(|s| s.lane);
+        // A refused move is tried again after a long pause only.
+        let possible = chosen.is_some_and(|slot| self.service.attached(slot))
+            && lane.is_some_and(|lane| lane.fail == 0);
+        let lane = lane.map(|lane| lane.slot);
+        move_pending(chosen, lane, possible, &self.moving_since, now_ns)
     }
 
-    /// The home network of SIM2 for its VoLTE line. It belongs to the card:
-    /// a moving registration or a profile step hides it for a moment, which
-    /// must not end a running client. A changed card has a new binding.
+    /// Let the only card carry the data while the chosen one is not in the
+    /// phone, or the SIM of a loan while the user allows it. The stored
+    /// choice stays and counts again afterwards. Never during a call: a move
+    /// of the data can end one. Only the call which the loan is for may go on.
     #[cfg(all(feature = "service", not(feature = "guest")))]
-    pub(crate) fn secondary_home_kept(&self, owner: Binding) -> Option<a22x_profile_service::Home> {
-        if let Some(home) = self.secondary_home(owner) {
-            self.second_home.set(Some((owner, home)));
-            return Some(home);
+    pub(crate) fn follow_cards(
+        &mut self,
+        cards: [Option<a22x_mm_sim_state::Status>; 2],
+        call: bool,
+        loan: Option<(Slot, bool)>,
+    ) {
+        let Some(only) = only_card(cards) else {
+            return;
+        };
+        let loan = loan.filter(|_| only.is_none());
+        let next = only.or(loan.map(|l| l.0));
+        if next == self.files.only() {
+            self.borrowed = loan.is_some();
+            return;
         }
-        let usable = self.bindings == [self.bindings[0], Some(owner)]
-            && self.bindings[0].is_some()
-            && self.radio_on() == Some(true)
-            && self.service.uncertain().is_none();
-        self.second_home
-            .get()
-            .filter(|(kept, _)| usable && *kept == owner)
-            .map(|(_, home)| home)
+        if call && !loan.is_some_and(|l| l.1)
+            || self.live.is_some()
+            || self.staged.is_some()
+            || self.settling.is_some()
+            || self.service.in_flight()
+            || self.files.set_only(next).is_err()
+        {
+            return;
+        }
+        crate::note(match (next, loan.is_some()) {
+            (Some(Slot::One), true) => "mobile data goes over SIM1 for now",
+            (Some(Slot::Two), true) => "mobile data goes over SIM2 for now",
+            (Some(Slot::One), false) => "only SIM1 is in the phone",
+            (Some(Slot::Two), false) => "only SIM2 is in the phone",
+            (None, _) => "the stored choice of the data SIM counts again",
+        });
+        self.borrowed = loan.is_some();
+        self.resample = true;
+    }
+
+    /// A SIM stands in for the chosen one, which is in the phone as well.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn borrowed(&self) -> bool {
+        self.borrowed
+    }
+
+    /// The SIM which the network modes of the pair follow. A loan is too
+    /// short to register both lines anew for it.
+    #[cfg(not(feature = "guest"))]
+    pub(crate) fn mode_sim(&self) -> Option<Slot> {
+        #[cfg(feature = "service")]
+        if self.borrowed {
+            return self.stored_sim();
+        }
+        self.data_sim()
+    }
+
+    /// The part of this SIM in mobile data, for the settings.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn internet_role(&self, slot: Slot) -> Option<&'static str> {
+        let sample = self.sample?;
+        let selected = sample.selected?;
+        Some(match (selected == slot, sample.stand_in) {
+            (true, true) => "stand-in",
+            (true, false) => "chosen",
+            _ => "no",
+        })
+    }
+
+    #[cfg(not(feature = "guest"))]
+    fn alone(&self, owner: Binding) -> bool {
+        self.bindings[1 - owner.slot as usize].is_none()
+    }
+
+    /// A pair is needed to look the home network up in the modem. The only
+    /// ready card has named it itself, and its data need not wait.
+    #[cfg(not(feature = "guest"))]
+    fn lane_profile(&self, owner: Binding) -> service::net::ProfileWork {
+        let status = self.profiles.lane_status(owner);
+        #[cfg(feature = "service")]
+        if status == service::net::ProfileWork::Pending
+            && self.alone(owner)
+            && self.card_home(owner).is_some()
+        {
+            return service::net::ProfileWork::Resolved(owner);
+        }
+        status
+    }
+
+    /// The attach profile before a move of the data to SIM2.
+    #[cfg(not(feature = "guest"))]
+    fn move_profile(&self, owner: Binding) -> service::net::ProfileWork {
+        if self.alone(owner) {
+            self.lane_profile(owner)
+        } else {
+            self.profiles.status(owner)
+        }
+    }
+
+    /// The home network for the operator of a card. Settings offers Wi-Fi
+    /// calling by it. A card alone in its phone names it by itself: the lookup
+    /// of SIM2 waits for a bound SIM1.
+    #[cfg(not(feature = "guest"))]
+    pub(crate) fn label_home(&self, owner: Binding) -> Option<a22x_profile_service::Home> {
+        let found = match owner.slot {
+            Slot::One => self.primary_label_home(owner),
+            Slot::Two => self.secondary_home(owner),
+        };
+        #[cfg(feature = "service")]
+        let found = found.or_else(|| self.card_home(owner));
+        found
+    }
+
+    /// The home network which the card itself names in EF_IMSI and EF_AD.
+    /// It needs no other card and no lookup in the modem.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn card_home(&self, owner: Binding) -> Option<a22x_profile_service::Home> {
+        (self.bindings[owner.slot as usize] == Some(owner))
+            .then(|| self.homes.card(owner))
+            .flatten()
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn set_card_home(&mut self, owner: Binding, home: a22x_profile_service::Home) {
+        self.homes.read(owner, home);
+    }
+
+    /// The home network of a line for its VoLTE client. It belongs to the
+    /// card alone. The other slot may be empty, locked or without a network,
+    /// and a profile step of either SIM may hide the lookup for a moment:
+    /// none of that starts, delays or ends this line. A changed card has a
+    /// new binding.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn line_home(&self, owner: Binding) -> Option<a22x_profile_service::Home> {
+        if self.bindings[owner.slot as usize] != Some(owner) || self.radio_on() != Some(true) {
+            return None;
+        }
+        self.homes.line(owner, || match owner.slot {
+            Slot::One => self.primary_home(owner),
+            Slot::Two => self.secondary_home(owner),
+        })
     }
 
     /// Read immediately following a successful poll, like primary_home.
@@ -701,6 +1509,11 @@ impl Controller {
         {
             return None;
         }
+        #[cfg(feature = "service")]
+        if self.alone(owner) || self.unlooked(owner) {
+            let home = self.card_home(owner)?;
+            return self.profiles.lone_apn(owner, home, source, work);
+        }
         if cfg!(feature = "service") {
             match owner.slot {
                 Slot::One => self.primary_home(owner)?,
@@ -708,6 +1521,26 @@ impl Controller {
             };
         }
         self.profiles.checked_apn(owner, source, work)
+    }
+
+    /// SIM1 beside another card, and only the card itself has named its
+    /// network so far.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    fn unlooked(&self, owner: Binding) -> bool {
+        owner.slot == Slot::One && self.profiles.primary_home(owner).is_none()
+    }
+
+    /// The home of a card without a usable neighbour. The outer None: there
+    /// is a pair.
+    #[cfg(not(feature = "guest"))]
+    fn only_home(&self, owner: Binding) -> Option<Option<a22x_profile_service::Home>> {
+        #[cfg(feature = "service")]
+        return self.alone(owner).then(|| self.card_home(owner));
+        #[cfg(not(feature = "service"))]
+        {
+            let _ = owner;
+            None
+        }
     }
 
     /// Read on demand during a primary configuration check. This does not
@@ -767,13 +1600,49 @@ impl Controller {
         observe(template, &selected)
     }
 
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn mode_connect(&self) -> Option<Operation> {
+        let op = self.service.connecting()?;
+        (self.bindings[op.binding.slot as usize] == Some(op.binding)).then_some(op)
+    }
+
+    /// The CP can finish the handover well before NetworkManager's
+    /// Connect. Do not treat carrier()'s fallback to the lane as a bearer.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn mode_connected(&self, slot: Slot) -> bool {
+        self.service.selected() == Some(slot)
+            && self.service.owner() == Some(slot)
+            && self.service.bearer().connected(slot)
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    fn passive_bearer(&self) -> bool {
+        self.retiring_idle()
+            && self.settling.is_none()
+            && self.files.uncertain().is_none()
+            && self.link.uncertain().is_none()
+            && !self.service.in_flight()
+            && !self.service.wwan_pending()
+            && self.service.reply_serial().is_none()
+            && !self.choice_unsettled()
+            && self.data_sim().is_some_and(|s| self.mode_connected(s))
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn deferred_sample(&self) -> Option<files::Error> {
+        self.mode_sample_error
+    }
+
     /// A fresh, explicit DDS authority. Observe only while the data
     /// controller has no unissued or unresolved external action.
     #[cfg(not(feature = "guest"))]
-    pub(crate) fn mode_evidence(&mut self, idle: bool) -> Option<files::Snapshot> {
+    pub(crate) fn mode_snapshot(
+        &mut self,
+        idle: bool,
+    ) -> std::result::Result<files::Snapshot, ModeGap> {
         #[cfg(feature = "service")]
         if self.recovery.pending().is_some() {
-            return None;
+            return Err(ModeGap::Busy);
         }
         if self.profiles.awaiting_primary()
             || self.live.is_some()
@@ -783,33 +1652,61 @@ impl Controller {
             || self.service.uncertain().is_some()
             || (idle && self.service.pending().is_some())
         {
-            return None;
+            return Err(ModeGap::Busy);
         }
-        let t = clock().ok()?;
-        let f = self.files.snapshot(t.boot_ns, t.monotonic_ns).ok()?;
-        let selected = f.explicit?;
+        let t = clock().map_err(|_| ModeGap::Clock)?;
+        // Mode publication does not own the data Store. A passive check
+        // can occur while its directed NM settings walk is still running.
+        let f = self
+            .files
+            .inspect(t.boot_ns, t.monotonic_ns)
+            .map_err(ModeGap::Files)?;
+        let selected = f.explicit.ok_or(ModeGap::Selection)?;
         let peer = if selected == Slot::One {
             Slot::Two
         } else {
             Slot::One
         };
-        let attached = f.session?;
-        (self.bindings.iter().all(Option::is_some)
-            && f.owner == Some(selected)
-            && f.lane
-                .is_some_and(|lane| lane.fail == 0 && lane.slot == selected)
-            && self.service.owner() == Some(selected)
-            && self.service.selected() == f.selected
-            && f.selected == Some(selected)
-            && f.radio_on
-            && f.mobile_enabled
-            && (attached.ipv4.is_some() || attached.ipv6.is_some())
-            && !self.service.bearer().connected(peer)
-            && f.status.pdn == Some(5)
-            && f.status.registered.is_some_and(|mask| mask & 8 != 0)
-            && matches!(f.status.state, Some(2 | 6))
-            && f.status.faults == [Some(0); 4])
-            .then_some(f)
+        let attached = f.session.ok_or(ModeGap::Session)?;
+        if self.bindings.iter().any(Option::is_none)
+            || f.owner != Some(selected)
+            || self.service.owner() != Some(selected)
+            || self.service.selected() != f.selected
+            || f.selected != Some(selected)
+        {
+            return Err(ModeGap::Owner);
+        }
+        if f.lane
+            .is_none_or(|lane| lane.fail != 0 || lane.slot != selected)
+        {
+            return Err(ModeGap::Lane);
+        }
+        if !f.radio_on || !f.mobile_enabled {
+            return Err(ModeGap::Offline);
+        }
+        if (attached.ipv4.is_none() && attached.ipv6.is_none()) || f.status.pdn != Some(5) {
+            return Err(ModeGap::Session);
+        }
+        if self.service.bearer().connected(peer) {
+            return Err(ModeGap::Peer);
+        }
+        if f.status.registered.is_none_or(|mask| mask & 8 == 0)
+            || !matches!(f.status.state, Some(2 | 6))
+        {
+            return Err(ModeGap::Registration);
+        }
+        if f.status.faults != [Some(0); 4] {
+            return Err(ModeGap::Fault);
+        }
+        Ok(f)
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn retire_survey(&mut self) -> Result<()> {
+        if self.idle_except(self.service.pending()) {
+            self.service.retire_survey()?;
+        }
+        Ok(())
     }
 
     #[cfg(not(feature = "guest"))]
@@ -849,17 +1746,52 @@ impl Controller {
         .fold(0, |mask, (bit, busy)| mask | u32::from(busy) << bit)
     }
 
+    /// Which open work keeps `rest` from a pause, for the journal.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn rest_reason(&self, now: u64) -> &'static str {
+        const START_NS: u64 = 300_000_000_000;
+        [
+            (
+                self.profiles.attaching() && now < START_NS,
+                "data: attaching",
+            ),
+            (self.staged.is_some(), "data: staged effect"),
+            (self.resample, "data: resample"),
+            (self.doubt.open(), "data: doubtful registration"),
+            (self.next == 0, "data: lane sample"),
+            (self.settling.is_some(), "data: settling"),
+            (self.request_confirm.is_some(), "data: request confirm"),
+            (self.live.is_some(), "data: link action"),
+            (self.directed.is_some(), "data: NM action"),
+            (self.recovery.pending().is_some(), "data: recovery"),
+            (self.service.pending().is_some(), "data: pending operation"),
+            (self.service.in_flight(), "data: NM read or effect"),
+            (self.service.reply_serial().is_some(), "data: NM reply"),
+            (self.service.wwan_pending(), "data: WWAN check"),
+            (!self.profiles.resting(), "data: profile step"),
+        ]
+        .into_iter()
+        .find(|(on, _)| *on)
+        .map_or("data work", |(_, name)| name)
+    }
+
     /// How long nothing here is due, apart from the regular samples. None
     /// while any request, profile step or confirmation is under way.
     #[cfg(all(feature = "service", not(feature = "guest")))]
     pub(crate) fn rest(&self, now: u64) -> Option<u64> {
         // A card without any network must not keep the pace of a start.
         const START_NS: u64 = 300_000_000_000;
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        if let Some(at) = self.rest.until() {
+            return Some(at.saturating_sub(now));
+        }
         if self.profiles.attaching() && now < START_NS {
             return None;
         }
         if self.staged.is_some()
             || self.resample
+            || self.doubt.open()
+            || self.next == 0
             || self.settling.is_some()
             || self.request_confirm.is_some()
             || self.live.is_some()
@@ -884,6 +1816,13 @@ impl Controller {
             .flatten()
             .fold(u64::MAX, |left, at| left.min(at.saturating_sub(now))),
         )
+    }
+
+    /// Only align a normal sample with a timer we already wait for.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn inspection_deadline_ns(&self) -> Option<u64> {
+        let at = self.service.target_sample_deadline_ns()?;
+        (!self.resample && self.settling.is_none() && self.retiring_idle()).then_some(at)
     }
 
     pub fn wait(&self, upper: Duration) -> Duration {
@@ -924,12 +1863,65 @@ impl Controller {
             acc.min(Duration::from_nanos(v.saturating_sub(now)))
         })
     }
+
+    pub(super) fn packet_rat(radio: crate::source::Radio) -> service::net::PacketRat {
+        use service::net::PacketRat::*;
+        let crate::source::Witness::Secondary(owner) = radio.owner else {
+            return Unconfirmed;
+        };
+        if owner.serial == 0
+            || owner.card.run_ns == 0
+            || owner.card.epoch == 0
+            || owner.card.card_event == 0
+            || radio.card != a22x_mm_sim_state::Status::Ready
+            || radio.unlock != 1
+            || radio.packet != 2
+            || !matches!(radio.packet_code, Some(2 | 6))
+        {
+            return Unconfirmed;
+        }
+        match radio.packet_act {
+            Some(33) => Lte,
+            Some(36)
+                if radio.access == a22x_radio_core::access::NR
+                    && matches!(
+                        (radio.packet_code, radio.registration),
+                        (Some(2), 1) | (Some(6), 5)
+                    ) =>
+            {
+                Standalone
+            }
+            Some(36) | None => Unconfirmed,
+            Some(act) => Other(act),
+        }
+    }
+
+    pub(super) fn primary_watch(&mut self, input: &crate::source::Publication) -> bool {
+        #[cfg(all(feature = "service", not(feature = "guest"), not(test)))]
+        let sure = !self.doubt.open();
+        // Without a clock nothing is kept over a doubt.
+        let now = clock().map_or(u64::MAX, |t| t.boot_ns);
+        let code = self.doubt.proof(input, now);
+        #[cfg(all(feature = "service", not(feature = "guest"), not(test)))]
+        if sure && self.doubt.open() && self.mode_connected(Slot::One) {
+            if let Some(([first, middle, last], ..)) = input.ps_gap {
+                eprintln!("a22x-modemd: data SIM1 kept over {first}/{middle}/{last}");
+            }
+        }
+        let proof = self.bindings[0].zip(code);
+        self.service.set_primary_watch(proof)
+    }
+
     fn snapshot(&mut self, work: &Work, lines: Lines) -> Result<service::Snapshot> {
         let t = clock()?;
         let f = self
             .files
             .snapshot(t.boot_ns, t.monotonic_ns)
             .map_err(|error| {
+                #[cfg(all(feature = "service", not(feature = "guest")))]
+                if self.passive_bearer() {
+                    self.mode_sample_error = Some(error);
+                }
                 #[cfg(not(feature = "service"))]
                 if std::env::var_os("A22X_MM_TEST_STAGES").is_some() {
                     eprintln!("data files {error:?}")
@@ -966,10 +1958,15 @@ impl Controller {
                 packet,
                 advertised: radio.registration,
             });
-            l.lte = radio.access & a22x_radio_core::access::LTE != 0;
+            // The primary line only uses this field for change detection.
+            if b.slot == Slot::Two {
+                l.rat = Self::packet_rat(radio);
+            } else if radio.access & a22x_radio_core::access::LTE != 0 {
+                l.rat = service::net::PacketRat::Lte;
+            }
             #[cfg(not(feature = "guest"))]
             {
-                l.profile = self.profiles.lane_status(b);
+                l.profile = self.lane_profile(b);
             }
             #[cfg(feature = "guest")]
             {
@@ -989,6 +1986,12 @@ impl Controller {
     /// The very first sample is inspected before the name is acquired.
     /// No actions leave this process until the post-claim poll.
     pub fn refresh(&mut self, work: &mut Work, lines: Lines) -> Result<()> {
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        if self.resting() {
+            // Radio, session and lane stay visible, nothing is asked for.
+            let _ = self.snapshot(work, lines);
+            return Ok(());
+        }
         #[cfg(not(feature = "guest"))]
         if self.profiles.awaiting_primary() {
             self.resample = true;
@@ -1016,6 +2019,26 @@ impl Controller {
             })
             .and_then(|(slot, _)| self.bindings[slot as usize])
             .and_then(|owner| LaneCheck::read(owner, &self.service, now));
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        let waiting = fresh.files.selected == Some(Slot::Two)
+            && !fresh.files.lane.is_some_and(|lane| lane.slot == Slot::Two);
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        if !waiting {
+            self.lane_notes.last.fill(None);
+        } else if candidate.is_none() {
+            let why = match () {
+                _ if fresh.files.explicit != Some(Slot::Two) => "choice",
+                _ if fresh.files.lane.is_none() => "no lane",
+                _ if fresh.files.lane.is_some_and(|lane| lane.want != 0) => "moving",
+                _ if !fresh.files.mobile_enabled || !fresh.files.radio_on => "disabled",
+                _ if self.bindings[1].is_none() => "no owner",
+                _ if self.service.uncertain().is_some() => "uncertain",
+                _ if self.service.wwan_pending() => "WWAN",
+                _ if self.service.reply_serial().is_some() => "pending reply",
+                _ => "pending data operation",
+            };
+            self.lane_notes.note(LaneStage::Sample, why);
+        }
         let update = self.service.observe(b, now, fresh).inspect_err(|_e| {
             #[cfg(not(feature = "service"))]
             if std::env::var_os("A22X_MM_TEST_STAGES").is_some() {
@@ -1025,12 +2048,22 @@ impl Controller {
         // observe can itself retire a retained invocation. Never turn its
         // first cut into an unrelated idle switch in the same pass.
         self.request_confirm = candidate.filter(|check| check.current(&self.service, now));
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        if waiting && candidate.is_some() && self.request_confirm.is_none() {
+            self.lane_notes.note(LaneStage::Sample, "superseded");
+        }
         self.receive(work, update)
     }
 
     #[cfg(all(feature = "service", not(feature = "guest")))]
     pub(crate) fn hold_second_radio(&mut self, hold: bool) {
         self.profiles.hold_radio = hold;
+    }
+
+    /// What SIM2 was given. None: another card is in the slot.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn note_given(&mut self, body: Option<&[u8; 320]>) {
+        self.profiles.given = body.map(|b| Box::new(*b));
     }
 
     /// The profile SIM2 got from this service since the modem's start.
@@ -1059,21 +2092,67 @@ impl Controller {
         );
     }
 
-    /// SIM2 has no settled LTE profile yet.
+    /// A time limit on an observation, never a new packet or profile grant.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    fn secondary_sa_packet(&self, owner: Binding, now: u64) -> Option<u32> {
+        let sampled = self.sample?.now_ns;
+        if now.checked_sub(sampled)? >= SAMPLE
+            || self.resample
+            || self.settling.is_some()
+            || !self.retiring_idle()
+            || self.bindings[1] != Some(owner)
+            || self.files.uncertain().is_some()
+            || self.link.uncertain().is_some()
+        {
+            return None;
+        }
+        self.service.secondary_sa_packet(owner, sampled)
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn unregistered(&self, slot: Slot) -> bool {
+        self.service.unregistered(slot)
+    }
+
+    /// The chosen line or its physical session is not ready yet.
     #[cfg(all(feature = "service", not(feature = "guest")))]
     pub(crate) fn connect_waits(&self, owner: Binding) -> bool {
+        if self.resting() {
+            return true;
+        }
         // Before the first whole sample nobody knows the chosen SIM. The
         // request for the other one is answered at once, so that it does not
         // take the place of the one that will get the data.
         let chosen = self.service.selected();
+        if move_waits(
+            owner.slot,
+            chosen,
+            self.moving_to(),
+            self.service.choice_unsettled(),
+            self.carrier(),
+        ) {
+            return true;
+        }
+        // The address can be there before the registration for it is known,
+        // also after a loss of the network. A refusal then is one of the few
+        // attempts of NetworkManager.
+        let unregistered = self.unregistered(owner.slot);
         match owner.slot {
-            Slot::One => chosen != Some(Slot::Two) && !self.primary_session(),
+            Slot::One => chosen != Some(Slot::Two) && (!self.primary_session() || unregistered),
             Slot::Two => {
                 chosen != Some(Slot::One)
-                    && (self.profiles.status(owner) == service::net::ProfileWork::Pending
-                        || clock().is_ok_and(|c| self.profiles.settling(owner, c.boot_ns))
+                    && (unregistered
+                        || self.lane_profile(owner) == service::net::ProfileWork::Pending
+                        || clock().is_ok_and(|c| {
+                            self.profiles.settling(owner, c.boot_ns, || {
+                                self.secondary_sa_packet(owner, c.boot_ns)
+                            })
+                        })
                         // The module creates the interface with its first session.
-                        || !self.link.ready())
+                        || !self.link.ready()
+                        // A refusal spends one of the four attempts after
+                        // which NetworkManager pauses for five minutes.
+                        || chosen == Some(Slot::Two) && !self.secondary_session())
             }
         }
     }
@@ -1085,6 +2164,11 @@ impl Controller {
         req: bearer::Request,
         sender: &str,
     ) -> Result<u64> {
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        if self.resting() {
+            note_refusal(owner, "mobile data starts again");
+            return Err(Error::WrongState);
+        }
         work.io()?.ready()?;
         #[cfg(not(feature = "guest"))]
         if self.profiles.awaiting_primary() {
@@ -1109,6 +2193,8 @@ impl Controller {
                 owner,
                 if self.profiles.status(owner) == service::net::ProfileWork::Pending {
                     self.profiles.pending_reason(owner)
+                } else if owner.slot == Slot::One {
+                    "no internet session yet"
                 } else {
                     "SIM2 LTE turn"
                 },
@@ -1144,6 +2230,29 @@ impl Controller {
         Ok(serial)
     }
 
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn read_point(&self) -> Option<service::ReadPoint> {
+        if self.profiles.awaiting()
+            || self.profiles.awaiting_primary()
+            || self.recovery.pending().is_some()
+            || self.recovery.uncertain().is_some()
+            || self.live.is_some()
+            || self.directed.is_some()
+            || self.staged.is_some()
+            || self.settling.is_some()
+            || self.request_confirm.is_some()
+            || self.resample
+        {
+            return None;
+        }
+        self.service.read_point()
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn walk_reply(&self, bus: &Connection, msg: &Message) -> Option<service::ReadPoint> {
+        self.service.walk_reply(bus, clock().ok()?.boot_ns, msg)
+    }
+
     pub fn awaiting(&self, msg: &Message) -> bool {
         #[cfg(not(feature = "guest"))]
         if self.profiles.awaiting() {
@@ -1155,18 +2264,49 @@ impl Controller {
                 .reply_serial()
                 .is_some_and(|s| msg.get_reply_serial() == Some(s))
     }
-    pub fn dispatch(&mut self, work: &mut Work, bus: &Connection, msg: &Message) -> Result<()> {
+    pub fn dispatch(
+        &mut self,
+        work: &mut Work,
+        bus: &Connection,
+        msg: &Message,
+    ) -> std::result::Result<(), String> {
+        // Only fixed stage names and a payload-free telephony error. Never
+        // include D-Bus messages, sender, paths, settings or subscriber data.
+        let at = |stage: &'static str| move |e: Error| format!("NM event ({stage} {e:?})");
         #[cfg(all(feature = "service", not(feature = "guest")))]
-        if self.recovery.park_apply_reply(msg)? {
+        if self.recovery.park_apply_reply(msg).map_err(at("park"))? {
             return Ok(());
         }
         #[cfg(not(feature = "guest"))]
-        self.profiles.dispatch(bus, msg)?;
-        let now = clock()?.boot_ns;
-        self.recovery.dispatch(bus, now, msg)?;
-        self.reconcile_recovery(work)?;
-        let update = self.service.dispatch(bus, now, msg)?;
-        self.receive(work, update)
+        {
+            let done = self.profiles.dispatch(bus, msg);
+            #[cfg(feature = "service")]
+            self.rest.blame_profiles(done.is_err());
+            done.map_err(at("profiles"))?;
+        }
+        let now = clock().map_err(at("clock"))?.boot_ns;
+        self.recovery
+            .dispatch(bus, now, msg)
+            .map_err(at("recovery"))?;
+        self.reconcile_recovery(work).map_err(at("settle"))?;
+        let retiring = self.service.retiring_setup();
+        let update = self
+            .service
+            .dispatch(bus, now, msg)
+            .map_err(at("service"))?;
+        if retiring.is_none() && self.service.retiring_setup().is_some() {
+            crate::note("NM settings changed during data setup, awaiting the current child only");
+        }
+        let event = if update.owner_changed.is_some() {
+            "owner"
+        } else if update.settings_changed {
+            "settings"
+        } else if update.wwan_enabled.is_some() {
+            "wwan"
+        } else {
+            "receive"
+        };
+        self.receive(work, update).map_err(at(event))
     }
 
     fn finish(
@@ -1181,7 +2321,7 @@ impl Controller {
             || self.bindings[op.binding.slot as usize] != Some(op.binding)
             || self.service.pending() != Some(op)
         {
-            work.io()?.unknown();
+            work.io()?.data_unknown();
             return Err(Error::Aborted);
         }
         #[cfg(all(feature = "service", not(feature = "guest"), not(test)))]
@@ -1218,7 +2358,16 @@ impl Controller {
                         .sample
                         .is_none_or(|last| !same_link(op.binding.slot, start, last))
             {
-                work.io()?.unknown();
+                #[cfg(all(feature = "service", not(test)))]
+                {
+                    let why = if issued != op || reserved != attempt {
+                        "reservation"
+                    } else {
+                        link_change_reason(op.binding.slot, start, self.sample)
+                    };
+                    eprintln!("a22x-modemd: DataSetup final receipt refused ({why})");
+                }
+                work.io()?.data_unknown();
                 return Err(Error::Aborted);
             }
         }
@@ -1226,7 +2375,7 @@ impl Controller {
             .service
             .complete(op, fresh.files.now_ns, outcome, fresh)?;
         if self.service.uncertain().is_some() {
-            work.io()?.unknown();
+            work.io()?.data_unknown();
             return Err(Error::Aborted);
         }
         work.io()?.settle(attempt)?;
@@ -1279,11 +2428,47 @@ impl Controller {
         }
         let owner = effect.operation().binding;
         if !self.profiles.idle() || !ctx.switch_ready(work, owner) {
+            #[cfg(all(feature = "service", not(test)))]
+            if matches!(effect, Effect::Store(_)) {
+                let why = if !self.profiles.idle() {
+                    "profile busy"
+                } else {
+                    work.profile_wait(ctx.core, &ctx.profile_turn)
+                };
+                eprintln!("a22x-modemd: DataStore refused (first admission {why})");
+            }
+            #[cfg(feature = "service")]
+            if owner.slot == Slot::Two && matches!(effect, Effect::Switch { .. }) {
+                let why = if !self.profiles.idle() {
+                    "profile busy"
+                } else {
+                    work.profile_wait(ctx.core, &ctx.profile_turn)
+                };
+                self.lane_notes.note(LaneStage::Admit, why);
+            }
             return Ok(Selection::Reject);
         }
-        match work.io()?.journal_idle() {
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        let journal = if work.data_in_call(ctx.core, owner) {
+            work.io()?.journal_in_call()
+        } else {
+            work.io()?.journal_idle()
+        };
+        #[cfg(any(feature = "guest", not(feature = "service")))]
+        let journal = work.io()?.journal_idle();
+        match journal {
             Ok(()) => {}
-            Err(Error::InProgress) => return Ok(Selection::Reject),
+            Err(Error::InProgress) => {
+                #[cfg(all(feature = "service", not(test)))]
+                if matches!(effect, Effect::Store(_)) {
+                    crate::note("DataStore refused (journal)");
+                }
+                #[cfg(feature = "service")]
+                if owner.slot == Slot::Two && matches!(effect, Effect::Switch { .. }) {
+                    self.lane_notes.note(LaneStage::Admit, "journal");
+                }
+                return Ok(Selection::Reject);
+            }
             Err(e) => return Err(e),
         }
         let Effect::Switch { op, from } = effect else {
@@ -1292,20 +2477,32 @@ impl Controller {
         Ok(match owner.slot {
             Slot::One if cfg!(feature = "service") || ctx.policy.operational() => {
                 let found = self.check_primary_switch(*op, *from, ctx.source, work);
-                #[cfg(all(feature = "service", not(feature = "guest"), not(test)))]
+                #[cfg(all(feature = "service", not(feature = "guest")))]
                 if found.is_none() {
                     let template = work.io().ok().map(|io| io.apn_control(owner).is_ok());
-                    eprintln!(
-                        "a22x-modemd: data to SIM1 refused (idle={} selected={:?} home={} apn={} template={template:?})",
+                    let reason = format!(
+                        "idle={} selected={:?} home={} apn={} template={template:?}",
                         self.idle_except(Some(*op)),
                         self.service.selected(),
                         self.primary_home(owner).is_some(),
                         self.profile_apn(owner, ctx.source, work).is_some(),
                     );
+                    let now = clock().map_or(0, |c| c.boot_ns);
+                    if renewed_note(&mut self.refusal_note, reason, now) {
+                        #[cfg(not(test))]
+                        eprintln!(
+                            "a22x-modemd: data to SIM1 refused ({})",
+                            self.refusal_note.as_ref().map_or("", |n| n.0.as_str())
+                        );
+                    }
                 }
                 found.map_or(Selection::Reject, Selection::Primary)
             }
-            Slot::Two if self.profile_apn(owner, ctx.source, work).is_none() => Selection::Reject,
+            Slot::Two if self.profile_apn(owner, ctx.source, work).is_none() => {
+                #[cfg(feature = "service")]
+                self.lane_notes.note(LaneStage::Admit, "profile recheck");
+                Selection::Reject
+            }
             _ => Selection::Existing,
         })
     }
@@ -1469,7 +2666,7 @@ impl Controller {
                     }
                     Err(_) if self.service.uncertain().is_none() => work.io()?.settle(attempt)?,
                     Err(_) => {
-                        work.io()?.unknown();
+                        work.io()?.data_unknown();
                         return Err(Error::Aborted);
                     }
                 }
@@ -1477,48 +2674,101 @@ impl Controller {
             Effect::Switch { .. } | Effect::Store(_) => {
                 #[cfg(not(feature = "guest"))]
                 if !ctx.switch_ready(work, op.binding) {
+                    #[cfg(all(feature = "service", not(test)))]
+                    if matches!(effect, Effect::Store(_)) {
+                        crate::note("DataStore refused (second admission)");
+                    }
+                    #[cfg(feature = "service")]
+                    if op.binding.slot == Slot::Two && matches!(effect, Effect::Switch { .. }) {
+                        self.lane_notes.note(LaneStage::Handoff, "second admission");
+                    }
                     return self.finish(work, lines, op, attempt, Outcome::Rejected);
                 }
+                #[cfg(all(feature = "service", not(feature = "guest"), not(test)))]
+                let storing = matches!(effect, Effect::Store(_));
                 let effect = match effect {
                     Effect::Switch { op, from } => {
                         #[cfg(not(feature = "guest"))]
-                        if let Selection::Primary(original) = selection {
-                            if self
-                                .recheck_primary_switch(original, op, from, ctx.source, work)
-                                .is_none()
-                            {
-                                return self.finish(work, lines, op, attempt, Outcome::Rejected);
-                            }
-                        }
-                        #[cfg(not(feature = "guest"))]
-                        let apn = if op.binding.slot == Slot::Two {
-                            let Some(apn) = self.profiles.checked_apn(op.binding, ctx.source, work)
+                        let returning = if let Selection::Primary(original) = selection {
+                            let Some(fresh) =
+                                self.recheck_primary_switch(original, op, from, ctx.source, work)
                             else {
                                 return self.finish(work, lines, op, attempt, Outcome::Rejected);
                             };
-                            Some(apn)
+                            fresh.profile
+                        } else {
+                            None
+                        };
+                        #[cfg(feature = "guest")]
+                        let returning = None;
+                        #[cfg(not(feature = "guest"))]
+                        let apn = if op.binding.slot == Slot::Two {
+                            let only = self.only_home(op.binding);
+                            match move_selection(
+                                &mut self.profiles,
+                                only,
+                                op.binding,
+                                ctx.source,
+                                work,
+                            ) {
+                                Ok(apn) => Some(apn),
+                                Err(_why) => {
+                                    #[cfg(feature = "service")]
+                                    self.lane_notes.note(LaneStage::Handoff, _why);
+                                    return self.finish(
+                                        work,
+                                        lines,
+                                        op,
+                                        attempt,
+                                        Outcome::Rejected,
+                                    );
+                                }
+                            }
                         } else {
                             None
                         };
                         #[cfg(feature = "guest")]
                         let apn = None;
-                        files::Effect::Switch { op, from, apn }
+                        match returning {
+                            Some(profile) => files::Effect::Return { op, from, profile },
+                            None => files::Effect::Switch { op, from, apn },
+                        }
                     }
                     Effect::Store(store) => files::Effect::Store(store),
                     _ => unreachable!(),
                 };
                 let t = clock()?;
-                let result = self
-                    .files
-                    .apply(
-                        op.binding,
-                        attempt.tag,
-                        t.boot_ns,
-                        t.monotonic_ns,
-                        effect,
-                        &expected,
-                    )
-                    .unwrap_or(Outcome::Rejected);
+                #[cfg(all(feature = "service", not(feature = "guest")))]
+                let second =
+                    op.binding.slot == Slot::Two && matches!(effect, files::Effect::Switch { .. });
+                let result = self.files.apply(
+                    op.binding,
+                    attempt.tag,
+                    t.boot_ns,
+                    t.monotonic_ns,
+                    effect,
+                    &expected,
+                );
+                #[cfg(all(feature = "service", not(feature = "guest")))]
+                if second {
+                    let why = match result {
+                        Ok(Outcome::Confirmed) => "accepted",
+                        Ok(Outcome::Unknown) => "unknown",
+                        Ok(Outcome::Rejected) => "refused",
+                        Err(files::Error::Changed) => "files changed",
+                        Err(files::Error::InvalidIntent) => "invalid selection",
+                        Err(files::Error::Stale) => "files stale",
+                        Err(_) => "file admission",
+                    };
+                    self.lane_notes.note(LaneStage::Handoff, why);
+                }
+                #[cfg(all(feature = "service", not(feature = "guest"), not(test)))]
+                if let Err(error) = &result {
+                    if storing {
+                        eprintln!("a22x-modemd: DataStore refused (files {error:?})");
+                    }
+                }
+                let result = result.unwrap_or(Outcome::Rejected);
                 self.finish(work, lines, op, attempt, result)?;
             }
         }
@@ -1538,6 +2788,13 @@ impl Controller {
             bool,
         ),
     ) -> Result<()> {
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        {
+            self.mode_sample_error = None;
+            if self.resting_turn(work, lines)? {
+                return Ok(());
+            }
+        }
         #[cfg(not(feature = "guest"))]
         let profile_turn = work.profile_turn(context.1);
         #[cfg(not(feature = "guest"))]
@@ -1575,18 +2832,53 @@ impl Controller {
                 return Ok(());
             }
         }
-        if let Some((op, _, _)) = self.live {
+        if let Some((op, attempt, start)) = self.live {
             let now = clock()?.boot_ns;
-            if self.link.deadline_ns().is_some_and(|t| t <= now) {
+            if self.link.current()?.is_some_and(|link| link.may_poll(now)) {
                 self.verify(work, bus, policy, op)?;
-                if let Some(reply) = self.link.active()?.poll(clock()?.boot_ns)? {
+                let link = self.link.active()?;
+                if let Some(retiring) = self.service.retiring_setup() {
+                    // This is the only poll that may start another child.
+                    // An edited grant now permits only the original receipt.
+                    if retiring != op {
+                        return Err(Error::Stale);
+                    }
+                    link.retire(op, attempt.tag)?;
+                }
+                let files = &mut self.files;
+                let reply = link.poll_bound(clock()?.boot_ns, op, attempt.tag, |until| {
+                    // Inspect never creates a write witness. No request is
+                    // restarted and the original receipt still owns finish.
+                    let cut = clock()
+                        .ok()
+                        .and_then(|t| files.inspect(t.boot_ns, t.monotonic_ns).ok());
+                    let current = cut.is_some_and(|fresh| {
+                        clock().is_ok_and(|t| {
+                            can_begin_link_change(op.binding.slot, start, fresh, t.boot_ns, until)
+                        })
+                    });
+                    #[cfg(all(feature = "service", not(test)))]
+                    if !current {
+                        eprintln!(
+                            "a22x-modemd: DataSetup veto before first link change ({})",
+                            link_change_reason(op.binding.slot, start, cut)
+                        );
+                    }
+                    current
+                })?;
+                if let Some(reply) = reply {
                     self.complete_link(work, lines, reply)?;
                 }
             }
         }
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        let mut timed = false;
         if self.staged.is_none() && (self.resample || clock()?.boot_ns >= self.next) {
             #[cfg(all(feature = "service", not(feature = "guest")))]
-            self.attach_first_link(work, policy, bus)?;
+            {
+                timed = self.resample && self.service.sample_due();
+                self.attach_first_link(work, policy, bus)?;
+            }
             self.refresh(work, lines)?;
         }
         #[cfg(not(feature = "guest"))]
@@ -1628,7 +2920,10 @@ impl Controller {
                 primary_modes,
                 primary_exposed,
             };
-            if self.profiles.poll(work, &ctx, &mut self.files)? {
+            let polled = self.profiles.poll(work, &ctx, &mut self.files);
+            #[cfg(feature = "service")]
+            self.rest.blame_profiles(polled.is_err());
+            if polled? {
                 self.refresh(work, lines)?;
             }
             if self.profiles.awaiting_primary() {
@@ -1645,15 +2940,31 @@ impl Controller {
             let selected = selected.filter(|&b| {
                 (b.slot != Slot::Two
                     || !matches!(
-                        self.profiles.status(b),
+                        self.move_profile(b),
                         service::net::ProfileWork::Pending | service::net::ProfileWork::Disabled
                     ))
                     && self.profiles.idle()
                     && ctx.switch_ready(work, b)
             });
+            // The gap is over after the IMS turn that follows. Take both lane
+            // views again on the next turn, with every check repeated.
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            if follow_lane_timer(
+                timed,
+                selected.is_none() && check.current(&self.service, now),
+                || work.mode_wait_clear(ctx.core),
+            ) {
+                self.next = 0;
+            }
             #[cfg(all(feature = "service", not(feature = "guest"), not(test)))]
             if selected.is_none() && now >= self.switch_note {
                 self.switch_note = now + 10_000_000_000;
+                if check.owner.slot == Slot::Two {
+                    self.lane_notes.note(
+                        LaneStage::Sample,
+                        work.profile_wait(ctx.core, &ctx.profile_turn),
+                    );
+                }
                 eprintln!(
                     "a22x-modemd: data switch to SIM{} waits (current={} idle={} ready={} profile={:?} {})",
                     check.owner.slot.number(),
@@ -1668,7 +2979,15 @@ impl Controller {
                 let second = self.snapshot(work, lines)?;
                 #[cfg(not(feature = "guest"))]
                 let apn = if b.slot == Slot::Two {
-                    self.profiles.checked_apn(b, ctx.source, work)
+                    let only = self.only_home(b);
+                    match move_selection(&mut self.profiles, only, b, ctx.source, work) {
+                        Ok(apn) => Some(apn),
+                        Err(_why) => {
+                            #[cfg(feature = "service")]
+                            self.lane_notes.note(LaneStage::Confirm, _why);
+                            None
+                        }
+                    }
                 } else {
                     None
                 };
@@ -1678,7 +2997,22 @@ impl Controller {
                 // The data service independently compares both lane views,
                 // the profile, PS dwell and foreground operation before issue.
                 if check.current(&self.service, clock()?.boot_ns) {
+                    #[cfg(all(feature = "service", not(feature = "guest")))]
+                    let approved = b.slot == Slot::Two && apn.is_some();
                     let update = self.service.confirm(b, second.files.now_ns, second, apn)?;
+                    #[cfg(all(feature = "service", not(feature = "guest")))]
+                    if approved {
+                        let why = if update
+                            .effects
+                            .iter()
+                            .any(|e| matches!(e, Effect::Switch { .. }))
+                        {
+                            "switch offered"
+                        } else {
+                            self.service.secondary_lane_wait()
+                        };
+                        self.lane_notes.note(LaneStage::Confirm, why);
+                    }
                     self.receive(work, update)?;
                 }
             }

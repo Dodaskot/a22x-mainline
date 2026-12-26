@@ -7,6 +7,8 @@ use a22x_ims_volte_call::*;
 use std::process::Command;
 use support::*;
 
+const ALLOW: &str = "Allow: INVITE,ACK,CANCEL,BYE,UPDATE,PRACK,OPTIONS\r\n";
+
 fn decode(s: &str) -> String {
     let (pairs, leftover) = s.as_bytes().as_chunks::<2>();
     assert!(leftover.is_empty());
@@ -138,7 +140,10 @@ fn run(mode: Mode, case: &str) -> String {
             }
             "cancel" | "stalled" => {
                 step(0, Event::Response(response(100)));
-                step(11, Event::Tick);
+                // The reference gives up after 10 s. The messages are the
+                // same, but a persistent call waits for Timer C.
+                let wait = if mode == PERSIST { 181 } else { 11 };
+                step(wait, Event::Tick);
                 if case == "cancel" {
                     step(0, Event::Response(response(487)));
                 } else {
@@ -146,9 +151,13 @@ fn run(mode: Mode, case: &str) -> String {
                 }
             }
             "unanswered" => {
-                for _ in 0..4 {
+                // Compare exactly three observed retransmissions and the
+                // terminal report. Timer A/B cadence and the subsequent
+                // late-answer window are tested in transactions.rs.
+                for _ in 0..3 {
                     step(2, Event::Tick);
                 }
+                step(58, Event::Tick);
             }
             _ => panic!("unknown case"),
         }
@@ -206,9 +215,11 @@ fn original_functions_in_both_sim_trees() {
                 counts[lane][if mode == PERSIST { 3 } else { 2 }] += 1;
                 assert_eq!(
                     run(mode, fields[2]),
-                    // The reference still names one distribution.
+                    // The reference still names one distribution and does
+                    // not know the early media of RFC 5009.
                     decode(fields[3])
-                        .replace("User-Agent: A22x Debian\r\n", "User-Agent: A22x\r\n"),
+                        .replace("User-Agent: A22x Debian\r\n", "User-Agent: A22x\r\n")
+                        .replace(ALLOW, &format!("{ALLOW}P-Early-Media: supported\r\n")),
                     "lane {} {:?} case {}",
                     lane,
                     mode,

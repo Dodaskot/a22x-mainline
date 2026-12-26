@@ -112,7 +112,104 @@ pub(super) struct Pair {
     boundary: u64,
 }
 
+/// The two cards of a pair, without the registration of either.
+type Cards = ([Binding; 2], u32, CardKey);
+
+/// The kernel counts HOME queries for the entire modem run. Keep the
+/// terminal receipt from this process across a *card* interruption. This
+/// is evidence for one new card only, never permission to replay a query.
+#[derive(Clone, Copy)]
+pub(super) struct Completed {
+    owner: Binding,
+    event: u32,
+    run: u64,
+    source: u64,
+    control: u32,
+    head: u32,
+    card: home::Card,
+    serial: u64,
+}
+
+impl Completed {
+    /// Called only after Flight has matched the SEC row and committed the
+    /// resolved lookup. There is deliberately no constructor from a file.
+    pub(super) fn resolved(owner: Binding, event: u32, cut: home::Cut) -> Option<Self> {
+        let own = cut.receipts[0];
+        (owner.slot == Slot::One
+            && owner.generation != 0
+            && event != 0
+            && cut.cards[0].status == 2
+            && own.phase == 3
+            && (1..u64::MAX - 1).contains(&own.serial)
+            && own.event != 0
+            && own.event <= cut.head)
+            .then_some(Self {
+                owner,
+                event,
+                run: cut.run,
+                source: cut.source,
+                control: cut.control,
+                head: cut.head,
+                card: cut.cards[0],
+                serial: own.serial,
+            })
+    }
+
+    fn precedes(self, pair: Pair, cut: &home::Cut) -> bool {
+        let fresh = cut.cards[0];
+        let own = cut.receipts[0];
+        self.run == cut.run
+            && self.source == cut.source
+            && self.control == cut.control
+            && self.head <= cut.head
+            && self.owner.slot == pair.owners[0].slot
+            && self.owner.generation < pair.owners[0].generation
+            && self.event < pair.event
+            && self.card.epoch < fresh.epoch
+            && self.card.card_event < fresh.boundary
+            && fresh.boundary <= fresh.card_event
+            && self.card.card_ns < fresh.card_ns
+            && (own.serial, own.phase, own.event) == (self.serial, 4, 0)
+    }
+}
+
 impl Pair {
+    fn cards(self) -> Cards {
+        (self.owners, self.event, self.peer)
+    }
+
+    /// The checks of `read` that name the two cards, without the packet
+    /// registration of SIM1 and the time since the start, which only the
+    /// lookup itself needs. In DSDS the SIM without data is often not
+    /// attached; its home must stay known, or the data never returns.
+    fn cards_now(ctx: &Context<'_>) -> Option<Cards> {
+        if !ctx.policy.operational() || !ctx.current_bus() || !ctx.radio_on || !ctx.primary_exposed
+        {
+            return None;
+        }
+        let owners = Slot::ALL.map(|s| ctx.core.line(s).owner);
+        let a = ctx.lines[0]?;
+        let b = ctx.lines[1]?;
+        for (binding, radio) in owners.into_iter().zip([a, b]) {
+            if binding.generation == 0
+                || !radio.status.unlocked()
+                || radio.unlock != 1
+                || radio.status != ctx.core.line(binding.slot).state
+                || radio.card != a22x_mm_sim_state::Status::Ready
+            {
+                return None;
+            }
+        }
+        let Witness::Primary(event) = a.owner else {
+            return None;
+        };
+        let Witness::Secondary(generation) = b.owner else {
+            return None;
+        };
+        let peer = generation.card;
+        (event != 0 && ctx.source.epoch() == Some(peer.run_ns)).then_some((owners, event, peer))
+    }
+
     fn read(ctx: &Context<'_>) -> Option<Self> {
         if !ctx.policy.operational() || !ctx.current_bus() || !ctx.radio_on || !ctx.primary_exposed
         {
@@ -181,7 +278,7 @@ impl Pair {
         })
     }
 
-    fn accepts(self, cut: &home::Cut, draining: bool) -> bool {
+    fn accepts(self, cut: &home::Cut, draining: bool, previous: Option<Completed>) -> bool {
         let [first, peer] = cut.cards;
         let [own, other] = cut.receipts;
         self.peer.run_ns == cut.run
@@ -194,10 +291,12 @@ impl Pair {
             && peer.boundary == self.boundary
             && peer.card_event == self.peer.card_event
             && other.phase != 2
-            // No re-issue after restart, even if a previous query has a
-            // terminal disposition. Flight separately checks the exact
-            // transition from serial zero to one and the matching SEC row.
-            && (draining || (own.serial, own.phase, own.event) == (0, 0, 0))
+            // After a restart a nonzero serial is still ineligible. A live
+            // swap retains the completed receipt, but must independently
+            // prove the new card and the unchanged query counter. Flight
+            // still requires exactly serial+1 and a new matching SEC row.
+            && (draining || (own.serial, own.phase, own.event) == (0, 0, 0)
+                || previous.is_some_and(|p| p.precedes(self, cut)))
     }
 
     fn healthy(self, view: files::Snapshot) -> bool {
@@ -331,6 +430,16 @@ impl Access {
         }
     }
 
+    /// The home read under this access still belongs to the same two
+    /// cards, whatever their registration is now.
+    pub(super) fn same_cards(self, ctx: &Context<'_>) -> bool {
+        match self {
+            Self::Paired(pair) => Pair::cards_now(ctx) == Some(pair.cards()),
+            #[cfg(not(feature = "service"))]
+            Self::Fixture => false,
+        }
+    }
+
     pub(super) fn read(ctx: &Context<'_>, work: &Work) -> Option<Self> {
         if cfg!(feature = "service") && work.enabled() && !work.adapter_fixture() {
             return Pair::read(ctx).map(Self::Paired);
@@ -342,9 +451,17 @@ impl Access {
         None
     }
 
-    pub(super) fn current(self, ctx: &Context<'_>, cut: &home::Cut, draining: bool) -> bool {
+    pub(super) fn current(
+        self,
+        ctx: &Context<'_>,
+        cut: &home::Cut,
+        draining: bool,
+        previous: Option<Completed>,
+    ) -> bool {
         match self {
-            Self::Paired(pair) => pair.accepts(cut, draining) && Pair::read(ctx) == Some(pair),
+            Self::Paired(pair) => {
+                pair.accepts(cut, draining, previous) && Pair::read(ctx) == Some(pair)
+            }
             #[cfg(not(feature = "service"))]
             Self::Fixture => true,
         }

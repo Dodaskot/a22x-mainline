@@ -10,7 +10,7 @@ pub use a22x_profile_auto::{
 };
 pub use a22x_profile_home::{Card, Clocks, Cut, Home, Receipt, Slot};
 pub use a22x_profile_policy::Decision;
-pub use inputs::{explicit_apn, File, Inputs, Networks, Selection};
+pub use inputs::{explicit_apn, CardApn, CarrierTable, File, Inputs, Networks, Selection};
 
 /// Typed results from the owner's one-shot operations. Build supplies a fresh
 /// selection input rather than accepting arbitrary bytes from an adapter.
@@ -38,6 +38,7 @@ pub enum Completion<'a> {
 /// Fresh evidence, independent of the observation that created the ticket.
 pub enum Recheck<'a> {
     Begin(Cut),
+    FreshBegin(&'a a22x_profile_home::CheckedBegin),
     Submit(Inputs<'a>),
 }
 

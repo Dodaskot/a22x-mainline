@@ -40,6 +40,8 @@ enum Fault {
     Delay,
 }
 struct Sim {
+    limit: bool,
+    release: bool,
     now: u64,
     sent: Vec<(usize, Action)>,
     actual: [u8; 2],
@@ -55,6 +57,8 @@ impl Sim {
         let mut actual = [75; 2];
         actual[target] = 11;
         Self {
+            limit: false,
+            release: false,
             now: START,
             sent: Vec::new(),
             actual,
@@ -85,6 +89,14 @@ impl Port for Sim {
             return None;
         }
         let mut x = packet::decode(self.packet().as_bytes(), self.now, self.now - 1)?;
+        if self.limit || self.release {
+            let mut per_slot = [Some(NR); 2];
+            per_slot[self.target] = Some(LTE);
+            x.scope.preference = a22x_network_core::dds::executor::Preference::Known {
+                common: None,
+                per_slot,
+            };
+        }
         match self.fault() {
             Fault::Hotplug => x.witness[1].card_epoch += 1,
             Fault::Foreign => x.scope.foreign_pending = true,
@@ -107,11 +119,19 @@ impl Port for Sim {
         let req = match request.action {
             Action::Get => 0,
             Action::LowerToLte => {
-                assert_eq!(i, 1 - self.target);
+                assert_eq!(
+                    i,
+                    if self.limit {
+                        self.target
+                    } else {
+                        1 - self.target
+                    }
+                );
                 assert_eq!(self.actual[i], 75);
                 11
             }
             Action::AllowNr => {
+                assert!(!self.limit && !self.release);
                 assert_eq!(i, self.target);
                 assert_eq!(self.actual, [11, 11]);
                 75
@@ -466,6 +486,285 @@ fn no_reissue_or_publication_on_ambiguous_generation_or_receipt() {
             let output = packet::terminal(run(&mut r, LIMIT));
             assert!(output.starts_with("stop "), "{output}");
             assert_eq!(r.sim.sent.len(), if f == Fault::Ignore { 8 } else { 6 });
+        }
+    }
+}
+
+#[test]
+fn preflight_uses_the_same_initial_get_boundary_as_the_plan() {
+    for slot in 0..2 {
+        for (requested, value, expired, admit) in [
+            (0, 11, false, true),
+            (0, -1, true, true),
+            (11, 32768, false, false),
+            (75, 32768, false, false),
+            (11, -1, true, false),
+            (75, -1, true, false),
+        ] {
+            let mut p = Sim::new(1 - slot);
+            p.ids[slot] = 1;
+            p.raw[slot] = if expired {
+                line(slot, 1, requested, START - 7_000_000_000, value).replace("phase=2", "phase=3")
+            } else {
+                line(slot, 1, requested, START - 10_000_000, value)
+            };
+            let mut cut = p.read(LIMIT).unwrap();
+            assert_eq!(cut.can_start(LIMIT), admit);
+            assert!(!cut.can_start(cut.scope.now_ns));
+            cut.scope.foreign_pending = true;
+            assert!(!cut.can_start(LIMIT));
+            cut.scope.foreign_pending = false;
+            cut.raw[slot] = p.raw[slot].replace("faults=0", "faults=1").into_bytes();
+            assert!(!cut.can_start(LIMIT));
+            let _ = run(&mut p, LIMIT);
+            assert_eq!(!p.sent.is_empty(), admit);
+        }
+    }
+}
+
+#[test]
+fn releasing_the_previous_data_line_is_terminal_even_after_an_ambiguous_reply() {
+    use a22x_mode_control::run_release;
+    use Action::*;
+    use Fault::*;
+    for t in 0..=1 {
+        let create = || {
+            let mut p = Sim::new(t);
+            p.release = true;
+            p
+        };
+        let pattern = [
+            (1 - t, Get),
+            (t, Get),
+            (1 - t, LowerToLte),
+            (1 - t, Get),
+            (t, Get),
+        ];
+        let mut p = create();
+        let r = run_release(&mut p, LIMIT).unwrap();
+        assert_eq!(r.stop, Stop::Complete);
+        assert_eq!(r.verified, [Some(LTE); 2]);
+        assert_eq!(p.sent, pattern);
+        for step in 1..=5 {
+            for f in [
+                Hotplug, Foreign, Queue, Silent, Clock, Stale, Unclear, Faults, Skip, Peer,
+                Refused, NewOwner, Delay,
+            ] {
+                let mut p = create();
+                p.defect = (step, f);
+                let r = run_release(&mut p, LIMIT).unwrap();
+                assert_ne!(r.stop, Stop::Complete);
+                assert_eq!(p.sent, pattern[..step]);
+                assert!(p.calls < 420);
+            }
+        }
+        let mut p = create();
+        p.defect = (3, Ignore);
+        let r = run_release(&mut p, LIMIT).unwrap();
+        assert_eq!(r.verified, [Option::None; 2]);
+        assert_eq!(r.recovery, Recovery::Reconcile);
+        // The first GET after the SET is on the old slot. Its conflicting
+        // value already ends the attempt without another command.
+        assert_eq!(p.sent, pattern[..4]);
+    }
+}
+
+#[test]
+fn explicit_lte_change_verifies_both_lines_and_never_touches_peer() {
+    use a22x_mode_control::run_limit;
+    use Action::*;
+    use Fault::*;
+    for t in 0..=1 {
+        let pair = || {
+            let mut p = Sim::new(t);
+            p.actual = [11; 2];
+            p.actual[t] = 75;
+            p.limit = true;
+            p
+        };
+        let mut p = pair();
+        let r = run_limit(&mut p, LIMIT).unwrap();
+        assert_eq!(r.stop, Stop::Complete);
+        assert_eq!(r.verified, [Some(LTE); 2]);
+        let pattern = [
+            (1 - t, Get),
+            (t, Get),
+            (t, LowerToLte),
+            (1 - t, Get),
+            (t, Get),
+        ];
+        assert_eq!(p.sent, pattern);
+        let mut p = pair();
+        p.actual[t] = 11;
+        let r = run_limit(&mut p, LIMIT).unwrap();
+        assert_eq!(r.stop, Stop::BothLte);
+        assert_eq!(p.sent, pattern[..2]);
+        let mut p = pair();
+        p.limit = false;
+        assert_eq!(run_limit(&mut p, LIMIT).unwrap().stop, Stop::Policy);
+        assert!(p.sent.is_empty());
+        for step in 1..=5 {
+            for f in [
+                Hotplug, Foreign, Queue, Silent, Clock, Stale, Unclear, Faults, Skip, Peer,
+                Refused, NewOwner, Delay,
+            ] {
+                let mut p = pair();
+                p.defect = (step, f);
+                let r = run_limit(&mut p, LIMIT).unwrap();
+                assert_ne!(r.stop, Stop::Complete);
+                assert_eq!(p.sent, pattern[..step]);
+                assert!(p.calls < 420);
+            }
+        }
+        let mut p = pair();
+        p.defect = (3, Ignore);
+        let r = run_limit(&mut p, LIMIT).unwrap();
+        assert_eq!(r.verified, [Option::None; 2]);
+        assert_eq!(r.recovery, Recovery::Reconcile);
+        assert_eq!(p.sent, pattern);
+    }
+}
+
+#[test]
+fn fresh_lte_pair_can_activate_a_selected_target_but_never_retry_it() {
+    use a22x_mode_control::run_selected;
+    use Action::*;
+    use Fault::*;
+    for t in 0..=1 {
+        let mut p = Sim::new(t);
+        p.actual = [11; 2];
+        let r = run_selected(&mut p, LIMIT).unwrap();
+        assert_eq!(r.stop, Stop::Complete);
+        assert_eq!(r.verified[t], Some(NR));
+        assert_eq!(r.verified[1 - t], Some(LTE));
+        assert_eq!(
+            p.sent,
+            [(1 - t, Get), (t, Get), (t, AllowNr), (1 - t, Get), (t, Get)]
+        );
+        for step in 1..=5 {
+            for fault in [
+                Hotplug, Foreign, Queue, Silent, Clock, Stale, Unclear, Faults, Skip, Peer,
+                Refused, NewOwner, Delay,
+            ] {
+                let mut p = Sim::new(t);
+                p.actual = [11; 2];
+                p.defect = (step, fault);
+                let r = run_selected(&mut p, LIMIT).unwrap();
+                assert_ne!(r.stop, Stop::Complete);
+                assert_eq!(p.sent.len(), step);
+                assert!(p.calls < 420);
+                assert!(
+                    p.sent
+                        .iter()
+                        .filter(|(_, action)| *action == AllowNr)
+                        .count()
+                        <= 1
+                );
+            }
+        }
+        let mut p = Sim::new(t);
+        p.actual = [11; 2];
+        p.defect = (3, Ignore);
+        let r = run_selected(&mut p, LIMIT).unwrap();
+        assert_eq!(r.verified, [Option::None; 2]);
+        assert_eq!(r.recovery, Recovery::Reconcile);
+        assert_eq!(p.sent.len(), 5);
+    }
+}
+
+/// The primary starts on switch zero. A preset secondary can already
+/// hold the first transfer when the two control records are still empty.
+struct Startup {
+    sim: Sim,
+    peer: u32,
+}
+
+impl Startup {
+    fn new(t: usize, nr: usize, peer: u32) -> Self {
+        let mut sim = Sim::new(t);
+        sim.actual = [11; 2];
+        sim.actual[nr] = 75;
+        sim.limit = t == nr;
+        sim.release = t != nr;
+        Self { sim, peer }
+    }
+}
+
+impl Port for Startup {
+    fn read(&mut self, until: u64) -> Option<Snapshot> {
+        use a22x_network_core::dds::executor::Preference;
+        let mut cut = self.sim.read(until)?;
+        let t = self.sim.target;
+        cut.scope.lane.switches = t as u64;
+        let mut per_slot = [Some((self.peer, 0)); 2];
+        per_slot[t] = Some(LTE);
+        cut.scope.preference = Preference::Known {
+            common: None,
+            per_slot,
+        };
+        Some(cut)
+    }
+
+    fn send(&mut self, req: Submit, until: u64) -> Option<()> {
+        assert_ne!(req.action, Action::AllowNr);
+        self.sim.send(req, until)
+    }
+
+    fn delay(&mut self, until: u64) -> Option<()> {
+        self.sim.delay(until)
+    }
+}
+
+#[test]
+fn boot_cap_faults_never_resubmit_a_change_or_publish_a_partial_pair() {
+    use a22x_mode_control::run_boot_cap;
+    use Action::*;
+    use Fault::*;
+    for t in 0..2 {
+        for nr in 0..2 {
+            for peer in [14, 30] {
+                let pattern = [
+                    (1 - t, Get),
+                    (t, Get),
+                    (nr, LowerToLte),
+                    (1 - t, Get),
+                    (t, Get),
+                ];
+                let mut p = Startup::new(t, nr, peer);
+                let r = run_boot_cap(&mut p, LIMIT).unwrap();
+                assert_eq!(r.stop, Stop::Complete);
+                assert_eq!(r.verified, [Some(LTE); 2]);
+                assert_eq!(p.sim.sent, pattern);
+                for step in 1..=5 {
+                    for fault in [
+                        Hotplug, Foreign, Queue, Silent, Clock, Stale, Unclear, Faults, Skip, Peer,
+                        Refused, NewOwner, Delay,
+                    ] {
+                        let mut p = Startup::new(t, nr, peer);
+                        p.sim.defect = (step, fault);
+                        let r = run_boot_cap(&mut p, LIMIT).unwrap();
+                        assert_ne!(r.stop, Stop::Complete);
+                        assert_ne!(r.verified, [Some(LTE); 2]);
+                        assert_eq!(p.sim.sent, pattern[..step]);
+                    }
+                }
+                let mut p = Startup::new(t, nr, peer);
+                p.sim.defect = (3, Ignore);
+                assert_ne!(run_boot_cap(&mut p, LIMIT).unwrap().stop, Stop::Complete);
+                assert_eq!(p.sim.actual[nr], 75);
+                assert_eq!(p.sim.sent.iter().filter(|(_, a)| *a != Get).count(), 1);
+                for denial in ["30 read", "- read"] {
+                    let mut p = Startup::new(t, nr, peer);
+                    p.sim.permit = denial;
+                    assert_eq!(run_boot_cap(&mut p, LIMIT).unwrap().stop, Stop::Policy);
+                    assert!(p.sim.sent.is_empty());
+                }
+            }
+            for peer in [2, 6] {
+                let mut p = Startup::new(t, nr, peer);
+                assert_eq!(run_boot_cap(&mut p, LIMIT).unwrap().stop, Stop::Policy);
+                assert!(p.sim.sent.is_empty());
+            }
         }
     }
 }

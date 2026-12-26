@@ -23,6 +23,13 @@ use a22x_ims_runtime::{
 use a22x_ussd_service as ussd;
 use std::os::fd::RawFd;
 
+#[cfg(not(feature = "service"))]
+#[path = "fixture_ims.rs"]
+pub(crate) mod fixture;
+
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[path = "ims_capabilities.rs"]
+pub(super) mod capabilities;
 #[cfg(not(feature = "guest"))]
 #[path = "profile_port.rs"]
 pub(super) mod profile_port;
@@ -94,6 +101,32 @@ fn incoming_end(cause: &str) -> &'static str {
         .into_iter()
         .find(|known| *known == cause)
         .unwrap_or("other")
+}
+
+/// How a dialed call left IMS, in our own words. Other text never reaches the
+/// journal.
+fn outgoing_end(event: &client::CallEvent) -> (&'static str, &str) {
+    const KNOWN: [&str; 6] = [
+        "local",
+        "remote",
+        "busy",
+        "declined",
+        "no-such-number",
+        "unavailable",
+    ];
+    match event {
+        client::CallEvent::Fallback(_) => ("left IMS", "no INVITE was sent"),
+        client::CallEvent::Ended(why) => {
+            let own = |word: &str| {
+                word.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
+                    || word.len() == 3 && word.bytes().all(|b| b.is_ascii_digit())
+            };
+            let known =
+                KNOWN.contains(&why.as_str()) || why.strip_prefix("failed:").is_some_and(own);
+            ("ended", if known { why } else { "other" })
+        }
+        _ => ("changed", "other"),
+    }
 }
 
 impl Event {
@@ -187,7 +220,8 @@ struct Worker {
     prepare: Option<(client::Ticket, Key)>,
     // Only keys, never payloads. Runtime issues one bounded CP plan at
     // a time. Its individual steps receive their final verdicts together.
-    cp: Vec<(Key, u8)>,
+    // The last field tells a step whose answer the modem gives itself.
+    cp: Vec<(Key, u8, bool)>,
 }
 
 impl Worker {
@@ -240,7 +274,7 @@ impl Worker {
                 self.dialog_epoch.is_some()
                     && !matches!(self.voice_key, Some(VoiceKey::Dial { active: false, .. }))
             }
-            EventKind::Leg { .. } => {
+            EventKind::Leg { .. } | EventKind::MultiRefused(_) => {
                 self.dialog_epoch.is_some() && self.voice_key == Some(VoiceKey::Group)
             }
             // D18 multi_observe permits done before the first leg only
@@ -396,6 +430,14 @@ impl Worker {
                         event: client::CallEvent::Ended(_) | client::CallEvent::Fallback(_),
                         ..
                     } => {
+                        #[cfg(not(test))]
+                        if let EventKind::Outgoing { event, .. } = event {
+                            let (what, why) = outgoing_end(event);
+                            eprintln!(
+                                "a22x-modemd: ims{} outgoing call {what} ({why})",
+                                self.owner.slot.number()
+                            );
+                        }
                         self.finish_dialog();
                     }
                     _ => (),
@@ -449,11 +491,20 @@ impl Worker {
         );
     }
 
-    fn end_control(&mut self, key: Key, out: &mut Update) {
-        for &(_, step) in self.cp.iter().filter(|(k, _)| *k == key) {
-            self.complete(out, Operation::Cp { key, step }, None, ResultOf::Unknown);
+    /// A plan which ended without a report. In doubt, no step may count as
+    /// accepted or safe to submit again. Otherwise the driver has proved that
+    /// no step is still open: a queued one was written, and one with a verdict
+    /// had it before the next step, or was never written.
+    fn end_control(&mut self, key: Key, uncertain: bool, out: &mut Update) {
+        for &(_, step, answered) in self.cp.iter().filter(|(k, ..)| *k == key) {
+            let result = match (uncertain, answered) {
+                (true, _) => ResultOf::Unknown,
+                (false, true) => ResultOf::Control(cp::Verdict::Refused),
+                (false, false) => ResultOf::Control(cp::Verdict::Queued),
+            };
+            self.complete(out, Operation::Cp { key, step }, None, result);
         }
-        self.cp.retain(|(k, _)| *k != key);
+        self.cp.retain(|(k, ..)| *k != key);
     }
 
     fn retire(&mut self, out: &mut Update) {
@@ -466,8 +517,8 @@ impl Worker {
                 ResultOf::Failed(Error::Aborted),
             );
         }
-        while let Some(&(key, _)) = self.cp.last() {
-            self.end_control(key, out);
+        while let Some(&(key, ..)) = self.cp.last() {
+            self.end_control(key, true, out);
         }
     }
 
@@ -485,6 +536,7 @@ impl Worker {
                         serial: intent.token.serial,
                     },
                     intent.token.step,
+                    matches!(intent.wait, cp::Wait::Verdict { .. }),
                 ));
                 return Route::Execute;
             }
@@ -515,16 +567,14 @@ impl Worker {
                     };
                     self.complete(out, op, None, ResultOf::Control(receipt.verdict));
                 }
-                self.cp.retain(|(k, _)| k != key);
+                self.cp.retain(|(k, ..)| k != key);
             }
             Output::Declined(f) => {
                 if self.prepare.is_some_and(|(_, k)| k == f.key) {
                     self.prepare = None;
                 }
-                if self.cp.iter().any(|(key, _)| *key == f.key) {
-                    // There is no per-step report. Do not treat already
-                    // issued steps as accepted or safe to submit again.
-                    self.end_control(f.key, out);
+                if self.cp.iter().any(|(key, ..)| *key == f.key) {
+                    self.end_control(f.key, f.uncertain, out);
                     return Route::Owner;
                 }
                 let op = Operation::Dispatch(f.key);
@@ -538,7 +588,7 @@ impl Worker {
                     self.complete(out, op, None, result);
                 }
             }
-            Output::SdpVersion { .. } | Output::Lease { .. } => (),
+            Output::SdpVersion { .. } | Output::Lease { .. } | Output::Sms(_) => (),
             // ims-service consumes both internally.
             Output::Publish(_) | Output::Observe { .. } => (),
         }
@@ -547,19 +597,29 @@ impl Worker {
 }
 
 pub(crate) struct Controller {
+    #[cfg(not(feature = "service"))]
+    lab: fixture::Lab,
     runtime: Runtime,
     workers: [Option<Worker>; 2],
     start: [Option<Binding>; 2],
     failed: bool,
+    /// A line in doubt, whose worker is on its way out.
+    fenced: [bool; 2],
+    /// Its owner has not yet forgotten what that client had open.
+    left: [bool; 2],
 }
 
 impl Controller {
     pub(crate) fn new(last: u64) -> Self {
         Self {
+            #[cfg(not(feature = "service"))]
+            lab: Default::default(),
             runtime: Runtime::with_serial(last),
             workers: [None, None],
             start: [None; 2],
             failed: false,
+            fenced: [false; 2],
+            left: [false; 2],
         }
     }
 
@@ -571,7 +631,17 @@ impl Controller {
     }
 
     pub(crate) fn binding(&self, slot: Slot) -> Option<Binding> {
+        #[cfg(not(feature = "service"))]
+        if let Some(owner) = self.lab.binding(slot) {
+            return Some(owner);
+        }
         self.runtime.binding(slot)
+    }
+
+    /// This worker is over with all its receipts. The slot keeps its record
+    /// for the serial numbers of the next one.
+    pub(crate) fn ended(&self, owner: Binding) -> bool {
+        self.runtime.drained(owner)
     }
 
     #[cfg(all(feature = "service", not(feature = "guest")))]
@@ -580,6 +650,10 @@ impl Controller {
     }
 
     pub(crate) fn worker_epoch(&self, b: Binding) -> Option<u64> {
+        #[cfg(not(feature = "service"))]
+        if let Some(epoch) = self.lab.worker(b) {
+            return Some(epoch);
+        }
         self.worker(b).ok().map(|w| w.epoch)
     }
 
@@ -615,11 +689,20 @@ impl Controller {
     }
 
     pub(crate) fn registration_epoch(&self, b: Binding) -> Option<u64> {
+        #[cfg(not(feature = "service"))]
+        if self.lab.worker(b).is_some() {
+            return self.lab.registration(b);
+        }
         self.runtime.epoch(b)
     }
 
     pub(super) fn decision(&self, b: Binding, demand: Demand) -> Result<Decision> {
         self.runtime.decision(b, demand)
+    }
+
+    /// The end of the pause after a worker which ended by itself.
+    pub(crate) fn pause(&self, slot: Slot) -> Option<u64> {
+        self.runtime.cooldown(slot).until_ns()
     }
 
     pub(crate) fn update(&mut self, b: Binding, demand: Demand) -> Result<Decision> {
@@ -657,7 +740,28 @@ impl Controller {
         Ok(())
     }
 
+    pub(crate) fn sms_line(
+        &mut self,
+        b: Binding,
+        worker: u64,
+        declared: bool,
+        line: a22x_ims_runtime::service::dispatch::sms::submit::Line,
+    ) -> Result<()> {
+        if self.worker(b)?.epoch != worker {
+            return Err(Error::Stale);
+        }
+        self.runtime.sms_line(b, declared, line)
+    }
+
+    pub(crate) fn sms_ready(&self, b: Binding) -> bool {
+        self.readiness(b).voice && self.runtime.sms_ready(b)
+    }
+
     pub(crate) fn readiness(&self, b: Binding) -> Readiness {
+        #[cfg(not(feature = "service"))]
+        if let Some(state) = self.lab.readiness(b) {
+            return state;
+        }
         let Ok(w) = self.worker(b) else {
             return Readiness::default();
         };
@@ -722,6 +826,10 @@ impl Controller {
         value: Command<'_>,
         admit: impl FnOnce(Attempt) -> Result<()>,
     ) -> Result<Receipt> {
+        #[cfg(not(feature = "service"))]
+        if self.lab.worker(b).is_some() {
+            return self.lab.submit(b, serial, value, admit);
+        }
         self.writable(b)?;
         let ready = self.readiness(b);
         match &value {
@@ -729,6 +837,9 @@ impl Controller {
             Command::Dial(_) if self.voice_busy() => return Err(Error::InProgress),
             Command::Multi { action, .. } if *action != MultiAction::Drop && !ready.multi => {
                 return Err(Error::WrongState);
+            }
+            Command::DialLeg(_) | Command::Join(_) if !ready.multi => {
+                return Err(Error::WrongState)
             }
             Command::Ussi(_) if b.slot != Slot::One => return Err(Error::Unsupported),
             Command::Ussi(UssiCommand::Cancel { .. }) => (),
@@ -804,6 +915,10 @@ impl Controller {
     /// Consume the exact private receipt once, even after an uncertain
     /// write revoked the stream. Never turn an entered write into Err.
     pub(crate) fn local(&mut self, b: Binding, serial: u64, receipt: Receipt) -> Result<Update> {
+        #[cfg(not(feature = "service"))]
+        if self.lab.worker(b).is_some() {
+            return self.lab.local(b, serial, receipt);
+        }
         let w = self.workers[b.slot as usize]
             .as_mut()
             .filter(|w| w.owner == b && w.local == Some(receipt) && receipt.serial == Some(serial))
@@ -911,7 +1026,7 @@ impl Controller {
     /// operation, or enter a transport callback.
     pub(super) fn drain_failed(&mut self, queue_fault: bool) -> Result<Option<Vec<Event>>> {
         if !self.failed {
-            if !queue_fault && Slot::ALL.into_iter().all(|s| self.uncertain(s).is_none()) {
+            if !queue_fault {
                 return Ok(None);
             }
             #[cfg(all(feature = "service", not(feature = "guest"), not(test)))]
@@ -965,6 +1080,74 @@ impl Controller {
             return Err(Error::Protocol);
         }
         Ok(Some(losses))
+    }
+
+    /// See `Service::owed`.
+    pub(super) fn owed(&self, slot: Slot) -> Option<bool> {
+        self.runtime.owed(slot)
+    }
+
+    /// The client which was just attached has its sound on this side.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(super) fn apart(&mut self, b: Binding) -> Result<()> {
+        self.runtime.apart(b)
+    }
+
+    /// End the worker of one line, at once and without another command. Its
+    /// dialogs end with it. The other line goes on.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(super) fn fence(&mut self, slot: Slot) -> Result<()> {
+        let i = slot as usize;
+        let Some(b) = self.runtime.binding(slot).filter(|_| !self.fenced[i]) else {
+            return Ok(());
+        };
+        self.fenced[i] = true;
+        self.left[i] = true;
+        self.start[i] = None;
+        self.runtime.abandon(b)
+    }
+
+    /// The last words of the calls of a line. The caller sends them now.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(super) fn farewell(&mut self, slot: Slot) -> Vec<String> {
+        let binding = self.runtime.binding(slot);
+        binding.map_or_else(Vec::new, |b| self.runtime.farewell(b))
+    }
+
+    /// Whether the client which has just ended was in doubt. Asked once.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(super) fn left_in_doubt(&mut self, slot: Slot) -> bool {
+        std::mem::take(&mut self.left[slot as usize])
+    }
+
+    /// The worker of this line has ended and its exit status is known.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(super) fn gone(&self, slot: Slot) -> Option<Binding> {
+        let w = self.workers[slot as usize].as_ref()?;
+        let b = self.runtime.binding(slot).filter(|b| *b == w.owner)?;
+        (self.runtime.drained(b) && w.waited.is_some()).then_some(b)
+    }
+
+    /// True once, when nothing of a fenced line can act any more. Whatever
+    /// its last command did, the next client sets the state of the line
+    /// anew, and it knows of a sound channel that may still run.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(super) fn recovered(&mut self, slot: Slot) -> Result<bool> {
+        let i = slot as usize;
+        let Some(b) = self.gone(slot).filter(|_| self.fenced[i]) else {
+            return Ok(false);
+        };
+        let doubts: Vec<_> = self.runtime.uncertain_all(slot).collect();
+        for doubt in doubts {
+            let serial = doubt.key.serial;
+            self.runtime
+                .reconcile(b, doubt.space, serial, a22x_ims_runtime::Outcome::Rejected)?;
+        }
+        if let Some(w) = &mut self.workers[i] {
+            w.local = None;
+        }
+        self.fenced[i] = false;
+        Ok(true)
     }
 
     pub(super) fn failed(&self) -> bool {
@@ -1149,7 +1332,7 @@ impl Controller {
                     serial: intent.token.serial,
                 };
                 let step = intent.token.step;
-                if w.cp.last() != Some(&(key, step)) {
+                if w.cp.last().is_none_or(|&(k, s, _)| (k, s) != (key, step)) {
                     return Err(Error::Stale);
                 }
                 (Operation::Cp { key, step }, None)
@@ -1215,6 +1398,10 @@ impl Controller {
     }
 
     pub(crate) fn interrupt(&mut self, b: Binding) -> Result<()> {
+        #[cfg(not(feature = "service"))]
+        if self.lab.retire(b) {
+            return Ok(());
+        }
         let i = b.slot as usize;
         if self.start[i] == Some(b) {
             self.start[i] = None;
@@ -1267,6 +1454,62 @@ mod tests {
         })
     }
 
+    /// A plan can end without a report although every step of it is known:
+    /// interrupted behind a queued step, or refused after its time was up.
+    /// Only a true doubt may fence the line, and with it the service.
+    #[test]
+    fn a_known_refusal_without_a_report_is_no_doubt() {
+        for slot in Slot::ALL {
+            let owner = Binding {
+                slot,
+                generation: 7,
+            };
+            for uncertain in [false, true] {
+                let mut w = Worker::new(owner, 5);
+                let mut out = Update::default();
+                for (step, wait) in [cp::Wait::Verdict { quick: true }, cp::Wait::Delay]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let intent = cp::Intent {
+                        outgoing_start: None,
+                        closes: false,
+                        binding: owner,
+                        token: cp::Token {
+                            serial: 9,
+                            step: step as u8,
+                        },
+                        command: cp::Command::Status,
+                        data: vec![2],
+                        wait,
+                        sound: None,
+                    };
+                    assert_eq!(w.action(&Output::Cp(intent), &mut out), Route::Execute);
+                }
+                let declined = Output::Declined(a22x_ims_runtime::service::dispatch::Failure {
+                    key: Key {
+                        binding: owner,
+                        serial: 9,
+                    },
+                    source: a22x_ims_runtime::service::dispatch::Source::Control,
+                    error: Error::Aborted,
+                    uncertain,
+                });
+                assert_eq!(w.action(&declined, &mut out), Route::Owner);
+                let results: Vec<_> = out.completed.iter().map(|c| c.result).collect();
+                assert_eq!(
+                    results,
+                    if uncertain {
+                        [ResultOf::Unknown; 2]
+                    } else {
+                        [cp::Verdict::Refused, cp::Verdict::Queued].map(ResultOf::Control)
+                    }
+                );
+                assert!(w.cp.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn the_journal_gets_only_known_call_ends() {
         for known in ["remote", "declined", "busy", "unanswered", "unavailable"] {
@@ -1274,6 +1517,18 @@ mod tests {
         }
         for text in ["", "Remote", "failed sip:+380@example", "busy now"] {
             assert_eq!(incoming_end(text), "other");
+            let ended = client::CallEvent::Ended(text.into());
+            assert_eq!(outgoing_end(&ended), ("ended", "other"));
+        }
+        for (cause, seen) in [
+            ("remote", "remote"),
+            ("failed:setup", "failed:setup"),
+            ("failed:503", "failed:503"),
+            ("failed:+380441234567", "other"),
+            ("failed:380441234567", "other"),
+        ] {
+            let ended = client::CallEvent::Ended(cause.into());
+            assert_eq!(outgoing_end(&ended), ("ended", seen));
         }
     }
     #[test]

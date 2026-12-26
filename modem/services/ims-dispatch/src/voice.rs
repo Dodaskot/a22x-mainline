@@ -5,6 +5,7 @@ enum Driver {
     Mo(Box<mo::Driver>),
     Mt(Box<mt::Driver>),
     Group(Box<group::Driver>),
+    Queued(Box<group::Queued>),
 }
 impl Driver {
     fn done(&self) -> bool {
@@ -12,6 +13,7 @@ impl Driver {
             Self::Mo(d) => d.done(),
             Self::Mt(d) => d.done(),
             Self::Group(d) => d.done(),
+            Self::Queued(d) => d.done(),
         }
     }
     fn identity(&self) -> Option<&str> {
@@ -19,6 +21,7 @@ impl Driver {
             Self::Mo(d) => d.local_identity(),
             Self::Mt(d) => d.local_identity(),
             Self::Group(d) => d.local_identity(),
+            Self::Queued(d) => d.local_identity(),
         }
     }
     fn deadline(&self) -> Option<u64> {
@@ -26,13 +29,30 @@ impl Driver {
             Self::Mo(d) => d.deadline_ns(),
             Self::Mt(d) => d.deadline_ns(),
             Self::Group(d) => d.deadline_ns(),
+            Self::Queued(d) => d.deadline_ns(),
+        }
+    }
+    fn peer_holds(&self) -> bool {
+        match self {
+            Self::Mo(d) => d.peer_holds(),
+            Self::Mt(d) => d.peer_holds(),
+            // The legs of a group report their own state.
+            Self::Group(_) | Self::Queued(_) => false,
         }
     }
     fn deferred(&self) -> bool {
-        matches!(self,Self::Mo(d) if d.detached())
+        match self {
+            Self::Mo(d) => d.detached(),
+            Self::Queued(d) => d.detached(),
+            _ => false,
+        }
     }
     fn blocked(&self) -> bool {
-        matches!(self,Self::Mo(d) if d.pending().is_some()||d.awaiting_permit())
+        match self {
+            Self::Mo(d) => d.pending().is_some() || d.awaiting_permit(),
+            Self::Queued(d) => d.blocked(),
+            _ => false,
+        }
     }
 }
 struct PendingFailure {
@@ -57,14 +77,28 @@ pub(super) struct Calls {
     unannounced: Option<u64>,
     last: u64,
     last_leg: u64,
+    /// The call whose peer was last reported to hold it.
+    held_by_peer: Option<u64>,
     // At most one foreground single-call driver owns the shared version.
     // A detached MO may still absorb late responses but cannot claim it again.
     version_owner: Option<u64>,
     // The local leg finished before the worker delivered SessionLost.
     // Keep correlation only, never a packet or a failed operation to retry.
     failing: Option<PendingFailure>,
+    /// Call-IDs answered with 486 here. A repeated INVITE is the same caller.
+    refused: VecDeque<String>,
 }
 impl Calls {
+    pub(super) fn farewell(&mut self) -> Vec<String> {
+        let words = self.legs.values_mut().map(|leg| match leg {
+            Driver::Mo(d) => d.farewell(),
+            Driver::Mt(d) => d.farewell(),
+            Driver::Queued(d) => d.farewell(),
+            // Each of its packets leaves at once, through its own port.
+            Driver::Group(_) => Vec::new(),
+        });
+        words.flatten().collect()
+    }
     fn active(&self) -> Option<u64> {
         self.legs
             .iter()
@@ -99,10 +133,12 @@ impl Calls {
         self.held.clear();
         // A detached leg may still own the delayed clear-call-list receipt.
         for (&dialog, leg) in &mut self.legs {
-            if let Driver::Mo(driver) = leg {
-                if driver.detached() {
+            match leg {
+                Driver::Mo(driver) if driver.detached() => {
                     driver.retire_detached(owner, dialog)?;
                 }
+                Driver::Queued(driver) if driver.detached() => driver.retire_detached()?,
+                _ => {}
             }
         }
         self.legs.retain(|_, d| !d.done());
@@ -127,6 +163,7 @@ enum Effect {
     Packet(u64, bool, String),
     Handoff(u64, Box<multi::Handoff>),
     Idle(String),
+    Refused(String),
     Failed(Error, bool),
     Inviting,
     Unannounced,
@@ -174,6 +211,25 @@ impl From<mt::Output> for Effect {
         }
     }
 }
+impl From<group::queued::Effect> for Effect {
+    fn from(value: group::queued::Effect) -> Self {
+        use group::queued::Effect as E;
+        match value {
+            E::Line(line) => Self::Report(line),
+            E::Idle(packet) => Self::Idle(packet),
+            E::Refused(invite) => Self::Refused(invite),
+            E::Plan { serial, plan } => Self::Plan(serial, plan),
+            E::Packet {
+                serial,
+                answer,
+                text,
+            } => Self::Packet(serial, answer, text),
+            E::Failed {
+                error, uncertain, ..
+            } => Self::Failed(error, uncertain),
+        }
+    }
+}
 impl From<group::Output> for Effect {
     fn from(value: group::Output) -> Self {
         match value {
@@ -191,6 +247,11 @@ fn call_id(text: &str) -> Option<&str> {
         .filter(|v| !v.is_empty())
 }
 impl Dispatcher {
+    /// What an interrupted dispatcher still has to say to the other side of
+    /// each call. The owner sends it once, if it still can.
+    pub fn farewell(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.words)
+    }
     pub(super) fn paired_dialog(&self, event: &Event, epoch: u64, text: &str) -> Option<u64> {
         let EventKind::Voice {
             dialog,
@@ -309,7 +370,13 @@ impl Dispatcher {
                         {
                             return Err(Error::Stale);
                         }
-                        mt::Driver::new(self.owner, dialog, self.now, cfg)
+                        mt::Driver::with_placement(
+                            self.owner,
+                            dialog,
+                            self.now,
+                            cfg,
+                            mt::AnswerPlacement::ReliableRinging,
+                        )
                     })
                     .map(|(d, o)| {
                         (
@@ -371,6 +438,11 @@ impl Dispatcher {
             _ => false,
         };
         let released = matches!(signal, Signal::Control(Voice::Quit | Voice::SessionLost));
+        let over = matches!(
+            signal,
+            Signal::HangupWithResponse(_)
+                | Signal::Control(Voice::Control(worker::wire::Control::Hangup))
+        );
         let mut effects: Vec<Effect> = match driver {
             Driver::Mo(driver) => {
                 let event = match signal {
@@ -427,6 +499,38 @@ impl Dispatcher {
                 self.calls.last_leg = driver.serial();
                 actions.into_iter().map(Effect::from).collect()
             }
+            Driver::Queued(driver) => {
+                use group::queued::Input;
+                let event = match signal {
+                    Signal::Tick => Input::Tick,
+                    Signal::Control(Voice::Multi(command)) if command.starts_with("dial ") => {
+                        Input::Dial(
+                            ports
+                                .group_outgoing(self.owner, self.epoch, dialog, &command[5..])
+                                .ok()
+                                // Refuse a useless number before any hold.
+                                .filter(|c| c.normalized.is_some())
+                                .map(Box::new),
+                        )
+                    }
+                    Signal::Control(Voice::Multi(command)) if command.starts_with("join ") => {
+                        Input::Join(
+                            ports
+                                .group_outgoing(self.owner, self.epoch, dialog, &command[5..])
+                                .ok()
+                                .filter(|c| c.normalized.is_some())
+                                .map(Box::new),
+                        )
+                    }
+                    Signal::Control(action) => Input::Control { action, rejected },
+                    Signal::Packet(packet) => Input::Packet(packet),
+                    Signal::Complete(serial, outcome) => Input::Complete { serial, outcome },
+                    _ => return Err(Error::Stale),
+                };
+                let actions = driver.step(self.owner, dialog, self.now, event)?;
+                self.calls.last_leg = driver.serial();
+                actions.into_iter().map(Effect::from).collect()
+            }
         };
         if released {
             // The worker has already removed its public dialog. The group
@@ -437,6 +541,9 @@ impl Dispatcher {
                     Effect::Report(_) | Effect::Failure(..) | Effect::Unannounced
                 )
             });
+        }
+        if over || released {
+            self.hurry();
         }
         self.effects(dialog, effects, ports, out)
     }
@@ -498,7 +605,16 @@ impl Dispatcher {
                     }
                 }
                 Effect::Plan(serial, plan) => {
-                    self.enqueue(ControlJob::Voice { dialog, serial }, plan, out, ports)?
+                    let report = plan.describes_state();
+                    let ahead = plan.shows_call();
+                    let job = ControlJob::Voice {
+                        dialog,
+                        serial,
+                        report,
+                        ahead,
+                        open: true,
+                    };
+                    self.enqueue(job, plan, out, ports)?
                 }
                 Effect::Packet(serial, answer, text) => {
                     self.packet_send(Some((dialog, serial)), answer, text, out)?
@@ -512,6 +628,7 @@ impl Dispatcher {
                         .fail(key, Source::Idle, Error::Stale, false, out);
                 }
                 Effect::Idle(text) => self.idle(&text, out)?,
+                Effect::Refused(invite) => self.caller_refused(&invite, out),
                 Effect::Handoff(serial, h) => self.handoff(dialog, serial, *h, ports, out)?,
                 Effect::Inviting => {
                     if self.calls.permit.is_some() {
@@ -536,6 +653,9 @@ impl Dispatcher {
         {
             self.release_sdp_version(dialog, out);
         }
+        if self.uncertain().is_none() {
+            self.peer_hold(dialog, out);
+        }
         if self.calls.legs.get(&dialog).is_some_and(Driver::done) {
             self.calls.legs.remove(&dialog);
             self.calls.held.remove(&dialog);
@@ -547,6 +667,22 @@ impl Dispatcher {
             }
         }
         Ok(())
+    }
+    /// Report each change once. The end of the call needs no return.
+    fn peer_hold(&mut self, dialog: u64, out: &mut Vec<Output>) {
+        let Some(leg) = self.calls.legs.get(&dialog) else {
+            return;
+        };
+        let holds = leg.peer_holds();
+        if leg.done() || holds == (self.calls.held_by_peer == Some(dialog)) {
+            return;
+        }
+        self.calls.held_by_peer = holds.then_some(dialog);
+        out.push(Output::Publish(Event {
+            binding: self.owner,
+            serial: None,
+            kind: EventKind::PeerHold(holds),
+        }));
     }
     fn release_sdp_version(&mut self, dialog: u64, out: &mut Vec<Output>) {
         if self.calls.version_owner != Some(dialog) {
@@ -573,6 +709,10 @@ impl Dispatcher {
         out: &mut Vec<Output>,
     ) -> Result<(), Error> {
         let last = self.calls.last_leg;
+        match ports.group_queued(self.owner, self.epoch, dialog, last) {
+            Err(Error::Unsupported) => {}
+            queued => return self.queued_handoff(dialog, serial, queued, h, ports, out),
+        }
         let attempt = ports
             .group_config(self.owner, self.epoch, dialog, last)
             .and_then(|cfg| {
@@ -642,6 +782,43 @@ impl Dispatcher {
             ports,
             out,
         )
+    }
+
+    fn queued_handoff(
+        &mut self,
+        dialog: u64,
+        serial: u64,
+        config: Result<group::queued::Config, Error>,
+        call: multi::Handoff,
+        ports: &mut impl Ports,
+        out: &mut Vec<Output>,
+    ) -> Result<(), Error> {
+        let last = self.calls.last_leg;
+        let started = config.and_then(|cfg| {
+            if cfg.last_serial != last {
+                return Err(Error::Stale);
+            }
+            group::Queued::new(self.owner, dialog, self.now, cfg, call)
+        });
+        let (driver, effects) = match started {
+            Ok(v) => v,
+            Err(error) => {
+                let key = self.ledger.key()?;
+                self.ledger
+                    .fail(key, Source::Voice(dialog), error, false, out);
+                let refused = Signal::Complete(serial, Outcome::Rejected);
+                return self.advance(dialog, refused, ports, out);
+            }
+        };
+        let accepted = Signal::Complete(serial, Outcome::Confirmed);
+        self.advance(dialog, accepted, ports, out)?;
+        self.release_sdp_version(dialog, out);
+        self.calls.last_leg = driver.serial();
+        self.calls
+            .legs
+            .insert(dialog, Driver::Queued(Box::new(driver)));
+        let effects = effects.into_iter().map(Effect::from).collect();
+        self.effects(dialog, effects, ports, out)
     }
 
     pub(super) fn permit(
@@ -730,7 +907,12 @@ impl Dispatcher {
         }
         let late = call_id(text).and_then(|id| {
             self.calls.legs.iter().find_map(|(n, d)| {
-                matches!(d,Driver::Mo(leg) if leg.detached()&&leg.call_id()==Some(id)).then_some(*n)
+                match d {
+                    Driver::Mo(leg) => leg.detached() && leg.call_id() == Some(id),
+                    Driver::Queued(group) => group.detached() && group.owns_late(id),
+                    _ => false,
+                }
+                .then_some(*n)
             })
         });
         let Some(dialog) = late.or_else(|| self.calls.active()) else {
@@ -757,6 +939,18 @@ impl Dispatcher {
             queued.push_back(text.into());
             return Ok(());
         }
+        // The answered or ringing call would refuse a new caller by itself,
+        // and nobody would learn of the attempt.
+        if text.starts_with("INVITE ") {
+            let mut vias = Vec::new();
+            let other = matches!(self.calls.legs.get(&dialog), Some(Driver::Mt(leg))
+            if adapters::packet::request(text, &mut vias, None).is_ok_and(|r| {
+                r.to_tag.is_empty() && leg.refuses(r.call_id)
+            }));
+            if other {
+                return self.idle(text, out);
+            }
+        }
         self.advance(dialog, Signal::Packet(text), ports, out)
     }
     fn idle(&mut self, text: &str, out: &mut Vec<Output>) -> Result<(), Error> {
@@ -771,12 +965,48 @@ impl Dispatcher {
                     deadline: self.now.saturating_add(IO_TIMEOUT),
                     queue: VecDeque::new(),
                 });
+                let callback = adapters::sip::headers(text, "Priority")
+                    .any(|v| v.trim().eq_ignore_ascii_case("psap-callback"));
+                if callback {
+                    out.push(Output::Publish(Event {
+                        binding: self.owner,
+                        serial: None,
+                        kind: EventKind::EmergencyCallback,
+                    }));
+                }
                 self.feedback(Feedback::Incoming { epoch: self.epoch }, out);
             }
             Dispatch::Ignore => {}
-            Dispatch::Reply(packet) => self.packet_send(None, true, packet, out)?,
+            Dispatch::Reply(packet) => {
+                self.packet_send(None, true, packet, out)?;
+                if busy && self.online() && self.loss.is_none() && text.starts_with("INVITE ") {
+                    self.caller_refused(text, out);
+                }
+            }
         }
         Ok(())
+    }
+    /// The service has no other way to learn about a caller answered here.
+    /// Only a new call counts, never a request inside an existing dialog.
+    fn caller_refused(&mut self, invite: &str, out: &mut Vec<Output>) {
+        let mut vias = Vec::new();
+        let Ok(request) = adapters::packet::request(invite, &mut vias, None) else {
+            return;
+        };
+        let known = &mut self.calls.refused;
+        if !request.to_tag.is_empty() || known.iter().any(|id| id == request.call_id) {
+            return;
+        }
+        if known.len() == MAX_WAITING {
+            known.pop_front();
+        }
+        known.push_back(request.call_id.to_owned());
+        let number = multi::caller(invite);
+        out.push(Output::Publish(Event {
+            binding: self.owner,
+            serial: None,
+            kind: EventKind::CallerRefused((!number.is_empty()).then(|| number.to_owned())),
+        }));
     }
     pub(super) fn decline_incoming(
         &mut self,
@@ -791,7 +1021,11 @@ impl Dispatcher {
         let Dispatch::Reply(packet) = idle(&pending.packet, code == 480, code == 486)? else {
             return Err(Error::Protocol);
         };
-        self.packet_send(None, true, packet, out)
+        self.packet_send(None, true, packet, out)?;
+        if code == 486 {
+            self.caller_refused(&pending.packet, out);
+        }
+        Ok(())
     }
     pub(super) fn voice_tick(
         &mut self,

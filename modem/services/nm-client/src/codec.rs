@@ -58,7 +58,13 @@ const GSM: Schema = &[
     ("network-id", "s"),
     ("sim-operator-id", "s"),
 ];
-const IPV4: Schema = &[("route-metric", "x")];
+// Keep only the keys used to validate an Internet route preference.
+// In particular, do not materialize addresses or DNS server lists.
+const IP: Schema = &[
+    ("method", "s"),
+    ("route-metric", "x"),
+    ("never-default", "b"),
+];
 
 fn bounded(s: &str) -> Result<Text, Error> {
     if s.len() > 1024 {
@@ -302,7 +308,8 @@ impl Profile {
                     &[("type", "s"), ("autoconnect", "b"), ("interface-name", "s")],
                 )),
                 ("gsm", true) => Some(("gsm", &[("sim-id", "s"), ("device-id", "s")])),
-                ("ipv4", true) => Some(("ipv4", IPV4)),
+                ("ipv4", true) => Some(("ipv4", IP)),
+                ("ipv6", true) => Some(("ipv6", IP)),
                 ("connection", false) => Some(("connection", CON)),
                 ("gsm", false) => Some(("gsm", GSM)),
                 _ => None,

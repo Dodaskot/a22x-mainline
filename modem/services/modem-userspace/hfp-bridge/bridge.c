@@ -1,9 +1,12 @@
-/* A22x D16. Unprivileged PipeWire client. Only explicit serial-pinned links.
- * Lifecycle on private stdio: L=graph linked, o=open PCM, P=PCM ready,
- * m/u=mute/unmute transmit, M/U=applied, q=close, F=lost or failed.
+/* SPDX-License-Identifier: GPL-2.0-or-later */ /* A22x D16. Unprivileged PipeWire client. Only explicit serial-pinned links.
+ * Lifecycle on private stdio: L=graph linked, w=warm up the BT link (local voice
+ * path untouched), B=BT link delivers, o=open PCM, P=PCM ready,
+ * m/u=mute/unmute transmit, M/U=applied, t/n=tone of a ringing peer on/off,
+ * T/N=applied, q=close, F=lost or failed.
  * No dialler, modem command endpoint, mixer control, speaker fallback or
  * PulseAudio default device is opened by this process. */
 #include "media.h"
+#include "grace.h"
 #include <syslog.h>
 #include <pipewire/pipewire.h>
 #include <pipewire/filter.h>
@@ -29,6 +32,7 @@ struct route {
     struct pw_link *link;
     struct spa_hook node_events, link_events;
     bool valid, active;
+    uint64_t lost_at; /* a link left ACTIVE at this time; 0 when it is up */
 };
 enum phase { FIND, LINKING, LINKED, OPENING, LIVE, FAILED, END };
 struct bridge {
@@ -43,7 +47,7 @@ struct bridge {
     struct route leg[2]; /* 0 headset mic -> TX, 1 RX -> headset speaker */
     uint32_t id, pulse;
     uint64_t deadline, last_audio;
-    bool streaming;
+    bool streaming, warming, warmed;
     enum phase phase;
     void *mic, *ear;
     char name[64];
@@ -137,27 +141,37 @@ static bool endpoints(const struct route *r, uint32_t out_id,uint32_t out_port,
     return out_id==r->b->id && out_port==r->self_port &&
            in_id==r->node_id && in_port==r->port_id;
 }
+/* A link may drop out of ACTIVE for a moment (PAUSED while the Bluetooth
+ * transport is re-acquired) with the eSCO audio still flowing. Give it a short
+ * grace; an ERROR, a changed endpoint or a link that stays down still fails. */
 static void on_link(void *data,const struct pw_link_info *info) {
     struct route *r=data;
     bool live=info->state==PW_LINK_STATE_ACTIVE;
-    if (info->state<0 || (r->active && !live) ||
+    if (info->state<0 ||
         !endpoints(r,info->output_node_id,info->output_port_id,
                      info->input_node_id,info->input_port_id)) {
         fail(r->b);
         return;
     }
+    if (r->active && !live) {
+        if (r->b->phase<LINKED) { fail(r->b); return; }
+        if (!r->lost_at) r->lost_at=milliseconds();
+        return;
+    }
+    if (live) r->lost_at=0;
     r->active=live;
 }
 static const struct pw_link_events link_events={PW_VERSION_LINK_EVENTS,.info=on_link};
 
+/* The voice in and out of the call passes this bridge alone. Other links of the
+ * headset are none of its business: a key tone, a message or music that has not
+ * paused yet play to the same sink and PipeWire mixes them, and WirePlumber keeps
+ * its own reader of the microphone. They come and go at any time, also while the
+ * profile changes, and must not end the call on the headset. */
 static void seen_link(struct bridge *b,uint32_t id,const struct spa_dict *p) {
     uint32_t out=get_id(p,PW_KEY_LINK_OUTPUT_NODE), in=get_id(p,PW_KEY_LINK_INPUT_NODE),
         from=get_id(p,PW_KEY_LINK_OUTPUT_PORT), to=get_id(p,PW_KEY_LINK_INPUT_PORT);
     if (in==PW_ID_ANY || out==PW_ID_ANY) return;
-    /* Neither leg may be monitored, mixed or redirected via another edge. */
-    if (in!=b->id && out!=b->id && out!=b->leg[0].node_id && in!=b->leg[1].node_id &&
-        in!=b->leg[0].node_id && out!=b->leg[1].node_id)
-        return;
     for (unsigned i=0;i<2;++i) {
         struct route *r=b->leg+i;
         if (b->phase!=FIND && endpoints(r,out,from,in,to) && r->link_id==PW_ID_ANY) {
@@ -165,12 +179,10 @@ static void seen_link(struct bridge *b,uint32_t id,const struct spa_dict *p) {
             return;
         }
     }
-    /* PipeWire 1.4 / WirePlumber 0.5 keep their own loopback reading the SCO source (fan-out of the headset
-     * microphone only). Nothing else may touch the headset's sink or this bridge. */
-    if (b->leg[0].node_id!=PW_ID_ANY && out==b->leg[0].node_id && in!=b->id && in!=b->leg[1].node_id &&
-        out!=b->leg[1].node_id)
-        return;
-    fail(b);
+    /* Nothing else speaks into the call or takes the voice of the other side, and
+     * the headset does not hear its own microphone. */
+    if (b->id!=PW_ID_ANY && (in==b->id || out==b->id)) { fail(b); return; }
+    if (b->leg[0].node_id!=PW_ID_ANY && out==b->leg[0].node_id && in==b->leg[1].node_id) fail(b);
 }
 static void seen(void *data,uint32_t id,uint32_t permissions,const char *type,
                  uint32_t version,const struct spa_dict *p) {
@@ -277,7 +289,9 @@ static void check(void *data,uint64_t exp) {
             fail(b); return;
         }
     }
-    unsigned count=media_cycles(b->media);
+    for (unsigned i=0;i<2;++i)
+        if (link_down_too_long(b->leg[i].lost_at,now)) { fail(b); return; }
+    unsigned count=media_progress(b->media);
     if (b->pulse!=count) { b->last_audio=now; b->pulse=count; }
     if (b->phase==LINKING && b->streaming && b->leg[0].active && b->leg[1].active &&
         b->leg[0].link_id!=PW_ID_ANY && b->leg[1].link_id!=PW_ID_ANY &&
@@ -288,6 +302,12 @@ static void check(void *data,uint64_t exp) {
     }
     if (b->phase>=LINKED && now-b->last_audio>250) {
         fail(b); return;
+    }
+    if (b->warming && media_warm_ready(b->media)) {
+        b->warming=false;
+        b->warmed=true;
+        b->deadline=now+5000;
+        if (!report('B')) fail(b);
     }
     if (b->phase==OPENING || b->phase==LIVE) {
         if (media_tick(b->media)<0) { fail(b); return; }
@@ -306,7 +326,13 @@ static void ctl(void *data,int fd,uint32_t events) {
         pw_main_loop_quit(b->loop);
         return;
     }
-    if (c=='o' && b->phase==LINKED) {
+    if (c=='w' && b->phase==LINKED && !b->warming && !b->warmed) {
+        if (media_warm(b->media)<0) { fail(b); return; }
+        b->warming=true;
+        b->deadline=milliseconds()+4000;
+        return;
+    }
+    if (c=='o' && b->phase==LINKED && !b->warming) {
         if (media_start(b->media)<0) { fail(b); return; }
         b->phase=OPENING;
         b->deadline=milliseconds()+1300;
@@ -315,6 +341,11 @@ static void ctl(void *data,int fd,uint32_t events) {
     if ((c=='m'||c=='u') && b->phase==LIVE) {
         media_voice(b->media,c=='m');
         if (media_failed(b->media) || !report(c=='m'?'M':'U')) fail(b);
+        return;
+    }
+    if ((c=='t'||c=='n') && b->phase==LIVE) {
+        media_ring(b->media,c=='t');
+        if (!report(c=='t'?'T':'N')) fail(b);
         return;
     }
     fail(b);

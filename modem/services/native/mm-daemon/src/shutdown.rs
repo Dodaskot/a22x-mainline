@@ -5,7 +5,8 @@ use super::*;
 use crate::{mm_wait, source::Source};
 
 // Original IMS worker grace intervals are 65s to TERM and 12s to KILL.
-// Bound the complete drain, including reaping, against CLOCK_BOOTTIME.
+// Bound the complete drain, including reaping, against CLOCK_BOOTTIME. The
+// time which a call got for its end counts, too.
 const LIMIT_NS: u64 = 80_000_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +17,8 @@ enum Step {
 
 #[derive(Default)]
 struct Drain {
+    /// When the stop was asked for, if that was before the first step.
+    asked: Option<u64>,
     start: Option<u64>,
     last: u64,
     audio: bool,
@@ -26,7 +29,8 @@ impl Drain {
     fn tick(&mut self, now: u64) -> Result<bool> {
         let first = self.start.is_none();
         let start = *self.start.get_or_insert(now);
-        if now == 0 || now < self.last || now.saturating_sub(start) >= LIMIT_NS {
+        let since = self.asked.map_or(start, |asked| asked.min(start));
+        if now == 0 || now < self.last || now.saturating_sub(since) >= LIMIT_NS {
             return Err("unconfirmed stop deadline".into());
         }
         self.last = now;
@@ -50,7 +54,31 @@ fn unchanged(before: Lines, current: Lines) -> bool {
     identity(before) == identity(current)
 }
 
+/// The time for the BYE and the end of the sound channel. An update of the
+/// service must not wait for a network which does not answer.
+const CALL_END_NS: u64 = 2_500_000_000;
+
 impl Manager<'_> {
+    /// Whether the stop has to wait for the end of a call over IMS, which the
+    /// first question asks for. The service runs as always meanwhile.
+    pub(crate) fn calls_end_first(&mut self) -> bool {
+        let Ok(now) = a22x_ims_runtime::clock().map(|c| c.boot_ns) else {
+            return false;
+        };
+        let since = match self.stop_asked {
+            Some(since) => since,
+            None => {
+                self.stop_asked = Some(now);
+                if !self.work.end_ims_calls(&mut self.backend) {
+                    return false;
+                }
+                crate::note("the service stops, its call over IMS ends first");
+                now
+            }
+        };
+        self.work.ims_voice_pending(&self.backend) && now.saturating_sub(since) < CALL_END_NS
+    }
+
     fn stop_sample(&self, source: &mut Source) -> Result<Lines> {
         let (current, tray) = source
             .publication()
@@ -71,7 +99,47 @@ impl Manager<'_> {
         Ok(())
     }
 
+    /// Fatal IMS poll only. Do not enter the normal drain, reopen a
+    /// transport, settle the focus marker or dispatch any further work.
+    pub(super) fn finish_aborted_ringback(&mut self, source: &mut Source) {
+        let Some(mut audio) = self.work.audio.take() else {
+            return;
+        };
+        let stopped = audio.finish_aborted_ringback(|owner| {
+            let line = self.backend.line(owner.slot);
+            self.work.failed_ims_reaped(owner)
+                && self.ims.queue().uncertain()
+                && self.ims.holds(owner)
+                && self.authority_binding(owner.slot) == Some(owner)
+                && line.owner == owner
+                && line.state.unlocked()
+                && self.confirm_transport_owner().is_ok()
+                && self.stop_rights(source).is_ok()
+        });
+        self.work.audio = Some(audio);
+        if let Some(ok) = stopped {
+            crate::note(if ok {
+                "fatal IMS exit: local voice and ringback ended"
+            } else {
+                "fatal IMS exit: local ringback unresolved"
+            });
+        }
+    }
+
     fn stopped(&mut self, lines: Lines) -> Result<()> {
+        if let Some(data) = self.data.as_mut() {
+            // NM may already be stopped. Discard only its read-only
+            // background survey, keeping all ordinary retirement checks.
+            if data.retire_survey().is_err() || !data.retiring_idle() {
+                crate::stage("retiring-data");
+                #[cfg(not(test))]
+                eprintln!(
+                    "a22x-modemd: data busy at stop mask={:#x}",
+                    data.busy_parts()
+                );
+                return Err("data busy".into());
+            }
+        }
         self.passive(lines)?;
         if !self.work.completed.is_empty()
             || !self.work.announce.is_empty()
@@ -93,7 +161,10 @@ impl Manager<'_> {
         mut message: Option<Message>,
     ) -> Result<()> {
         let policy = self.policy.ok_or("stop owner")?;
-        let mut drain = Drain::default();
+        let mut drain = Drain {
+            asked: self.stop_asked,
+            ..Default::default()
+        };
         loop {
             if let Some(m) = message.take() {
                 policy.watch(self.connection, &m, || self.generations())?;
@@ -185,6 +256,16 @@ mod tests {
             let mut drain = Drain::default();
             assert!(!drain.advance(99, |_| Ok(false)).unwrap());
             assert!(drain.advance(limit, |_| panic!("late operation")).is_err());
+        }
+        // The end of a call is part of the same time, not in front of it.
+        for (waited, late) in [(CALL_END_NS, false), (CALL_END_NS + 1, true)] {
+            let mut drain = Drain {
+                asked: Some(1),
+                ..Default::default()
+            };
+            assert!(!drain.advance(1 + waited, |_| Ok(false)).unwrap());
+            let last = waited + LIMIT_NS - CALL_END_NS;
+            assert_eq!(drain.advance(last, |_| Ok(true)).is_err(), late);
         }
     }
 

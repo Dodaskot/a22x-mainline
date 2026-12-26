@@ -2,6 +2,8 @@ use crate::sip::{digits, head, headers_with_compact, unfold, MAX_HEADER};
 use crate::Error;
 use std::net::Ipv6Addr;
 
+/// Feature tag of SMS over IMS (TS 23.204, RFC 3840 form without a value).
+pub const SMSIP: &str = "+g.3gpp.smsip";
 pub const MMTEL_ICSI: &str = "urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel";
 
 /// Values permitted in diagnostics. Neither the local nor peer URI is returned.
@@ -66,8 +68,8 @@ fn sip(uri: &str) -> Option<&str> {
 }
 
 fn endpoint(uri: &str) -> Option<Endpoint<'_>> {
-    let (user, host) = sip(uri)?.split_once("@[")?;
-    let (address, port) = host.split_once("]:")?;
+    let (user, rest) = sip(uri)?.split_once('@')?;
+    let (address, port) = rest.rsplit_once(':')?;
     if user.is_empty()
         || user.contains(['@', ';', '?', '<', '>', '"', ','])
         || user.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -81,7 +83,7 @@ fn endpoint(uri: &str) -> Option<Endpoint<'_>> {
     }
     Some(Endpoint {
         user,
-        address: address.parse().ok()?,
+        address: crate::address::from_host(address)?,
         port,
     })
 }
@@ -499,6 +501,30 @@ pub fn mmtel_echo(response: &str, contact: &str) -> Echo {
         "+g.3gpp.icsi-ref",
         "\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"",
     )
+}
+
+/// Whether the registrar kept the tag of SMS over IMS on our own binding.
+/// It has no value, so only the bare parameter counts.
+pub fn smsip_echo(response: &str, contact: &str) -> bool {
+    let Ok(own) = local_endpoint(contact) else {
+        return false;
+    };
+    if head(response).len() > MAX_HEADER {
+        return false;
+    }
+    let h = unfold(head(response));
+    let mut found = None;
+    for item in contacts(&h) {
+        let Ok(item) = item else { return false };
+        if endpoint(item.uri) == Some(own) {
+            // Two entries for one endpoint are no clear answer.
+            if found.is_some() {
+                return false;
+            }
+            found = Some(parameter(item.params, SMSIP) == Ok(Some(None)));
+        }
+    }
+    found == Some(true)
 }
 
 /// Optional local device feature, never part of a dialog or subscription Contact.

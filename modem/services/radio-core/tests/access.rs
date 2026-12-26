@@ -1,5 +1,5 @@
 use a22x_radio_core::{
-    access::{primary, secondary, Changes, LTE, NR},
+    access::{primary, primary_with_ps, secondary, Changes, LTE, NR},
     modes::{Modes, Reading, Unavailable},
     Binding, Error, Slot,
 };
@@ -41,6 +41,7 @@ fn mm_display_matches_reference_given_equally_confirmed_modes() {
     let mut previous = None;
     let mut second = None;
     let mut counts = [0; 4];
+    let mut aggregate_nsa = 0;
     for (index, row) in std::str::from_utf8(&oracle.stdout)
         .unwrap()
         .lines()
@@ -52,6 +53,7 @@ fn mm_display_matches_reference_given_equally_confirmed_modes() {
             .map(|n| n.parse::<i32>().unwrap())
             .collect::<Vec<_>>();
         let mut fields = data.as_slice();
+        let aggregate;
         let (access, state, selected, prior) = match kind {
             "D" => {
                 counts[0] += 1;
@@ -87,7 +89,18 @@ fn mm_display_matches_reference_given_equally_confirmed_modes() {
                 counts[1] += 1;
                 let registered = fields[0] != 0;
                 let a = primary(FIRST, registered, fields[1] as u8, fields[2] as u8).unwrap();
-                fields = &fields[4..]; // Deliberately ignore nr_rsrp as a RAT witness.
+                // The old display adds NR to an aggregate mask even on a
+                // circuit-only report. Verify every legacy field, then
+                // require unmodified LTE with no new signal in these rows.
+                if registered && fields[1..3] == [33, 1] {
+                    let nsa = (LTE | NR) as i32;
+                    assert_eq!(fields[4..], [nsa, nsa, 30, i32::from(fields[3] == 0), 0]);
+                    aggregate_nsa += 1;
+                    aggregate = [LTE as i32, LTE as i32, 30, 0, 0];
+                    fields = &aggregate;
+                } else {
+                    fields = &fields[4..];
+                }
                 (a, if registered { 8 } else { 7 }, &modes, &mut previous)
             }
             "M" => {
@@ -99,7 +112,7 @@ fn mm_display_matches_reference_given_equally_confirmed_modes() {
                         Reading::Confirmed((fields[0] as u32, 0)),
                     )
                     .unwrap();
-                let a = primary(FIRST, true, 33, fields[1] as u8).unwrap();
+                let a = primary_with_ps(FIRST, true, true, 33, fields[1] as u8).unwrap();
                 fields = &fields[2..];
                 (a, 8, &modes, &mut previous)
             }
@@ -134,7 +147,8 @@ fn mm_display_matches_reference_given_equally_confirmed_modes() {
     }
     assert!(initial.is_some());
     assert_eq!(counts, [1, 4096, 24, 576]);
-    println!("MM display AST differential PASS 4697 rows {counts:?}, unknown initial mode checked separately");
+    assert_eq!(aggregate_nsa, 6);
+    println!("MM display AST differential PASS 4697 rows {counts:?}, unknown initial mode and {aggregate_nsa} aggregate NSA differences checked separately");
 }
 
 #[test]
@@ -156,7 +170,7 @@ fn nsa_attaches_and_detaches_without_reregistration_or_a_mode_change() {
         (0, Some(LTE)),
         (0, None),
     ] {
-        let rat = primary(FIRST, true, 33, scg).unwrap();
+        let rat = primary_with_ps(FIRST, true, true, 33, scg).unwrap();
         let current = rat.properties(&modes).unwrap();
         assert_eq!(rat.scg(), Some(scg == 1));
         assert_eq!(
@@ -286,7 +300,7 @@ fn secondary_no_selection_or_inherited_scg_with_independent_domain_changes() {
         modes.set_preference(SECOND, Some((30, 0))),
         Err(Error::Unsupported)
     );
-    let primary_before = primary(FIRST, true, 33, 1).unwrap();
+    let primary_before = primary_with_ps(FIRST, true, true, 33, 1).unwrap();
     for (cs, ps, a, b, expected) in [
         (2, 2, 3, 33, 16 | LTE),
         (1, 6, 33, 33, LTE),
@@ -352,8 +366,46 @@ fn scg_never_implies_a_registration_or_standalone_nr() {
         let missing = primary(FIRST, false, act, 1).unwrap();
         assert_eq!((missing.technologies(), missing.scg()), (0, None));
         let active = primary(FIRST, true, act, 1).unwrap();
-        assert_eq!(active.technologies() & NR != 0, act == 33);
+        assert_eq!((active.technologies() & NR, active.scg()), (0, None));
+        assert_eq!(primary_with_ps(FIRST, true, false, act, 1).unwrap(), active);
+        assert_eq!(
+            primary_with_ps(FIRST, false, true, act, 1).unwrap(),
+            missing
+        );
+        let active = primary_with_ps(FIRST, true, true, act, 1).unwrap();
+        let single = primary_with_ps(FIRST, true, true, act, 0).unwrap();
+        assert_eq!(active.technologies() & NR != 0, matches!(act, 33 | 36));
+        assert_eq!(single.technologies() == NR, act == 36);
+        if act == 36 {
+            assert_eq!(active.technologies(), NR);
+            assert_eq!(active.scg(), None);
+            assert_eq!(active, single);
+        }
         assert_eq!(active.simple_status(7), None);
         assert_eq!(active.simple_status(11), Some(active.technologies()));
     }
+}
+
+#[test]
+fn packet_loss_removes_nsa_even_when_the_aggregate_and_scg_do_not_change() {
+    let modes = Modes::new(FIRST).unwrap();
+    let before = primary_with_ps(FIRST, true, true, 33, 1).unwrap();
+    let after = primary_with_ps(FIRST, true, false, 33, 1).unwrap();
+    assert_eq!(after, primary(FIRST, true, 33, 1).unwrap());
+    assert_eq!(
+        (before.technologies(), before.scg()),
+        (LTE | NR, Some(true))
+    );
+    assert_eq!((after.simple_status(11), after.scg()), (Some(LTE), None));
+    assert_eq!(
+        after
+            .properties(&modes)
+            .unwrap()
+            .changes(before.properties(&modes).unwrap())
+            .unwrap(),
+        Changes {
+            access_technologies: Some(LTE),
+            current_modes: None
+        }
+    );
 }

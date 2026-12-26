@@ -25,6 +25,12 @@ impl Mixer {
         }
     }
 
+    /// No helper, ringback, control file, tone, pending write or user route.
+    #[allow(dead_code)]
+    pub fn quiescent(&self) -> bool {
+        self.state.quiescent() && self.control.is_none() && !self.ringing
+    }
+
     pub fn step(&mut self, r: &Rig, event: &str) -> String {
         assert_eq!(self.owner, r.owner);
         self.now += 1_000_000;
@@ -48,8 +54,8 @@ impl Mixer {
             }
             "ack" | "clear" | "stale" | "blocked" | "probe" | "expire" | "edge" => {
                 self.now += match command {
-                    "expire" => 11_001_000_000,
-                    "edge" => 10_999_000_000,
+                    "expire" => 20_001_000_000,
+                    "edge" => 19_999_000_000,
                     _ => 0,
                 };
                 let record = match command {
@@ -117,6 +123,9 @@ impl Mixer {
                             log.push("-c".into())
                         }
                     }
+                }
+                Command::PrepareReceive { .. } | Command::ActivateReceive(_) => {
+                    panic!("no staged audio before a media start receipt")
                 }
                 Command::Start(session) => {
                     assert_eq!(session.start, effect.ticket);

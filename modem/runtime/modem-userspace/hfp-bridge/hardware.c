@@ -1,4 +1,4 @@
-/* Device I/O runs on the main loop, never inside the PipeWire RT callback.
+/* SPDX-License-Identifier: GPL-2.0-or-later */ /* Device I/O runs on the main loop, never inside the PipeWire RT callback.
  * Only the two A22x voice front ends. No default, plug or public capture PCM. */
 #include "pcm.h"
 #include <alsa/asoundlib.h>

@@ -9,6 +9,7 @@ pub mod sms_status;
 pub mod sms_store;
 pub mod sms_submit;
 pub mod subscription;
+pub mod unheard;
 
 pub const CONTRACT_VERSION: u16 = 1;
 

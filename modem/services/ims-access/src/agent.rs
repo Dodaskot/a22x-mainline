@@ -2,16 +2,18 @@
 //! One SIM's registration owner. Every call returns at once: poll() moves
 //! packets and timers, the three lookups only hand out prepared values.
 use crate::{
-    agreement::{server_list, Client, Server},
+    agreement::{self, server_list, Client, Security, Server},
+    carriage::{Carried, Transport},
     digest::{Challenge, Digest},
     equipment::{self, Equipment, Progress},
     esp::{self, Esp, Payload},
     identity::{self, Answer, Keys, Receipt},
-    link::{Association, Link, Way},
+    link::{Association, Deaf, Link, Way},
+    outbound::{Outbound, Route, StreamProgress, OPEN_NS},
     request::{without_body, Identity, Leg, Line, Tx, Verify},
     secret::{Secret, Sensitive},
     sip,
-    stream::{Event, Inbound, OPEN_TICK_NS},
+    stream::{Event, Inbound, Listening, OPEN_TICK_NS},
     Entropy, Error, Fault, Net, Result, Socket,
 };
 use a22x_ims_worker::session::{EquipmentError, RadioGeneration};
@@ -37,15 +39,35 @@ const RENEWAL_NS: u64 = 32 * SECOND;
 const IMSI_NS: u64 = 3 * SECOND;
 const SIM_NS: u64 = 8 * SECOND;
 const ACCESS_NS: u64 = 250 * MS;
+/// The query before a call may wait for a quiet moment this long.
+const AHEAD_NS: u64 = 1_500 * MS;
+/// A dial waits this long for the answer. After it the modem works on the
+/// call and has no quiet moment for a query.
+const DIAL_NS: u64 = 400 * MS;
+/// A question that can not even be written costs a dial no more than this.
+const ASK_NS: u64 = 150 * MS;
+/// Age of the serving cell that an INVITE may still name.
+const CELL_NS: u64 = 5_000 * MS;
 const REPLY_TICK_NS: u64 = 20 * MS;
 /// Old associations stay for the transactions which began on them. The
 /// scheduler retires its end after 32 s or with the old lease. Ours has to
 /// outlive it, because a write to a closed pair is an unknown effect there.
 const OVERLAP_NS: u64 = 34 * SECOND;
 const OVERRUN_NS: u64 = 2 * SECOND;
+/// The scheduler adopts a granted path within its next turns.
+const ADOPTED_NS: u64 = 2 * SECOND;
 /// All of ims.py's attempts have to fit into the shutdown of the service.
 const LEAVE_NS: u64 = 45 * SECOND;
-const RETRY_S: [u64; 6] = [30, 60, 120, 300, 600, 900];
+/// The same when somebody waits for the phone or the service to stop: three
+/// requests a second apart over the old association, then a fresh one. One of
+/// two lines often misses the first, and its repetition came after 4 s.
+const HURRY_NS: u64 = 6 * SECOND;
+const HURRY_STEP_NS: u64 = SECOND;
+/// After a failed look at the card or the equipment. Nothing has gone to the
+/// network then, and the usual cause is a short loss of the radio: on 23.12.
+/// SIM1 had its session, lost LTE for a moment, and rested for 30 s. So the
+/// first looks follow soon, and only a lasting failure takes the long pauses.
+const RETRY_S: [u64; 10] = [1, 2, 5, 10, 30, 60, 120, 300, 600, 900];
 const PACKETS: usize = 32;
 const NOTES: usize = 32;
 /// ims.py puts the access network value in front of exactly these lines,
@@ -139,6 +161,8 @@ pub struct Protected {
     pub client: u16,
     pub proxy: u16,
     pub server: String,
+    /// How the operator wants its subscriber named in calls.
+    pub naming: sip::Naming,
 }
 
 pub struct Record {
@@ -147,21 +171,227 @@ pub struct Record {
     pub channel: Option<OwnedFd>,
 }
 
+/// Only the method class and a parsed SIP status may reach the journal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CallMethod {
+    Invite,
+    Prack,
+    Update,
+    Cancel,
+    Bye,
+    Ack,
+    Options,
+}
+
+/// Only fixed classes and flags leave the SIP parser. No strings, sequence
+/// numbers, sizes, media addresses, or arbitrary header values are retained.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CallTrace {
+    pub method: CallMethod,
+    pub response: u16,
+    pub via: Via,
+    pub reliable: bool,
+    pub precondition: bool,
+    pub desired: bool,
+    pub mandatory: bool,
+    pub local: bool,
+    pub remote: bool,
+    pub confirm: bool,
+    pub audio: bool,
+    pub audio_connection: bool,
+    pub multiple_media: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Via {
+    Udp,
+    Tcp,
+    Other,
+}
+
+pub(crate) fn call_method(text: &str) -> Option<(CallMethod, u16)> {
+    let code = sip::status(text);
+    let mut fields = sip::headers(text, "CSeq");
+    let mut sequence = fields.next()?.split_ascii_whitespace();
+    let number = sequence.next()?;
+    if fields.next().is_some()
+        || !number.bytes().all(|b| b.is_ascii_digit())
+        || number.parse::<u32>().ok()? > i32::MAX as u32
+    {
+        return None;
+    }
+    let name = sequence.next()?;
+    if sequence.next().is_some() || (code == 0 && text.split_once(' ')?.0 != name) {
+        return None;
+    }
+    let method = match name {
+        "INVITE" => CallMethod::Invite,
+        "PRACK" => CallMethod::Prack,
+        "UPDATE" => CallMethod::Update,
+        "CANCEL" => CallMethod::Cancel,
+        "BYE" => CallMethod::Bye,
+        "ACK" if code == 0 => CallMethod::Ack,
+        "OPTIONS" => CallMethod::Options,
+        _ => return None,
+    };
+    Some((method, code))
+}
+
+fn call_response(text: &str) -> Option<Note> {
+    let (method, code) = call_method(text)?;
+    (code != 0).then_some(Note::CallStatus(method, code))
+}
+
+pub fn call_trace(text: &str) -> Option<CallTrace> {
+    let (method, response) = call_method(text)?;
+    let via = match sip::headers_with_compact(text, "Via")
+        .next()
+        .and_then(|v| v.split_ascii_whitespace().next())
+    {
+        Some(v) if v.eq_ignore_ascii_case("SIP/2.0/UDP") => Via::Udp,
+        Some(v) if v.eq_ignore_ascii_case("SIP/2.0/TCP") => Via::Tcp,
+        _ => Via::Other,
+    };
+    let option = |name| {
+        sip::headers(text, "Require")
+            .chain(sip::headers_with_compact(text, "Supported"))
+            .flat_map(|v| v.split(','))
+            .any(|v| v.trim().eq_ignore_ascii_case(name))
+    };
+    let body = text.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    let mut trace = CallTrace {
+        method,
+        response,
+        via,
+        reliable: option("100rel"),
+        precondition: option("precondition"),
+        desired: false,
+        mandatory: false,
+        local: false,
+        remote: false,
+        confirm: false,
+        audio: false,
+        audio_connection: false,
+        multiple_media: false,
+    };
+    let mut media = false;
+    let mut audio_section = false;
+    for line in body.lines() {
+        if line.starts_with("m=") {
+            trace.multiple_media |= media;
+            media = true;
+            audio_section = line.split_ascii_whitespace().next() == Some("m=audio");
+            trace.audio |= audio_section;
+        } else if audio_section && line.starts_with("c=") {
+            trace.audio_connection = true;
+        }
+        let mut words = line.split_ascii_whitespace();
+        match (words.next(), words.next(), words.next()) {
+            (Some("a=des:qos"), strength, _) => {
+                trace.desired = true;
+                trace.mandatory |= strength == Some("mandatory");
+            }
+            (Some("a=curr:qos"), Some("local"), Some("sendrecv")) => trace.local = true,
+            (Some("a=curr:qos"), Some("remote"), Some("sendrecv")) => trace.remote = true,
+            (Some("a=conf:qos"), _, _) => trace.confirm = true,
+            _ => {}
+        }
+    }
+    Some(trace)
+}
+
+/// The schemes of the public identities in the order of the registrar, and
+/// which one names the subscriber in calls.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Schemes([Option<&'static str>; 6], &'static str);
+
+impl Schemes {
+    fn new(named: &[&str], naming: sip::Naming) -> Self {
+        let scheme = |uri: &str| match uri.split_once(':') {
+            Some(("sip", _)) => "sip",
+            Some(("tel", _)) => "tel",
+            _ => "other",
+        };
+        let mut all = [None; 6];
+        for (place, uri) in all.iter_mut().zip(named) {
+            *place = Some(scheme(uri));
+        }
+        let chosen = named.get(naming.choose(named)).copied();
+        Self(all, chosen.map_or("none", scheme))
+    }
+}
+
+impl std::fmt::Display for Schemes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, scheme) in self.0.iter().flatten().enumerate() {
+            write!(f, "{}{scheme}", if i == 0 { "" } else { "," })?;
+        }
+        write!(f, " chosen={}", self.1)
+    }
+}
+
 /// Fixed, anonymous progress labels for the service journal.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Note {
+    /// A grant with the tag of SMS over IMS, and whether it was kept.
+    Sms(bool),
     Identity(bool),
     Equipment(Equipment),
     Offer,
     Challenge,
+    ChallengeFormat(crate::ChallengeIssue),
     Resync,
     Agreed,
     Refused(Error),
     Access(bool),
+    /// The public identities of the registration, schemes only.
+    Named(Schemes),
+    /// An INVITE of ours names the serving cell, or has to leave without it.
+    Place(bool),
     Status(u16),
+    CallStatus(CallMethod, u16),
+    CallDatagram(CallMethod, u16, bool, DatagramResult),
+    CallStream(CallMethod, bool),
+    Stream(StreamProgress),
+    /// The connection from the P-CSCF to our server port.
+    Listener(Listening),
     Timeout,
+    /// A trial term kept this request here.
+    Withheld(CallMethod),
     Registered(u32),
+    /// Contacts of this number beside ours in the answer of the registrar:
+    /// another phone, or one of ours which it has kept. Only their number.
+    Others(usize),
     Withdrawn,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DatagramResult {
+    Sent,
+    NoSocket,
+    TooLarge,
+    Blocked,
+    Unreachable,
+    Failed,
+}
+
+impl DatagramResult {
+    fn classify(result: std::io::Result<()>) -> Self {
+        match result {
+            Ok(()) => Self::Sent,
+            Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) => Self::TooLarge,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Self::Blocked,
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENETUNREACH | libc::EHOSTUNREACH)
+                ) =>
+            {
+                Self::Unreachable
+            }
+            Err(_) => Self::Failed,
+        }
+    }
 }
 
 enum Prepare {
@@ -231,6 +461,8 @@ struct Leaving {
     fresh: Option<u16>,
     /// The worker is gone, so nothing follows.
     stop: bool,
+    /// There is no network path left, only the final modem reports.
+    local: bool,
     /// Reports to the modem which are still due at the very end.
     reports: u8,
 }
@@ -241,9 +473,71 @@ struct Cell {
     /// otherwise the late answer would describe a later request.
     outstanding: bool,
     until_ns: Option<u64>,
+    /// A query for the call that is about to be dialed: how long it may take
+    /// and whether it has been written.
+    ahead: Option<(u64, bool)>,
+    /// Its answer, for one INVITE and not longer than CELL_NS.
+    known: Option<(u64, String)>,
+}
+
+/// SMS over IMS, as this registration offers it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sms {
+    wish: bool,
+    pub declared: bool,
+    pub echoed: bool,
+}
+
+/// The first INVITE of a call which the network has not answered with one
+/// word, not even 100.
+struct Unanswered {
+    link: u64,
+    text: String,
+    since_ns: u64,
+    given_up: bool,
+}
+
+impl Unanswered {
+    fn of(link: u64, text: &str, since_ns: u64) -> Option<Self> {
+        let first = call_method(text) == Some((CallMethod::Invite, 0))
+            && !sip::header(text, "To").contains("tag=");
+        first.then(|| Self {
+            link,
+            text: text.into(),
+            since_ns,
+            given_up: false,
+        })
+    }
+
+    fn same(&self, text: &str) -> bool {
+        let same = |name| sip::header(&self.text, name) == sip::header(text, name);
+        same("Call-ID") && same("CSeq")
+    }
+
+    /// RFC 3261 §8.1.3.1: no answer in time counts as 408.
+    fn timeout(&self) -> String {
+        let mut out = String::from("SIP/2.0 408 Request Timeout\r\n");
+        for via in sip::headers(&self.text, "Via") {
+            out += &format!("Via: {via}\r\n");
+        }
+        for name in ["From", "To", "Call-ID", "CSeq"] {
+            let tag = if name == "To" { ";tag=local" } else { "" };
+            out += &format!("{name}: {}{tag}\r\n", sip::header(&self.text, name));
+        }
+        out + "Content-Length: 0\r\n\r\n"
+    }
 }
 
 pub struct Agent {
+    unanswered: Option<Unanswered>,
+    terms: crate::InviteTerms,
+    security: Security,
+    transport: Transport,
+    registrar: Option<Box<str>>,
+    naming: sip::Naming,
+    /// The public identities of the last registration, to report a change once.
+    named: Vec<String>,
+    sms: Sms,
     line: Line,
     net: Box<dyn Net>,
     entropy: Box<dyn Entropy>,
@@ -260,23 +554,39 @@ pub struct Agent {
     serial: u64,
     links: Vec<Link>,
     next_link: u64,
+    /// ESP, or for an operator without associations plain UDP.
     esp: Option<(Ipv6Addr, Ipv6Addr, Box<dyn Socket>)>,
+    plain: bool,
     sim: Option<Pending>,
     cell: Cell,
+    #[cfg(feature = "swu")]
+    wlan: Option<String>,
     lte: Option<bool>,
     notes: VecDeque<Note>,
+    sent: VecDeque<String>,
     now_ns: u64,
     next_ns: Option<u64>,
     revoked: bool,
+    doubted: bool,
+    hurried: bool,
     buffer: Box<[u8]>,
 }
 
 impl Agent {
     pub fn new(config: Config, net: Box<dyn Net>, entropy: Box<dyn Entropy>, now_ns: u64) -> Self {
         Self {
+            unanswered: None,
+            terms: Default::default(),
+            security: Security::default(),
+            transport: Transport::default(),
+            registrar: None,
+            naming: Default::default(),
+            named: Vec::new(),
+            sms: Sms::default(),
             line: Line {
                 home: config.home,
                 domain: config.domain,
+                registrar: None,
                 policy: config.policy,
             },
             net,
@@ -298,15 +608,29 @@ impl Agent {
             links: Vec::new(),
             next_link: 1,
             esp: None,
+            plain: false,
             sim: None,
             cell: Cell::default(),
+            #[cfg(feature = "swu")]
+            wlan: None,
             lte: None,
             notes: VecDeque::new(),
+            sent: VecDeque::new(),
             now_ns,
             next_ns: Some(now_ns),
             revoked: false,
+            doubted: false,
+            hurried: false,
             buffer: vec![0; 65_536].into(),
         }
+    }
+
+    /// This registration goes through an ePDG (TS 24.229 §7.2A.4). The cell of
+    /// the modem is no longer asked, because it would name the wrong access.
+    #[cfg(feature = "swu")]
+    pub fn on_wlan(&mut self, node: [u8; 6]) {
+        let node = crate::hash::hex(&node);
+        self.wlan = Some(format!("IEEE-802.11;i-wlan-node-id={node}"));
     }
 
     /// The scheduler may offer its bearer to the registration worker. Before
@@ -316,14 +640,46 @@ impl Agent {
         !self.revoked && self.ready
     }
 
+    /// The operator did not open a connection under the ports of this
+    /// registration. It may have forgotten it: register anew after the call.
+    pub fn doubted(&self) -> bool {
+        self.doubted
+    }
+
     pub fn note(&mut self) -> Option<Note> {
         self.notes.pop_front()
+    }
+
+    /// Shapes of the call requests that left here, after every change.
+    pub fn sent(&mut self) -> Option<String> {
+        self.sent.pop_front()
     }
 
     fn tell(&mut self, note: Note) {
         if self.notes.len() < NOTES {
             self.notes.push_back(note);
         }
+    }
+
+    /// Since when the INVITE of a new call has no answer. It stays so after
+    /// [`Self::give_up`], until the network says something to it.
+    pub fn unanswered(&self) -> Option<u64> {
+        self.unanswered.as_ref().map(|u| u.since_ns)
+    }
+
+    /// End that INVITE for its client. Only for an owner which knows that the
+    /// way to the network is gone. False if there is none, or not again.
+    pub fn give_up(&mut self) -> bool {
+        let Some(open) = self.unanswered.as_mut().filter(|u| !u.given_up) else {
+            return false;
+        };
+        open.given_up = true;
+        let (id, text) = (open.link, open.timeout());
+        let Some(link) = self.links.iter_mut().find(|l| l.id == id) else {
+            return false;
+        };
+        link.deliver(&text);
+        true
     }
 
     /// The SIM or the worker behind this registration is gone. Keys are
@@ -334,6 +690,7 @@ impl Agent {
         self.exchange = None;
         self.current = None;
         self.registration = None;
+        self.sms = Sms::default();
         self.links.clear();
         self.esp = None;
         self.user = None;
@@ -351,8 +708,18 @@ impl Agent {
         for link in self.links.iter().filter(|l| !l.gone) {
             out.push(link.fd());
             match &link.way {
-                Way::Offer(socket) => out.extend(socket.iter().map(|s| s.fd())),
-                Way::Protected(a) => a.inbound.fds(&mut out),
+                Way::Offer(socket, stream) => {
+                    out.extend(socket.iter().map(|s| s.fd()));
+                    if let Some(stream) = stream {
+                        stream.fds(&mut out);
+                    }
+                }
+                Way::Protected(a) => {
+                    a.inbound.fds(&mut out);
+                    if let Some(client) = &a.outbound {
+                        client.fds(&mut out);
+                    }
+                }
             }
         }
         out
@@ -401,6 +768,7 @@ impl Agent {
             spi_s: spi[1],
             port_c,
             port_s: self.line.policy.server,
+            offer: self.security,
         })
     }
 }
@@ -410,7 +778,7 @@ impl Agent {
     /// Compose the next offer. A new exchange replaces an unfinished one,
     /// whose sequence numbers stay consumed.
     pub fn begin(&mut self, ask: &Ask) -> Result<Begin> {
-        if self.revoked || (ask.kind == Kind::Withdraw) != (ask.expires == 0) {
+        if self.revoked || self.local_only() || (ask.kind == Kind::Withdraw) != (ask.expires == 0) {
             return Err(Error::Stale);
         }
         // A new registration replaces the binding which was left over.
@@ -460,13 +828,70 @@ impl Agent {
         true
     }
 
+    /// From now on a withdrawal takes HURRY_NS at most. The binding of this
+    /// phone is replaced by its next registration, or it runs out.
+    pub fn hurry(&mut self) {
+        if std::mem::replace(&mut self.hurried, true) || self.revoked {
+            return;
+        }
+        let now = self.now_ns;
+        if let Some(leaving) = &mut self.leaving {
+            leaving.limit_ns = leaving.limit_ns.min(now.saturating_add(HURRY_NS));
+            leaving.next_ns = leaving.next_ns.min(now.saturating_add(HURRY_STEP_NS));
+            let at = leaving.next_ns;
+            self.wake(at);
+        }
+    }
+
+    /// What a test of the embedding service can not see from outside.
+    #[cfg(feature = "lab")]
+    pub fn hurried(&self) -> bool {
+        self.hurried
+    }
+
+    /// As after a connection that never opened.
+    #[cfg(feature = "lab")]
+    pub fn doubt(&mut self) {
+        self.doubted = true;
+    }
+
+    fn local_only(&self) -> bool {
+        self.leaving.as_ref().is_some_and(|l| l.local)
+    }
+
+    /// The owner witnessed release of this worker's bearer. A new
+    /// registration must not inherit any of the old network paths.
+    /// Leave the same bounded modem cleanup to poll(), including when
+    /// a normal withdrawal has already sent one of the two reports.
+    pub fn bearer_released(&mut self, now_ns: u64) {
+        if self.revoked || self.local_only() {
+            return;
+        }
+        if self.registration.is_none() {
+            self.revoke();
+            return;
+        }
+        let now = now_ns.max(self.now_ns);
+        let mut leaving = self.leaving.take().unwrap_or_else(|| self.leaving(true));
+        leaving.local = true;
+        leaving.stop = true;
+        leaving.limit_ns = now.min(leaving.limit_ns);
+        self.leaving = Some(leaving);
+        self.ready = false;
+        self.close_paths();
+        self.next_ns = Some(now);
+    }
+
     fn leaving(&self, stop: bool) -> Leaving {
         Leaving {
             attempts: 0,
             next_ns: self.now_ns,
-            limit_ns: self.now_ns.saturating_add(LEAVE_NS),
+            limit_ns: self
+                .now_ns
+                .saturating_add(if self.hurried { HURRY_NS } else { LEAVE_NS }),
             fresh: None,
             stop,
+            local: false,
             reports: 2,
         }
     }
@@ -496,19 +921,23 @@ impl Agent {
         self.start_exchange(&ask).is_ok()
     }
 
-    /// The network part is over. Without a worker the modem still has to
-    /// hear about it, in the order of ims.py: first 1608, then 1611.
-    fn left(&mut self, modem: &mut dyn Modem) {
-        let now = self.now_ns;
+    fn close_paths(&mut self) {
         self.drop_exchange();
         self.current = None;
         self.links.clear();
         self.esp = None;
+    }
+
+    /// The network part is over. Without a worker the modem still has to
+    /// hear about it, in the order of ims.py: first 1608, then 1611.
+    fn left(&mut self, modem: &mut dyn Modem) {
+        let now = self.now_ns;
+        self.close_paths();
         let Some(leaving) = self.leaving.as_mut().filter(|l| l.stop) else {
             self.leaving = None;
             return;
         };
-        while leaving.reports > 0 && now < leaving.limit_ns + 2 * SECOND {
+        while leaving.reports > 0 && now < leaving.limit_ns.saturating_add(2 * SECOND) {
             let query = if leaving.reports == 2 {
                 Query::Detached
             } else {
@@ -567,6 +996,11 @@ impl Agent {
             Stage::Protected(route, _) => (*route, PROTECTED_NS),
             _ => (x.path, OFFER_NS),
         };
+        let interval = if self.hurried {
+            interval.min(HURRY_STEP_NS)
+        } else {
+            interval
+        };
         if leaving.attempts == ATTEMPTS {
             match x.backup.take().filter(|_| matches!(x.stage, Stage::Offer)) {
                 Some(backup) => {
@@ -593,6 +1027,7 @@ impl Agent {
     }
 
     fn begin_initial(&mut self, ask: &Ask) -> Result<Begin> {
+        self.line.registrar.clone_from(&self.registrar);
         // Whatever is left belongs to a registration which has ended.
         self.current = None;
         self.links.clear();
@@ -620,10 +1055,10 @@ impl Agent {
             branch,
         }
         .offer()?;
-        let primary = self.open_link(ask.primary, Way::Offer(None))?;
+        let primary = self.open_link(ask.primary, Way::Offer(None, None))?;
         let backup = ask
             .backup
-            .map(|peer| self.open_link(peer, Way::Offer(None)))
+            .map(|peer| self.open_link(peer, Way::Offer(None, None)))
             .transpose()?;
         self.registration = Some(identity);
         let begin = Begin {
@@ -654,7 +1089,9 @@ impl Agent {
             .policy
             .next_client(old)
             .map_err(|_| Error::Refused)?;
-        let client = self.client(port)?;
+        let mut client = self.client(port)?;
+        // With or without associations was decided with the registration.
+        client.offer.ipsec = !self.plain;
         let branch = self.branch(None)?;
         let offer = self.protected_request(path, client, ask.expires, branch)?;
         let begin = Begin {
@@ -720,8 +1157,9 @@ impl Agent {
             uri: &self.line.uri(),
             count: a.count,
             client: cnonce,
+            version: a.version,
         }
-        .register(&a.res, None);
+        .register(&a.password, None);
         Leg {
             line: &self.line,
             identity,
@@ -735,9 +1173,11 @@ impl Agent {
                 peer,
                 server: &a.verify,
                 equipment: self.equipment.as_ref().map(Sensitive::text),
+                smsip: self.sms.wish,
             }),
             authorization,
         )
+        .inspect(|tx| self.sms.declared |= tx.smsip)
     }
 
     /// The associations which the released 401 stands for.
@@ -750,6 +1190,7 @@ impl Agent {
         if client != x.client.port_c {
             return Err(Error::Stale);
         }
+        let naming = self.naming;
         let link = self.link(route).filter(|l| l.peer == peer);
         let a = link.and_then(Link::association).ok_or(Error::Stale)?;
         Ok(Protected {
@@ -759,6 +1200,7 @@ impl Agent {
             client,
             proxy: a.server.port_s,
             server: a.verify.clone(),
+            naming,
         })
     }
 
@@ -827,14 +1269,20 @@ impl Agent {
         self.now_ns = now;
         self.lte = lte;
         self.next_ns = None;
+        if self.local_only() {
+            return self.left(modem);
+        }
         self.prepare(clock, modem);
         self.receive_esp();
         self.receive_offer();
+        self.offer_stream();
         self.keying(modem);
+        self.look_ahead(modem);
         for i in 0..self.links.len() {
             self.links[i].collect(&mut self.buffer);
             self.transmit(i, modem);
         }
+        self.repeat();
         self.streams();
         self.timers();
         self.leave(modem);
@@ -932,7 +1380,7 @@ impl Agent {
 
     fn receive_esp(&mut self) {
         for _ in 0..PACKETS {
-            let Some((_, _, socket)) = &mut self.esp else {
+            let Some((local, peer, socket)) = &mut self.esp else {
                 return;
             };
             // A pending network error is not a failure. Timers decide that.
@@ -942,6 +1390,13 @@ impl Agent {
                 Err(_) => return self.wake(self.now_ns + REPLY_TICK_NS),
             };
             let packet = &self.buffer[..n];
+            if self.plain {
+                let text = sip::body::from_network(packet);
+                if let Some(id) = self.plain_link(&text) {
+                    self.incoming(id, &text);
+                }
+                continue;
+            }
             let now = self.now_ns;
             let Some(link) = self.links.iter_mut().find(|l| l.owns(packet)) else {
                 continue;
@@ -951,12 +1406,22 @@ impl Agent {
                 continue;
             };
             let (spi_s, ports) = (a.client.spi_s, (a.server.port_c, a.client.port_s));
-            let text = match a.esp.open(packet, |spi, segment| {
-                spi == spi_s && segment_matches(segment, ports)
+            let (spi_c, reverse) = (a.client.spi_c, (a.server.port_s, a.client.port_c));
+            let mut reply = false;
+            let Some(esp) = &mut a.esp else { continue };
+            let text = match esp.open(packet, |spi, segment| {
+                reply = spi == spi_c && a.outbound.is_some() && segment_matches(segment, reverse);
+                reply || (spi == spi_s && segment_matches(segment, ports))
             }) {
-                Some(Payload::Udp(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
+                Some(Payload::Udp(bytes)) => sip::body::from_network(&bytes),
+                Some(Payload::Tcp(segment)) if reply => {
+                    if let Some(client) = &mut a.outbound {
+                        client.receive(*local, *peer, &segment);
+                    }
+                    continue;
+                }
                 Some(Payload::Tcp(segment)) => {
-                    if a.inbound.segment(now, segment) {
+                    if a.inbound.segment(now, &segment) {
                         let (local, peer) = match &self.esp {
                             Some((local, peer, _)) => (*local, *peer),
                             None => return,
@@ -974,6 +1439,25 @@ impl Agent {
         self.wake(self.now_ns);
     }
 
+    /// Without associations every path has the same two ports. An answer to
+    /// REGISTER belongs to the transaction, the rest to the current path.
+    fn plain_link(&self, text: &str) -> Option<u64> {
+        let status = sip::status(text);
+        let method = sip::header(text, "CSeq").split_ascii_whitespace().nth(1);
+        let x = self.exchange.as_ref();
+        if status != 0 && method == Some("REGISTER") {
+            let x = x?;
+            return Some(match &x.stage {
+                Stage::Protected(route, _) if status == 200 || x.kind == Kind::Initial => *route,
+                _ => x.path,
+            });
+        }
+        self.current.or_else(|| match &x?.stage {
+            Stage::Protected(route, _) => Some(*route),
+            _ => None,
+        })
+    }
+
     fn receive_offer(&mut self) {
         let Some(path) = self.exchange.as_ref().map(|x| x.path) else {
             return;
@@ -982,7 +1466,7 @@ impl Agent {
             let Some(link) = self.links.iter_mut().find(|l| l.id == path) else {
                 return;
             };
-            let Way::Offer(Some(socket)) = &mut link.way else {
+            let Way::Offer(Some(socket), _) = &mut link.way else {
                 return;
             };
             let n = match socket.recv(&mut self.buffer) {
@@ -990,12 +1474,25 @@ impl Agent {
                 Ok(None) => return,
                 Err(_) => return self.wake(self.now_ns + REPLY_TICK_NS),
             };
-            let text = String::from_utf8_lossy(&self.buffer[..n]).into_owned();
+            let text = sip::body::from_network(&self.buffer[..n]);
             self.incoming(path, &text);
         }
     }
 
+    /// Which kind of identity comes first decides how a call names its caller.
+    fn names(&mut self, text: &str) {
+        let named = sip::associated_identities(text).unwrap_or_default();
+        if named.is_empty() || named == self.named {
+            return;
+        }
+        let schemes = Schemes::new(&named, self.naming);
+        self.named = named.into_iter().map(str::to_owned).collect();
+        self.tell(Note::Named(schemes));
+    }
+
     fn incoming(&mut self, id: u64, text: &str) {
+        let own = self.link(id).and_then(|l| l.carriage.incoming(text));
+        let text = own.as_deref().unwrap_or(text);
         let register = sip::status(text) != 0
             && sip::header(text, "CSeq").split_ascii_whitespace().nth(1) == Some("REGISTER");
         if register {
@@ -1003,12 +1500,26 @@ impl Agent {
             if sip::status(text) >= 200 {
                 self.registration_final(id, text);
             }
+            if sip::status(text) == 200 {
+                self.names(text);
+            }
             return;
         }
         // Only a REGISTER answer is usable on a path without a grant.
         if let Some(link) = self.link(id) {
             if matches!(link.way, Way::Protected(_)) {
+                if self
+                    .unanswered
+                    .as_ref()
+                    .is_some_and(|u| sip::status(text) != 0 && u.same(text))
+                {
+                    self.unanswered = None;
+                }
+                let Some(link) = self.link(id) else { return };
                 link.deliver(text);
+                if let Some(note) = call_response(text) {
+                    self.tell(note);
+                }
             }
         }
     }
@@ -1053,11 +1564,29 @@ impl Agent {
 
     fn challenge(&mut self, text: &str, fresh: bool) {
         let now = self.now_ns;
-        let parsed = Challenge::parse(sip::header(text, "WWW-Authenticate")).and_then(|c| {
-            let list = server_list(text)?;
-            let server = Server::parse(&list)?;
-            Ok((c, list, server))
-        });
+        let offered = self
+            .exchange
+            .as_ref()
+            .map_or_else(Security::default, |x| x.client.offer);
+        let headers = sip::unfolded_headers(text);
+        let parsed = headers
+            .as_deref()
+            .ok_or(crate::ChallengeIssue::Header)
+            .and_then(|head| Challenge::from_headers(head).map(|challenge| (head, challenge)))
+            .map_err(|why| {
+                self.tell(Note::ChallengeFormat(why));
+                Error::Challenge
+            })
+            .and_then(|(head, c)| {
+                // Only the profile decides that there are no associations. A
+                // network which names none where we offered some is refused.
+                if !offered.ipsec {
+                    return Ok((c, agreement::UNSECURED.into(), Server::plain()));
+                }
+                let list = server_list(head)?;
+                let server = Server::parse(&list, offered)?;
+                Ok((c, list, server))
+            });
         let held = without_body(text).unwrap_or_default();
         let Some(x) = &mut self.exchange else { return };
         match parsed {
@@ -1171,13 +1700,16 @@ impl Agent {
             uri: &self.line.uri(),
             count: 1,
             client: cnonce,
+            version: k.challenge.version,
         }
         .register(b"", Some(auts));
         let verify = link.association().map(|a| Verify {
             peer,
             server: &a.verify,
             equipment: self.equipment.as_ref().map(Sensitive::text),
+            smsip: self.sms.wish,
         });
+        self.sms.declared |= self.sms.wish && verify.is_some();
         let mut tx = Leg {
             line: &self.line,
             identity: self.registration.as_mut().ok_or(Error::Stale)?,
@@ -1203,26 +1735,49 @@ impl Agent {
         };
         let (path, client, expires, offered) = (x.path, x.client, x.expires, x.offer.branch);
         let server = Server { ..k.server };
+        // With AKAv2 ESP keeps IK and CK as they are, like stock, which does
+        // not have the masked session keys of RFC 4169 §2.2.
+        let version = k.challenge.version;
+        let plain = !client.offer.ipsec;
+        let spi = [client.spi_c, client.spi_s];
         let association = Association {
             client,
-            esp: Esp::new(server.integrity, &keys.ik, [client.spi_c, client.spi_s]),
+            esp: (!plain).then(|| {
+                let esp = Esp::new(server.integrity, &keys.ik, spi);
+                if server.aes {
+                    esp.encrypted(&keys.ck)
+                } else {
+                    esp
+                }
+            }),
             server,
             verify: std::mem::take(&mut k.verify),
             realm: std::mem::take(&mut k.challenge.realm),
             nonce: std::mem::take(&mut k.challenge.nonce),
-            res: keys.res,
+            password: version.password(&keys),
+            version,
             count: 0,
             inbound: Inbound::new(),
+            outbound: None,
+            deaf: Deaf::No,
         };
         let peer = self.link(path).ok_or(Error::Stale)?.peer;
         let local = self.registration.as_ref().ok_or(Error::Stale)?.local;
-        if self
-            .esp
-            .as_ref()
-            .is_none_or(|e| (e.0, e.1) != (local, peer))
+        if self.plain != plain
+            || self
+                .esp
+                .as_ref()
+                .is_none_or(|e| (e.0, e.1) != (local, peer))
         {
-            let socket = self.net.esp(local, peer).map_err(|_| Error::Io)?;
-            self.esp = Some((local, peer, socket));
+            // The old one may hold the same port.
+            self.esp = None;
+            let socket = if plain {
+                self.net.plain(local, peer, client.port_s)
+            } else {
+                self.net.esp(local, peer)
+            };
+            self.esp = Some((local, peer, socket.map_err(|_| Error::Io)?));
+            self.plain = plain;
         }
         let route = self.open_link(peer, Way::Protected(Box::new(association)))?;
         let branch = self.branch(Some(offered))?;
@@ -1250,8 +1805,8 @@ impl Agent {
         // The unprotected port closes with the challenge, as in ims.py.
         if let Some(link) = self.link(path) {
             link.deliver(&k.held);
-            if let Way::Offer(socket) = &mut link.way {
-                *socket = None;
+            if let Way::Offer(socket, stream) = &mut link.way {
+                (*socket, *stream) = (None, None);
             }
         }
         if let Some(x) = &mut self.exchange {
@@ -1271,6 +1826,19 @@ impl Agent {
             _ => (&x.offer, None),
         };
         let metadata = tx.metadata.text();
+        let echoed = tx.smsip && sip::smsip_echo(text, sip::header(metadata, "Contact"));
+        let sms = Sms {
+            declared: tx.smsip,
+            echoed,
+            ..self.sms
+        };
+        let others =
+            sip::binding_grant(text, sip::header(metadata, "Contact"), x.expires).map_or(0, |g| {
+                match (g.other_count, g.peer_ttl) {
+                    (1, sip::RelativeTtl::Zero) => 0,
+                    (n, _) => n,
+                }
+            });
         let mut answer = without_body(text);
         let mut lifetime = None;
         if status == 200 {
@@ -1303,24 +1871,41 @@ impl Agent {
         };
         if x.expires == 0 {
             self.current = None;
+            self.sms = Sms {
+                wish: sms.wish,
+                ..Sms::default()
+            };
             for link in &mut self.links {
                 link.until_ns = Some(now + SECOND);
             }
             self.tell(Note::Withdrawn);
             return;
         }
+        // Until here the network still had the previous Contact.
+        self.sms = sms;
+        if sms.declared {
+            self.tell(Note::Sms(echoed));
+        }
         if let Some(route) = route {
             for link in &mut self.links {
                 if link.id != route && link.until_ns.is_none() {
                     link.until_ns = Some(match link.way {
-                        Way::Offer(_) => now + SECOND,
+                        Way::Offer(..) => now + SECOND,
                         Way::Protected(_) => (now + OVERLAP_NS).min(self.lease_ns + OVERRUN_NS),
                     });
                 }
             }
             self.current = Some(route);
+            self.doubted = false;
+            let from = now + ADOPTED_NS;
+            if let Some(a) = self.link(route).and_then(Link::association) {
+                if a.esp.is_none() {
+                    a.inbound.hold(from);
+                }
+            }
         }
         self.lease_ns = now.saturating_add(u64::from(lifetime) * SECOND);
+        self.tell(Note::Others(others));
         self.tell(Note::Registered(lifetime));
     }
 
@@ -1411,9 +1996,10 @@ impl Agent {
             let access = match &self.links[i].invite {
                 Some((via, access)) if *via == key => access.clone(),
                 _ => {
-                    let Some(access) = self.access(modem) else {
+                    let Some(access) = self.call_access(modem) else {
                         return;
                     };
+                    self.tell(Note::Place(access.is_some()));
                     self.links[i].invite = Some((key, access.clone()));
                     access
                 }
@@ -1467,9 +2053,89 @@ impl Agent {
         true
     }
 
+    /// The user is about to dial. The commands which prepare the call leave
+    /// no quiet moment for a query, so ask for the serving cell before them.
+    pub fn expect_call(&mut self) {
+        self.cell.known = None;
+        // An answer that got lost must not silence every later question. A
+        // new one starts behind all rows which are there by now.
+        self.cell.outstanding = false;
+        self.cell.ahead = Some((self.now_ns.saturating_add(AHEAD_NS), false));
+        self.wake(self.now_ns);
+    }
+
+    /// The cell for the next call is being asked and may still arrive in time.
+    pub fn place_pending(&self, now_ns: u64) -> bool {
+        self.cell.ahead.is_some_and(|(limit, asked)| {
+            let wait = if asked { DIAL_NS } else { ASK_NS };
+            now_ns < limit.saturating_sub(AHEAD_NS - wait)
+        })
+    }
+
+    fn look_ahead(&mut self, modem: &mut dyn Modem) {
+        let now = self.now_ns;
+        let Some((limit, asked)) = self.cell.ahead else {
+            return;
+        };
+        if self.cell.outstanding {
+            if let Some(reply) = modem.reply(Reply::Cell) {
+                self.cell.outstanding = false;
+                // Otherwise it belongs to an older query.
+                if asked {
+                    self.cell.ahead = None;
+                    self.cell.known = sip::pani_from_network_info(&reply).map(|v| (now, v));
+                    return;
+                }
+            }
+        }
+        if now >= limit || self.lte == Some(false) {
+            self.cell.ahead = None;
+            return;
+        }
+        if !self.cell.outstanding && self.lte == Some(true) {
+            match modem.submit(&Query::Cell) {
+                Ok(written) => {
+                    self.cell.outstanding = written;
+                    self.cell.ahead = Some((limit, written));
+                }
+                Err(_) => self.cell.ahead = None,
+            }
+        }
+        self.wake(limit.min(now + equipment::TICK_NS));
+    }
+
+    /// The place of the device for an INVITE: the answer from just before it,
+    /// else a query as for every other request. Never one from an older call.
+    fn call_access(&mut self, modem: &mut dyn Modem) -> Option<Option<String>> {
+        let now = self.now_ns;
+        if let Some((at, value)) = self.cell.known.take() {
+            if now.saturating_sub(at) <= CELL_NS && self.lte == Some(true) {
+                self.cell.until_ns = None;
+                return Some(Some(value));
+            }
+        }
+        if let Some((_, true)) = self.cell.ahead {
+            // The dial has waited for this answer already.
+            let waited = !self.place_pending(now);
+            let until = *self.cell.until_ns.get_or_insert(now + ACCESS_NS);
+            if now < until && !waited {
+                self.wake(until.min(now + equipment::TICK_NS));
+                return None;
+            }
+            (self.cell.ahead, self.cell.until_ns) = (None, None);
+            return Some(None);
+        }
+        self.cell.ahead = None;
+        self.access(modem)
+    }
+
     /// ims.py pani(): one query of the serving cell, never stored. None while
     /// it runs. A missing or late answer gives Some(None).
     fn access(&mut self, modem: &mut dyn Modem) -> Option<Option<String>> {
+        #[cfg(feature = "swu")]
+        if self.wlan.is_some() {
+            return Some(self.wlan.clone());
+        }
         let now = self.now_ns;
         let started = self.cell.until_ns.is_some();
         let until = *self.cell.until_ns.get_or_insert(now + ACCESS_NS);
@@ -1512,8 +2178,141 @@ impl Agent {
         result
     }
 
+    /// Trial terms for the next initial INVITEs. Returns whether they differ
+    /// from the ones before.
+    pub fn invite_terms(&mut self, terms: crate::InviteTerms) -> bool {
+        std::mem::replace(&mut self.terms, terms) != terms
+    }
+
+    /// What the next registration offers. Whether there are associations at
+    /// all does not change while one is alive.
+    pub fn secure(&mut self, security: Security) {
+        self.security = security;
+    }
+
+    /// The registrar of the next registration, None for the home domain.
+    pub fn register_at(&mut self, host: Option<Box<str>>) {
+        self.registrar = host;
+    }
+
+    /// The identity for calls, from the next answer of the registrar on.
+    pub fn name_by(&mut self, naming: sip::Naming) {
+        self.naming = naming;
+    }
+
+    /// Whether the next REGISTER says that SMS over IMS can be received. The
+    /// caller vouches for a reader which stores and acknowledges every one.
+    pub fn receive_sms(&mut self, wish: bool) {
+        self.sms.wish = wish;
+    }
+
+    /// What the network knows. `declared` holds from the first REGISTER with
+    /// the tag until one without it was granted: a message can come as long.
+    pub fn sms(&self) -> Sms {
+        self.sms
+    }
+
+    /// UDP or TCP from the next request on.
+    pub fn carry(&mut self, transport: Transport) {
+        self.transport = transport;
+    }
+
     /// Best effort, like UDP itself. The dispatcher repeats a lost request.
     fn send(&mut self, id: u64, message: &[u8]) {
+        if self.terms.withholds(message) {
+            self.tell(Note::Withheld(CallMethod::Options));
+            return;
+        }
+        let changed = self.terms.apply(message).map(Sensitive::new);
+        let message = changed.as_deref().unwrap_or(message);
+        let unsecured = match self.links.iter().find(|l| l.id == id).map(|l| &l.way) {
+            Some(Way::Protected(a)) => a.esp.is_none(),
+            Some(Way::Offer(..)) => self
+                .exchange
+                .as_ref()
+                .is_some_and(|x| !x.client.offer.ipsec),
+            None => return,
+        };
+        // Every request names the agreement. Here, on its only way out, is
+        // the place which knows whether there is one.
+        let bare = unsecured
+            .then(|| agreement::without_agreement(message))
+            .flatten()
+            .map(Sensitive::new);
+        let message = bare.as_deref().unwrap_or(message);
+        let (now, wish) = (self.now_ns, self.transport);
+        let carried = self.link(id).map(|link| {
+            let (connected, deaf) = match &link.way {
+                Way::Offer(_, stream) => (stream.is_some(), Deaf::No),
+                Way::Protected(a) => (a.outbound.is_some(), a.deaf),
+            };
+            let wish = match (wish, deaf) {
+                (Transport::BySize, Deaf::Datagrams) => Transport::Udp,
+                _ => wish,
+            };
+            link.carriage.outgoing(wish, now, connected, message)
+        });
+        let carried = match carried {
+            Some(Carried::Changed(message)) => Some(message),
+            Some(Carried::Repeated) => return,
+            _ => None,
+        };
+        self.put(id, carried.as_deref().unwrap_or(message), unsecured);
+    }
+
+    /// No connection came up, so none of these requests has left the phone.
+    /// The same bytes take the next way: RFC 3261 §18.1.1 names UDP for a
+    /// request that chose TCP by its size alone. The ports belong to the
+    /// association (TS 33.203 §7.1), another one needs a new registration.
+    /// The transaction stays the same, so there is never a second call.
+    fn unsent(&mut self, id: u64, messages: Vec<Sensitive>) {
+        if messages.is_empty() {
+            return;
+        }
+        self.doubted = true;
+        let (now, wish) = (self.now_ns, self.transport);
+        let Some(link) = self.link(id) else { return };
+        let Some(a) = link.association() else { return };
+        let bare = a.esp.is_none();
+        a.deaf = match (wish, a.deaf) {
+            (Transport::Tcp, Deaf::No) => Deaf::Again,
+            (Transport::Tcp, _) => return,
+            _ => Deaf::Datagrams,
+        };
+        for message in messages {
+            // An answer belongs to the connection its request came on.
+            if message.starts_with(b"SIP/2.0 ") {
+                continue;
+            }
+            let carried = (wish != Transport::Tcp)
+                .then(|| self.link(id))
+                .flatten()
+                .map(|l| l.carriage.outgoing(Transport::Udp, now, false, &message));
+            match carried {
+                Some(Carried::Changed(message)) => self.put(id, &message, bare),
+                _ => self.put(id, &message, bare),
+            }
+        }
+        self.repeat();
+    }
+
+    /// Repeat what an operator without TCP has not answered yet.
+    fn repeat(&mut self) {
+        for i in 0..self.links.len() {
+            let (due, next) = self.links[i].carriage.due(self.now_ns);
+            let id = self.links[i].id;
+            let bare = matches!(&self.links[i].way, Way::Protected(a) if a.esp.is_none());
+            for message in due {
+                self.put(id, &message, bare);
+            }
+            if let Some(at) = next {
+                self.wake(at);
+            }
+        }
+    }
+
+    /// One complete message to the network, on the way its Via names.
+    fn put(&mut self, id: u64, message: &[u8], unsecured: bool) {
         let Some(link) = self.links.iter_mut().find(|l| l.id == id) else {
             return;
         };
@@ -1521,49 +2320,194 @@ impl Agent {
         let Some(local) = self.registration.as_ref().map(|r| r.local) else {
             return;
         };
+        // The body of an SMS leaves as octets. Decisions still read the text.
+        let octets = sip::body::to_network(message).map(Sensitive::new);
+        let wire: &[u8] = octets.as_deref().unwrap_or(message);
+        let request = std::str::from_utf8(message)
+            .ok()
+            .filter(|text| !text.starts_with("SIP/2.0 "));
+        if let Some(new) = request.and_then(|text| Unanswered::of(id, text, self.now_ns)) {
+            // The same bytes again are the same request.
+            if self.unanswered.as_ref().is_none_or(|u| !u.same(&new.text)) {
+                self.unanswered = Some(new);
+            }
+        }
+        if let Some(shape) = request.and_then(|text| crate::run_shape(text, true)) {
+            if self.sent.len() < NOTES {
+                self.sent.push_back(shape);
+            }
+        }
         match &mut link.way {
-            Way::Offer(socket) => {
+            Way::Offer(_, stream) if request.is_some_and(via_tcp) => {
+                let event = Outbound::enqueue(stream, self.now_ns, None, wire, || {
+                    self.net.plain_connect(local, peer)
+                });
+                self.tell(Note::Stream(event));
+            }
+            Way::Offer(socket, _) => {
                 if socket.is_none() {
                     *socket = self.net.offer(local, peer).ok();
                 }
                 if let Some(socket) = socket {
-                    let _ = socket.send(message);
+                    let _ = socket.send(wire);
                 }
             }
             Way::Protected(a) => {
                 let ports = (a.client.port_c, a.server.port_s);
+                if let Ok(text) = std::str::from_utf8(message) {
+                    // A stream of the P-CSCF has its own way back. What gets
+                    // here answers a request on the connection we opened.
+                    if text.starts_with("SIP/2.0 ") && via_tcp(text) {
+                        let event = match &a.outbound {
+                            Some(_) => Outbound::enqueue(
+                                &mut a.outbound,
+                                self.now_ns,
+                                Some(OPEN_NS),
+                                wire,
+                                || Err(std::io::ErrorKind::NotConnected.into()),
+                            ),
+                            None => StreamProgress::Closed,
+                        };
+                        self.tell(Note::Stream(event));
+                        return;
+                    }
+                    if !text.starts_with("SIP/2.0 ") && via_tcp(text) {
+                        let event = Outbound::enqueue(
+                            &mut a.outbound,
+                            self.now_ns,
+                            Some(OPEN_NS),
+                            wire,
+                            || {
+                                if self.terms.no_connection {
+                                    Err(std::io::ErrorKind::ConnectionRefused.into())
+                                } else if unsecured {
+                                    self.net.plain_connect(local, peer)
+                                } else {
+                                    self.net.connect(local, peer, ports)
+                                }
+                            },
+                        );
+                        if let Some((method, 0)) = call_method(text) {
+                            self.tell(Note::CallStream(method, message.len() > 1300));
+                        }
+                        self.tell(Note::Stream(event));
+                        if event == StreamProgress::Failed {
+                            // Not even the socket is there.
+                            self.unsent(id, vec![Sensitive::new(message.to_vec())]);
+                        }
+                        return;
+                    }
+                }
                 let spi = a.server.spi_s;
-                let Some(packet) = esp::udp(local, peer, ports, message)
-                    .and_then(|inner| a.esp.seal(spi, esp::UDP, &inner))
-                else {
+                let packet = match &mut a.esp {
+                    None => Some(wire.to_vec()),
+                    Some(esp) => esp::udp(local, peer, ports, wire)
+                        .and_then(|inner| esp.seal(spi, esp::UDP, &inner)),
+                };
+                let Some(packet) = packet.map(Sensitive::new) else {
                     return;
                 };
-                if let Some((_, _, socket)) = &mut self.esp {
-                    let _ = socket.send(&packet);
+                let result = self
+                    .esp
+                    .as_mut()
+                    .map_or(DatagramResult::NoSocket, |(_, _, socket)| {
+                        DatagramResult::classify(socket.send(&packet))
+                    });
+                if let Some((method, response)) =
+                    std::str::from_utf8(message).ok().and_then(call_method)
+                {
+                    // Above IPv6's minimum MTU including its fixed header.
+                    self.tell(Note::CallDatagram(
+                        method,
+                        response,
+                        packet.len() > 1240,
+                        result,
+                    ));
                 }
             }
         }
     }
 
+    /// The first REGISTER of an operator with TCP alone, and its answer.
+    fn offer_stream(&mut self) {
+        let Some(id) = self.exchange.as_ref().map(|x| x.path) else {
+            return;
+        };
+        let Some(local) = self.registration.as_ref().map(|r| r.local) else {
+            return;
+        };
+        let Some(link) = self.links.iter_mut().find(|l| l.id == id) else {
+            return;
+        };
+        let peer = link.peer;
+        let Way::Offer(_, stream @ Some(_)) = &mut link.way else {
+            return;
+        };
+        let (mut replies, mut progress) = (Vec::new(), Vec::new());
+        let route = Route {
+            local,
+            peer,
+            ports: (0, 0),
+        };
+        let now = self.now_ns;
+        let buffer = &mut self.buffer;
+        Outbound::poll(
+            now,
+            stream,
+            route,
+            buffer,
+            |_| {},
+            &mut replies,
+            &mut progress,
+        );
+        if let Some(at) = stream.as_ref().and_then(|s| s.wake(now)) {
+            self.wake(at);
+        }
+        for event in progress {
+            self.tell(Note::Stream(event));
+        }
+        for text in replies {
+            self.incoming(id, &text);
+        }
+    }
+
     fn streams(&mut self) {
-        let Some((_, peer, socket)) = &mut self.esp else {
+        let Some((local, peer, socket)) = &mut self.esp else {
             return;
         };
         let mut ticking = false;
+        let mut next = None;
+        let mut delivered = Vec::new();
+        let mut progress = Vec::new();
+        let mut listener = Vec::new();
+        let mut unsent = Vec::new();
         for link in &mut self.links {
-            let channel = link.id * 2;
+            let (id, channel) = (link.id, link.id * 2);
             let Some(a) = link.association() else {
                 continue;
             };
             let Association {
                 inbound,
+                outbound,
+                client,
                 esp,
                 server,
                 ..
             } = a;
+            if esp.is_none() {
+                if self.current != Some(id) {
+                    inbound.retire();
+                } else if inbound.waiting(self.now_ns) {
+                    let opened = self.net.plain_stream(*local, *peer, client.port_s);
+                    inbound.opened(self.now_ns, opened);
+                } else if inbound.retry_ns() > self.now_ns {
+                    let at = inbound.retry_ns();
+                    next = Some(next.map_or(at, |other: u64| other.min(at)));
+                }
+            }
             inbound.poll(
                 (*peer, server.port_c),
-                (esp, server.spi_c),
+                esp.as_mut().map(|esp| (esp, server.spi_c)),
                 channel,
                 &mut self.buffer,
                 &mut |packet| {
@@ -1571,6 +2515,64 @@ impl Agent {
                 },
             );
             ticking |= inbound.ticking();
+            listener.append(&mut inbound.notes);
+            if outbound.is_some() {
+                let mut replies = Vec::new();
+                let left = Outbound::poll(
+                    self.now_ns,
+                    outbound,
+                    Route {
+                        local: *local,
+                        peer: *peer,
+                        ports: (client.port_c, server.port_s),
+                    },
+                    &mut self.buffer,
+                    |segment| {
+                        if let Some(packet) = esp
+                            .as_mut()
+                            .and_then(|esp| esp.seal(server.spi_s, esp::TCP, segment))
+                        {
+                            let _ = socket.send(&packet);
+                        }
+                    },
+                    &mut replies,
+                    &mut progress,
+                );
+                if !left.is_empty() {
+                    unsent.push((id, left));
+                }
+                if let Some(deadline) = outbound.as_ref().and_then(|c| c.wake(self.now_ns)) {
+                    next = Some(next.map_or(deadline, |other: u64| other.min(deadline)));
+                }
+                for response in replies {
+                    // Where UDP carries the registration, this connection is
+                    // for calls only and an answer to REGISTER is not ours.
+                    if via_tcp(&response)
+                        && (self.transport == Transport::Tcp
+                            || sip::header(&response, "CSeq")
+                                .split_ascii_whitespace()
+                                .nth(1)
+                                != Some("REGISTER"))
+                    {
+                        delivered.push((link.id, response));
+                    }
+                }
+            }
+        }
+        for event in progress {
+            self.tell(Note::Stream(event));
+        }
+        for event in listener {
+            self.tell(Note::Listener(event));
+        }
+        for (id, messages) in unsent {
+            self.unsent(id, messages);
+        }
+        for (id, response) in delivered {
+            self.incoming(id, &response);
+        }
+        if let Some(at) = next {
+            self.wake(at);
         }
         if ticking {
             self.wake(self.now_ns + OPEN_TICK_NS);
@@ -1578,7 +2580,14 @@ impl Agent {
     }
 }
 
-fn segment_matches(segment: &[u8], (from, to): (u16, u16)) -> bool {
+fn via_tcp(text: &str) -> bool {
+    sip::headers_with_compact(text, "Via")
+        .next()
+        .and_then(|via| via.split_ascii_whitespace().next())
+        .is_some_and(|proto| proto.eq_ignore_ascii_case("SIP/2.0/TCP"))
+}
+
+pub(crate) fn segment_matches(segment: &[u8], (from, to): (u16, u16)) -> bool {
     segment.len() >= 20
         && (20..=segment.len()).contains(&(usize::from(segment[12] >> 4) * 4))
         && segment[..2] == from.to_be_bytes()

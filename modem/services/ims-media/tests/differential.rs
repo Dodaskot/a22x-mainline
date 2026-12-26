@@ -191,7 +191,7 @@ fn run(slot: Slot) {
                     };
                     let output = match op {
                         "mo" | "mt" => {
-                            let (d, out) = Driver::new(
+                            let (mut d, out) = Driver::new(
                                 owner,
                                 cases,
                                 now,
@@ -200,6 +200,8 @@ fn run(slot: Slot) {
                                 &mut io,
                             )
                             .unwrap();
+                            // The reference returns to a held call by its old rules.
+                            d.legacy_rules();
                             driver = Some(d);
                             out
                         }

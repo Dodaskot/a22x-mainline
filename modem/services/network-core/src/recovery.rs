@@ -80,6 +80,12 @@ struct Stamp {
     addresses: Box<[u8]>,
 }
 
+/// SIM1 in the first holder. The modem may list the second holder as well,
+/// always empty here: that SIM belongs to the other modem.
+fn own_holder(slots: &[&str]) -> bool {
+    matches!(slots, [SIM] | [SIM, "/"])
+}
+
 impl Evidence<'_> {
     fn stamp(self, mode: Mode) -> Result<Stamp, Error> {
         need(
@@ -114,7 +120,7 @@ impl Evidence<'_> {
         }
         need(
             self.sim == SIM
-                && self.sim_slots == [SIM]
+                && own_holder(self.sim_slots)
                 && self.primary_slot == 1
                 && self.primary_port == if per_sim { PORTS[0] } else { IFACE }
                 && self.modem.matches_slot(Slot::One)

@@ -6,6 +6,8 @@ pub struct EndpointFields<'a> {
     pub client_port: u16,
     pub proxy_port: u16,
     pub server: &'a str,
+    /// The identity this operator wants to see in calls.
+    pub naming: sip::Naming,
 }
 
 struct Details {
@@ -76,8 +78,9 @@ impl Prepared {
                 {
                     return Err(Error::InvalidArgs);
                 }
+                let identity = new.naming.of(message).map(str::to_owned);
                 Arc::new(Details {
-                    identity: fields.identity,
+                    identity: identity.unwrap_or(fields.identity),
                     routes: fields.routes,
                     server: new.server.into(),
                     pcscf: source.peer.to_string(),

@@ -7,6 +7,9 @@
 #![forbid(unsafe_code)]
 
 mod catalogue;
+mod common;
+
+pub use common::CommonInternet;
 
 pub use catalogue::{initial_from_catalogue, local_apn, MAX_CATALOGUE_BYTES};
 

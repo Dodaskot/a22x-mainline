@@ -296,8 +296,22 @@ fn direct_method_traces_both_lanes() {
         let method = fields.next().unwrap();
         let case = fields.next().unwrap();
         let args = decoded(fields.next().unwrap());
-        let expected = fields.next().unwrap();
+        let archived = fields.next().unwrap();
         assert!(fields.next().is_none());
+        // db44b60 shortened only the user agent. Pin the old header in
+        // each successful fixture, then compare the entire current trace.
+        let expected = if method == "Ims._register" && matches!(case, "0" | "1" | "2") {
+            let mut rows = decoded(archived);
+            let request = &mut rows[0];
+            assert_eq!(request.matches("\r\nUser-Agent: ").count(), 1);
+            let (before, after) = request
+                .split_once("\r\nUser-Agent: A22x Debian\r\n")
+                .expect("archived REGISTER user agent");
+            *request = format!("{before}\r\nUser-Agent: A22x\r\n{after}");
+            encode(&rows)
+        } else {
+            archived.to_owned()
+        };
         let events = match method {
             "Ims._accepted" | "Ims._registered_device" | "Ims._register" | "_withdrawal_head" => {
                 projection(method, &args)
@@ -311,7 +325,7 @@ fn direct_method_traces_both_lanes() {
         let actual = encode(&events);
         writeln!(raw, "{slot}\t{method}\t{case}\t{actual}").unwrap();
         if expected != actual {
-            let py = decoded(expected);
+            let py = decoded(&expected);
             let mismatch = py
                 .iter()
                 .zip(&events)

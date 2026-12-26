@@ -570,6 +570,20 @@ impl State {
         self.observe_at(owner_epoch, now, input)
     }
 
+    /// The owner of the lines gives a slot which has never had a card its
+    /// first generation. The first card gets the next one.
+    pub fn open_empty(&mut self, slot: Slot) -> Result<Binding> {
+        let lane = &mut self.lanes[slot as usize];
+        if lane.view.is_some() || lane.generation != 0 {
+            return Err(Error::Stale);
+        }
+        lane.generation = 1;
+        Ok(Binding {
+            slot,
+            generation: 1,
+        })
+    }
+
     /// A property refresh cannot install a different SIM.
     pub fn update(&mut self, owner: Binding, radio: Radio, ready: Readiness) -> Result<Update> {
         let v = self.current(owner)?;

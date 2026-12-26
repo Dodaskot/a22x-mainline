@@ -7,17 +7,17 @@ use a22x_telephony::{
 use std::num::NonZeroU32;
 
 #[derive(Default)]
-struct Memory {
-    stopped: bool,
+pub(super) struct Memory {
+    pub(super) stopped: bool,
     fail_settle: bool,
     fail_boundary: bool,
     fail_reserve: bool,
     fail_write: bool,
-    fresh: u64,
+    pub(super) fresh: u64,
     after_write: Option<u64>,
     reserved: u64,
-    settled: Vec<u64>,
-    writes: Vec<(Binding, u64, bool)>,
+    pub(super) settled: Vec<u64>,
+    pub(super) writes: Vec<(Binding, u64, bool)>,
     deadlines: Vec<u64>,
 }
 impl Port for Memory {
@@ -64,6 +64,8 @@ impl Port for Memory {
         self.writes
             .push((a.owner, a.tag, matches!(output, Output::Submit { .. })));
         if self.fail_write {
+            // Transport::write leaves a failed channel stopped.
+            self.stopped = true;
             Err(Error::Aborted)
         } else {
             Ok(Delivery::Written)
@@ -71,7 +73,7 @@ impl Port for Memory {
     }
 }
 
-fn setup(slot: Slot) -> (Work, Backend, Memory, [sms::Intent; 2]) {
+pub(super) fn setup(slot: Slot) -> (Work, Backend, Memory, [sms::Intent; 2]) {
     setup_pair([slot, Slot::ALL[1 - slot as usize]], false)
 }
 
@@ -79,7 +81,7 @@ fn setup_pair(slots: [Slot; 2], report: bool) -> (Work, Backend, Memory, [sms::I
     setup_jobs(slots.map(|slot| (slot, 1, 1)), report)
 }
 
-fn setup_jobs(
+pub(super) fn setup_jobs(
     entries: [(Slot, u64, usize); 2],
     report: bool,
 ) -> (Work, Backend, Memory, [sms::Intent; 2]) {
@@ -110,7 +112,7 @@ fn setup_jobs(
     (w, b, io, jobs)
 }
 
-fn advance(w: &mut Work, b: &mut Backend, io: &mut Memory, now: u64) {
+pub(super) fn advance(w: &mut Work, b: &mut Backend, io: &mut Memory, now: u64) {
     w.sms_batch().0.advance(b, io, now).unwrap();
 }
 
@@ -144,7 +146,7 @@ fn queue_wakes_at_the_first_sms_deadline_without_a_transport_event() {
     }
 }
 
-fn centre(w: &mut Work, b: &mut Backend, io: &mut Memory, owner: Binding) {
+pub(super) fn centre(w: &mut Work, b: &mut Backend, io: &mut Memory, owner: Binding) {
     advance(w, b, io, 2);
     assert_eq!(io.writes, [(owner, 1, false)]);
     assert_eq!(
@@ -521,3 +523,43 @@ fn confirmed_send_does_not_defer_an_independent_line() {
 
 #[path = "sms_deadline_cases.rs"]
 mod deadlines;
+
+#[test]
+fn a_lost_reply_fences_only_its_lane_and_never_the_transport() {
+    for slot in Slot::ALL {
+        let (mut w, mut b, mut io, jobs) = setup(slot);
+        centre(&mut w, &mut b, &mut io, jobs[0].owner);
+        advance(&mut w, &mut b, &mut io, 5);
+        assert_eq!(io.writes.len(), 2);
+        let due = jobs[0].deadline_ns;
+        io.fresh = due;
+        advance(&mut w, &mut b, &mut io, due);
+        assert!(!io.stopped);
+        assert_eq!(w.sms.state(&b, jobs[0].id), Ok(SmsState::Uncertain));
+        w.sms.release_uncertain(&mut b, due).unwrap();
+        assert!(b.unresolved().is_none());
+        let other = jobs[1].owner.slot;
+        assert_eq!(w.sms.require_lane(slot), Err(Error::WrongState));
+        assert_eq!(w.sms.require_lane(other), Ok(()));
+        // The other card sends at once; its reply cannot be the lost one.
+        let owner = jobs[1].owner;
+        let id = b
+            .draft_sms(owner, "00".into(), "y".into(), Default::default())
+            .unwrap();
+        let serial = w.next_serial().unwrap();
+        w.sms.prepare(&mut b, owner, serial, due, id).unwrap();
+        let before = io.writes.len();
+        io.fresh = due + 1;
+        advance(&mut w, &mut b, &mut io, due + 1);
+        assert_eq!(io.writes.len(), before + 1);
+        assert_eq!(io.writes[before].0, owner);
+        assert!(!io.stopped);
+        // The same lane opens only after the quarantine.
+        let q = a22x_sms_core::QUARANTINE_NS;
+        w.sms.release_uncertain(&mut b, due + q - 1).unwrap();
+        assert!(w.sms.uncertain(slot));
+        w.sms.release_uncertain(&mut b, due + q).unwrap();
+        assert!(!w.sms.uncertain(slot));
+        assert_eq!(w.sms.require_lane(slot), Ok(()));
+    }
+}

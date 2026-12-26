@@ -38,7 +38,7 @@ impl Stop {
             return Ok(());
         }
         if attempted {
-            return Err(Error::new(ErrorKind::WouldBlock, "child exit unconfirmed"));
+            return Err(crate::own(ErrorKind::WouldBlock, "child exit unconfirmed"));
         }
         if let Some(request) = quit {
             request(child);
@@ -56,7 +56,7 @@ impl Stop {
                 return Ok(());
             }
         }
-        Err(Error::new(ErrorKind::TimedOut, "child exit unconfirmed"))
+        Err(crate::own(ErrorKind::TimedOut, "child exit unconfirmed"))
     }
 }
 

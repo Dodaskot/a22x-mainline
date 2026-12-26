@@ -166,12 +166,19 @@ fn cleanup_precedes_one_worker_exception_for_the_original_registration() {
             let mut owner = Owner::new(binding, false);
             let reason = if invalid {
                 service.inviting(binding, DIALOG).unwrap();
-                owner.active();
-                let req = request("UPDATE", 3, &SDP.replace("AMR/", "other/"), "");
-                owner.step(Input::Packet(&req));
+                owner.invite();
+                let answer = response(200, &SDP.replace("AMR/", "other/"), "");
+                assert!(packet(&owner.step(Input::Packet(&answer))).starts_with("ACK "));
+                assert!(packet(&owner.confirm()).starts_with("BYE "));
+                owner.confirm();
                 End::InvalidMedia
             } else {
-                owner.step(Input::Tick);
+                // The ACK of an answered call is refused. An INVITE which never
+                // left the phone is no reason, see the reference below.
+                service.inviting(binding, DIALOG).unwrap();
+                owner.invite();
+                let answer = response(200, SDP, "");
+                assert!(packet(&owner.step(Input::Packet(&answer))).starts_with("ACK "));
                 owner.complete(Outcome::Rejected);
                 End::RuntimeError
             };
@@ -329,11 +336,31 @@ fn known_failures_match_the_original_worker_on_both_slots() {
             let mut fields = rows.next().unwrap().split('\t');
             assert_eq!(fields.next(), Some(lane));
             assert_eq!(fields.next(), Some(stage));
-            assert_eq!(
-                failure_trace(binding, stage),
-                fields.collect::<Vec<_>>(),
-                "{lane} {stage}"
-            );
+            let mut expected = fields.collect::<Vec<_>>();
+            if stage == "prepare" {
+                // The reference gave up a sound registration here, and the
+                // next call had to go without IMS (SIM1, 22.12.2026). Now the
+                // modem is asked twice, and then only the call ends, after
+                // the same cleanup.
+                let lost = expected.split_off(expected.len() - 2);
+                assert_eq!(
+                    lost,
+                    ["out 44 ended failed:RuntimeError", "unregistered error"]
+                );
+                expected.push("out 44 fallback not-registered");
+                expected.splice(2..2, ["disable", "prepare"]);
+            }
+            if stage == "INVITE" {
+                // The same loss for a request which never left the phone. Now
+                // only this call ends.
+                let lost = expected.split_off(expected.len() - 2);
+                assert_eq!(
+                    lost,
+                    ["out 44 ended failed:RuntimeError", "unregistered error"]
+                );
+                expected.push("out 44 ended failed:not-sent");
+            }
+            assert_eq!(failure_trace(binding, stage), expected, "{lane} {stage}");
         }
     }
     assert!(rows.next().is_none());

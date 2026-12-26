@@ -6,6 +6,8 @@ use a22x_ims_mo_driver::{Binding, Input, Output};
 use common::*;
 use std::process::Command;
 
+const ALLOW: &str = "Allow: INVITE,ACK,CANCEL,BYE,UPDATE,PRACK,OPTIONS\r\n";
+
 fn decode(s: &str) -> String {
     let (pairs, leftover) = s.as_bytes().as_chunks::<2>();
     assert!(leftover.is_empty());
@@ -130,7 +132,8 @@ fn run(binding: Binding, case: &str) -> String {
             }
             "cancel" | "stalled" => {
                 step(0, Some(response(100, "", "")));
-                step(11, None);
+                // The same messages as in the reference, after Timer C.
+                step(181, None);
                 if case == "cancel" {
                     step(0, Some(response(487, "", "")));
                 } else {
@@ -138,9 +141,12 @@ fn run(binding: Binding, case: &str) -> String {
                 }
             }
             "unanswered" => {
-                for _ in 0..4 {
+                // Same three retries as the legacy capture, then tick past
+                // Timer B and the late-response cleanup window.
+                for _ in 0..3 {
                     step(2, None);
                 }
+                step(58, None);
             }
             _ => panic!("unexpected scenario"),
         }
@@ -169,7 +175,11 @@ fn original_persistent_calls_both_lanes() {
             "a22x-volte2" => (TWO, 1),
             _ => panic!("unexpected lane"),
         };
-        assert_eq!(run(binding, case), decode(data), "{lane} {case}");
+        // The reference does not know the early media of RFC 5009.
+        let expected = decode(data)
+            .replace("User-Agent: A22x Debian\r\n", "User-Agent: A22x\r\n")
+            .replace(ALLOW, &format!("{ALLOW}P-Early-Media: supported\r\n"));
+        assert_eq!(run(binding, case), expected, "{lane} {case}");
         counts[index] += 1;
     }
     assert_eq!(counts, [810, 810]);

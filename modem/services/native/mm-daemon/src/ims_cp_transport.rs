@@ -1,14 +1,15 @@
 //! A control plan may emit several steps before its first report. Each step
 //! owns a separate durable prefix. The outer voice operation keeps its own
 //! prefix throughout, so neither kind of completion can retire the other.
-use super::{bad, identity, Delivery, Endpoint, Error, Exclusive, Result, Transport};
+use super::{identity, Attempt, Delivery, Endpoint, Error, Exclusive, Result, Transport};
 use crate::engine::{ims_adapter::ResultOf, ims_scheduler::Record};
 use a22x_ims_runtime::{service::dispatch::cp, Key, Operation};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const PLAN_LIMIT: usize = 7;
+const PLAN_LIMIT: usize = cp::MAX_STEPS;
 
 struct Entry {
+    receive: bool,
     worker: u64,
     operation: Operation,
     verdict: bool,
@@ -39,19 +40,35 @@ impl Claims {
             // A pre-entry refusal has no durable claim.
             return Ok(());
         };
-        let known = matches!(
-            (entry.verdict, c.result),
-            (false, ResultOf::Control(cp::Verdict::Queued))
-                | (
-                    true,
-                    ResultOf::Control(cp::Verdict::Accepted | cp::Verdict::Refused)
-                )
-        );
+        let known = (entry.receive
+            && entry.verdict
+            && matches!(c.result, ResultOf::Control(cp::Verdict::FirstRtp)))
+            || matches!(
+                (entry.verdict, c.result),
+                (false, ResultOf::Control(cp::Verdict::Queued))
+                    | (
+                        true,
+                        ResultOf::Control(cp::Verdict::Accepted | cp::Verdict::Refused)
+                    )
+            );
         if self.uncertain || entry.receipt || c.serial.is_some() || !known {
             self.uncertain = true;
             return Err(Error::Aborted);
         }
         entry.receipt = true;
+        Ok(())
+    }
+
+    /// The client of this line has ended. Each of these commands was written,
+    /// only its answer is missing, and a late one belongs to nobody. A write
+    /// which is itself in doubt has stopped `io`, and nothing is settled.
+    pub(crate) fn abandon(&mut self, io: &mut Transport) -> Result<()> {
+        io.ready()?;
+        while let Some(claim) = self.held.first().map(|e| e.marker) {
+            io.settle_marker(claim.attempt, Some(claim.file))?;
+            self.held.remove(0);
+        }
+        self.uncertain = false;
         Ok(())
     }
 
@@ -78,16 +95,23 @@ impl Claims {
         worker: u64,
         serial: u64,
         intent: &mut cp::Intent,
-        expires: u64,
-        confirm: impl FnOnce(&Transport) -> Result<()>,
+        confirm: impl FnOnce(&Transport) -> Result<u64>,
     ) -> Result<(Delivery, u32)> {
         let owner = intent.binding;
-        let before = io.boundary(owner, true, 0)?;
-        if before == u32::MAX {
-            return Err(Error::Stale);
-        }
-        self.issue(io, worker, serial, intent, |io, marker, intent| {
-            confirm(io)?;
+        let mut before = 0;
+        self.issue(io, worker, serial, intent, |io, attempt, intent| {
+            // The time of the command begins with this check, never with the
+            // record in front of it.
+            let expires = confirm(io)?;
+            // Until the durable claim and the authority check complete,
+            // no command could have been sent. Reports from that interval
+            // must precede this step, never invalidate or acknowledge it.
+            // The wire still requires an unchanged cut across its own
+            // independent line verification immediately before entry.
+            before = io.boundary(owner, true, 0)?;
+            if before == u32::MAX {
+                return Err(Error::Stale);
+            }
             if intent.command == cp::Command::Timestamp {
                 let ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -98,12 +122,34 @@ impl Claims {
                     .map_err(|_| Error::Stale)?;
             }
             match &mut io.endpoint {
-                Endpoint::Device(wire) => wire.submit_cp(marker.attempt, intent, before, expires),
+                Endpoint::Device(wire) => wire.submit_cp(attempt, intent, before, expires),
                 #[cfg(test)]
                 Endpoint::JournalOnly(_) => Err(Error::Unsupported),
             }
         })
         .map(|sent| (sent, before))
+    }
+
+    fn record(&mut self, io: &mut Transport, attempt: Attempt) -> Result<Exclusive> {
+        let file = io.mark(attempt)?;
+        let marker = file.metadata().map(|m| Exclusive {
+            attempt,
+            file: identity(&m),
+        });
+        match marker {
+            Ok(marker)
+                if io
+                    .check_marker(attempt)
+                    .is_ok_and(|m| identity(&m) == marker.file) =>
+            {
+                Ok(marker)
+            }
+            _ => {
+                self.uncertain = true;
+                io.unknown();
+                Err(Error::Aborted)
+            }
+        }
     }
 
     fn issue(
@@ -112,7 +158,7 @@ impl Claims {
         worker: u64,
         serial: u64,
         intent: &mut cp::Intent,
-        write: impl FnOnce(&mut Transport, Exclusive, &mut cp::Intent) -> Result<Delivery>,
+        write: impl FnOnce(&mut Transport, Attempt, &mut cp::Intent) -> Result<Delivery>,
     ) -> Result<Delivery> {
         let owner = intent.binding;
         let key = Key {
@@ -134,36 +180,37 @@ impl Claims {
         }) {
             return Err(Error::Stale);
         }
-        let (attempt, file) =
-            io.reserve_marker(owner, serial, 0, crate::transport::OpKind::ImsCp)?;
-        let metadata = file.metadata().map_err(|e| {
-            io.unknown();
-            self.uncertain = true;
-            bad(e)
-        })?;
-        let marker = Exclusive {
-            attempt,
-            file: identity(&metadata),
+        let attempt = io.number(owner, serial, 0, crate::transport::OpKind::ImsCp)?;
+        // Nothing of the disk stands in front of the end of a channel. A stop
+        // whose record is lost does no harm. One which comes late does.
+        let before = if intent.closes {
+            None
+        } else {
+            Some(self.record(io, attempt)?)
         };
         let operation = Operation::Cp { key, step };
         let verdict = matches!(intent.wait, cp::Wait::Verdict { .. });
-        if !io
-            .check_marker(attempt)
-            .is_ok_and(|m| identity(&m) == marker.file)
-        {
-            self.uncertain = true;
-            io.unknown();
-            return Err(Error::Aborted);
-        }
-        let sent = match write(io, marker, intent) {
+        let receive = intent.awaits_first_rtp();
+        let sent = match write(io, attempt, intent) {
             Err(e) => {
                 // Err is permitted only while a write is provably unentered.
-                io.settle_marker(attempt, Some(marker.file))?;
+                if let Some(marker) = before {
+                    io.settle_marker(attempt, Some(marker.file))?;
+                }
                 return Err(e);
             }
             Ok(outcome) => outcome,
         };
+        let marker = match before.map_or_else(|| self.record(io, attempt), Ok) {
+            Ok(marker) => marker,
+            Err(_) => {
+                self.uncertain = true;
+                io.unknown();
+                return Ok(Delivery::Unknown);
+            }
+        };
         self.held.push(Entry {
+            receive,
             worker,
             operation,
             verdict,

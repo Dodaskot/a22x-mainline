@@ -24,7 +24,53 @@ fn interrupt(state: &mut State, owner: Binding, stopping_empty: bool) -> Result<
     state.interrupt(owner)
 }
 
+#[cfg(all(feature = "service", not(feature = "guest")))]
+fn local_ringback(
+    state: &State,
+    owner: Binding,
+    calls: a22x_audio_core::Calls<'_>,
+) -> Option<Session> {
+    use a22x_audio_core::{Bearer, Phase};
+    let [call] = calls.list else { return None };
+    let voice = state.session(Helper::Voice)?;
+    (owner.generation != 0
+        && voice.start.binding() == owner
+        && call.bearer == Bearer::Ims
+        && call.phase == Phase::RingingOut
+        && !call.closing
+        && calls.volte_path == Some(call.id)
+        && !calls.cs_action
+        && !calls.cs_closing
+        && calls.multi_pending.is_none()
+        && !calls.multi_closing
+        && !calls.multi_draining
+        && state.local_audio_ready()
+        && state.control().is_none()
+        && !state.tone_on())
+    .then_some(voice)
+}
+
 impl Controller {
+    /// The last committed roster is bound to the focus and the exact child.
+    /// No core interrupt here: that could schedule CP or control-file work.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn finish_aborted_ringback(
+        &mut self,
+        mut permitted: impl FnMut(Binding) -> bool,
+    ) -> Option<bool> {
+        let owner = self.owner()?;
+        if !self.selected() || !self.local() || self.last.owner != Some(owner) {
+            return None;
+        }
+        let voice = local_ringback(self.get()?, owner, self.last.calls())?;
+        self.closing = true;
+        Some(
+            self.io
+                .finish_local_ringback(voice, || permitted(owner))
+                .is_ok(),
+        )
+    }
+
     pub(super) fn retire(&mut self, t: &mut Transport, owner: Binding) -> Result<()> {
         if self.retiring {
             return Ok(());

@@ -124,6 +124,14 @@ impl Manager<'_> {
         let Some(expected @ (owner, id, event)) = receipt(change) else {
             return Ok(local_event(&self.backend, current, change));
         };
+        if self.backend.is_status_report(id) {
+            // Made by this owner from a matched report: no spool receipt.
+            let listed = paths.contains(&child(id, State::Sms(SmsState::Received)));
+            return Ok(match event {
+                Event::Added => current == Some(owner) && listed,
+                Event::Deleted => !listed,
+            });
+        }
         let Some(rx) = &mut self.work.incoming else {
             return Ok(!cfg!(feature = "service") && self.policy.is_none());
         };

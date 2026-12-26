@@ -160,6 +160,12 @@ impl Completion {
 #[derive(Clone, Copy)]
 pub enum Recheck<'a> {
     Begin(Cut),
+    /// The file owner holds two bracketed SIM2 inspections, both before
+    /// dispatch. The ordinary Begin check above still needs exact equality.
+    FreshBegin {
+        previous: Cut,
+        current: Cut,
+    },
     /// Keep both bodies in the adapter until this synchronous comparison.
     Submit {
         profile: Profile,
@@ -216,6 +222,7 @@ struct Reading {
 struct ObservedRegistration {
     via: Registration,
     apn_current: bool,
+    nr_data_current: bool,
 }
 
 /// One secondary line per MM owner. Neither card removal nor a new line can
@@ -243,6 +250,7 @@ pub struct State {
     work: Work,
     gate: Gate,
     diagnosis: Option<Diagnosis>,
+    legacy_wait: Option<crate::LegacyWait>,
     /// HOME requests tried for this card.
     begins: u8,
     /// Unstable or incomplete local samples for this card.
@@ -291,6 +299,7 @@ impl State {
             work: Work::Idle,
             gate: Gate::Card,
             diagnosis: None,
+            legacy_wait: None,
             unsent: None,
             begins: 0,
             misses: 0,
@@ -311,6 +320,11 @@ impl State {
     pub fn gate(&self) -> Gate {
         self.gate
     }
+    /// Detail of this observation only. No observation or registration
+    /// interval is started by reading a reason.
+    pub fn legacy_wait(&self) -> Option<crate::LegacyWait> {
+        self.legacy_wait
+    }
     pub fn registration(&self) -> Registration {
         self.observed.as_ref().map_or(Registration::Wait, |r| r.via)
     }
@@ -319,6 +333,12 @@ impl State {
     /// fresh policy comparison still belong to the caller.
     pub fn apn_current(&self) -> bool {
         self.observed.as_ref().is_some_and(|r| r.apn_current)
+    }
+
+    /// Reuse only the data selection for this exact, continuously observed
+    /// PS NR report. This grants no profile work or registration prerequisite.
+    pub fn nr_data_current(&self, current: Observation) -> bool {
+        self.last == Some(current) && self.observed.as_ref().is_some_and(|r| r.nr_data_current)
     }
 
     pub fn line_generation(&self) -> Option<u32> {
@@ -578,6 +598,7 @@ impl State {
         self.last = None;
         self.observed = None;
         self.diagnosis = None;
+        self.legacy_wait = None;
     }
 
     pub fn interrupt(&mut self, binding: Binding) -> Result<Update, Error> {
@@ -601,6 +622,7 @@ impl State {
 
     fn registered(&mut self, snapshot: Snapshot) -> Result<Registration, Error> {
         self.diagnosis = None;
+        self.legacy_wait = None;
         self.observed = None;
         // A failed observation invalidates the live witness. The observer
         // still retains its high-water mark to reject older reports.
@@ -620,6 +642,7 @@ impl State {
             self.observed = Some(ObservedRegistration {
                 via,
                 apn_current: snapshot.confirms_apn(self.clock, via),
+                nr_data_current: snapshot.confirms_nr_data(self.clock),
             });
         } else {
             self.observer.interrupt();
@@ -646,8 +669,11 @@ impl State {
         } else if let Some(seen) = &mut self.observed {
             // A recheck can withdraw a selection, never restore it.
             seen.apn_current &= s.confirms_apn(self.clock, via);
+            seen.nr_data_current &= s.confirms_nr_data(self.clock);
         }
         self.diagnosis = (gate != Gate::Open).then(|| s.why(key, self.clock, via, legacy));
+        self.legacy_wait =
+            (gate == Gate::Legacy).then(|| s.evidence.legacy.detail(s.current.sample(), via));
         gate
     }
 
@@ -710,6 +736,18 @@ impl State {
                     && cut.matches(snapshot.current)
                     && now.boottime_ns < ticket.issued_ns.saturating_add(HOME_TIMEOUT_NS)
             }
+            (Effect::Begin, Recheck::FreshBegin { previous, current }) => {
+                let allowed = self.checked_gate(snapshot, false) == Gate::Open
+                    && self.origin == Some(previous)
+                    && previous.same_secondary_start(current)
+                    && current.matches(snapshot.current)
+                    && now.boottime_ns < ticket.issued_ns.saturating_add(HOME_TIMEOUT_NS);
+                if allowed {
+                    // The response must follow the actual packet boundary.
+                    self.origin = Some(current);
+                }
+                allowed
+            }
             (
                 Effect::Submit(expected),
                 Recheck::Submit {
@@ -737,6 +775,7 @@ impl State {
         // sample can confirm the selection under the changed policy.
         if let Some(seen) = &mut self.observed {
             seen.apn_current = false;
+            seen.nr_data_current = false;
         }
         let mut out = Update::default();
         if let Some(ticket) = self.pending.filter(|t| t.effect.policy()) {
@@ -774,6 +813,21 @@ impl State {
             } else {
                 self.hold(&mut out);
             }
+        }
+        Ok(out)
+    }
+
+    /// The answer to the HOME request cannot be used any more. The request
+    /// only reads the card, so nothing it may have done is in doubt. Look
+    /// again after a pause; the next request needs a finished receipt.
+    pub fn give_up(&mut self, ticket: Ticket) -> Result<Update, Error> {
+        if self.uncertain != Some(ticket) || ticket.effect != Effect::Begin {
+            return Err(Error::Stale);
+        }
+        self.uncertain = None;
+        let mut out = Update::default();
+        if self.card == Some(ticket.card) && self.generation == ticket.binding.generation {
+            self.postpone(&mut out);
         }
         Ok(out)
     }
@@ -1013,6 +1067,12 @@ impl State {
                 } else {
                     self.hold(out);
                 }
+            }
+            // The answer is kept, only the registration moved meanwhile. The
+            // next inspection reads the pair back, or asks again without it.
+            Effect::ClaimPair(_) => {
+                self.candidate = None;
+                self.postpone(out);
             }
             Effect::ClaimAttach if self.attach_current(s, true) => {
                 if let Some(profile) = self.profile.take() {

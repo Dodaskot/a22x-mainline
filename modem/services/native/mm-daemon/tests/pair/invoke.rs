@@ -1,6 +1,14 @@
 //! Exercise only the private MM with synthetic inputs. The paired owner's
 //! image is checked as data, and its name is held by this private client.
 use super::*;
+#[path = "incoming_policy.rs"]
+mod incoming_policy;
+#[path = "isolated.rs"]
+mod isolated;
+#[path = "mailbox.rs"]
+mod mailbox;
+#[path = "voicemail.rs"]
+mod voicemail;
 use dbus::arg::{PropMap, RefArg};
 
 type PathArg = Object<'static>;

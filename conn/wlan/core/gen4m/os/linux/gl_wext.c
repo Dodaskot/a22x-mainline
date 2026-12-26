@@ -4639,6 +4639,13 @@ wext_indicate_wext_event(IN struct GLUE_INFO *prGlueInfo,
 		goto skip_indicate_event;
 	}
 
+	/* The start of the adapter reports "disconnected" before the interfaces
+	 * are registered. The event is a link message, and without a name and
+	 * an ifindex (0) it is invalid: systemd-resolved aborts on it.
+	 */
+	if (!prDevHandler || prDevHandler->reg_state != NETREG_REGISTERED)
+		goto skip_indicate_event;
+
 	/* Send event to user space */
 	wireless_send_event(prDevHandler, u4Cmd, &wrqu,
 			    pucExtraInfo);

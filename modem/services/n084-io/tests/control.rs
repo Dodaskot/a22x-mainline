@@ -16,7 +16,7 @@ fn pin(first: &[u8], second: &[u8]) -> [u8; 19] {
 fn every_request_has_one_exact_spelling_per_sim() {
     let code = pin(b"0000", b"");
     let puk = pin(b"11111111", b"0000");
-    let cases: [(Control<'_>, &[u8]); 11] = [
+    let cases: [(Control<'_>, &[u8]); 13] = [
         (
             Control::Pin(&code),
             b"raw 05010303040030303030000000000000000000000000",
@@ -40,6 +40,8 @@ fn every_request_has_one_exact_spelling_per_sim() {
             Control::Networks(Slot::Two, Networks::Upto5g),
             b"raw1 080a034b",
         ),
+        (Control::ReadNetworks(Slot::One), b"raw 080a02"),
+        (Control::ReadNetworks(Slot::Two), b"raw1 080a02"),
         (Control::SecondService(Service::Messages), b"raw1 040703"),
         (Control::SecondService(Service::Calls), b"raw1 02180300"),
         (Control::SecondIdentity, b"raw1 0a0202"),

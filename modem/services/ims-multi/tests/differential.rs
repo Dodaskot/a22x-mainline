@@ -34,7 +34,7 @@ fn run(slot: Slot) {
     let mut io = Fake::new();
     let mut state = State::new(owner, config(), 0).unwrap();
     // The legacy Python reference has no in-dialog probe (RFC 5057, 19.12.2026).
-    state.probe_interval(0);
+    state.legacy_rules();
     let mut cases = 0;
     let mut steps = 0;
     let mut events = 0;
@@ -47,7 +47,7 @@ fn run(slot: Slot) {
                 let serial = fields.next().unwrap().parse().unwrap();
                 io = Fake::new();
                 state = State::new(owner, config(), serial).unwrap();
-                state.probe_interval(0);
+                state.legacy_rules();
                 cases += 1;
             }
             "DO" => {

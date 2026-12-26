@@ -1,5 +1,78 @@
 use super::*;
 
+/// One confirmed settings change withdrew an active peer. Keep only the
+/// time already spent draining that peer, never its connection parameters.
+#[derive(Clone, Copy)]
+pub(super) struct Release {
+    from: Binding,
+    to: Binding,
+    lane: net::Lane,
+    withdrawn: u64,
+    issued: Option<Operation>,
+}
+
+impl Release {
+    fn current(self, service: &Service, f: Files) -> bool {
+        let Some(lane) = f.lane else { return false };
+        service.now.saturating_sub(self.withdrawn) < bearer::SETTLE_NS
+            && service.cards[self.from.slot as usize] == Some(self.from)
+            && service.cards[self.to.slot as usize] == Some(self.to)
+            && service.call.is_none()
+            && service.held == [false; 2]
+            && service.wwan != Some(false)
+            && !service.choice_unsettled()
+            && service.uncertain().is_none()
+            && f.selected == Some(self.to.slot)
+            && f.explicit == f.selected
+            && f.radio_on
+            && f.mobile_enabled
+            && f.status.faults == [Some(0); 4]
+            && lane.fail == 0
+            && if self.issued.is_none() {
+                lane == self.lane
+            } else if lane.slot == self.from.slot {
+                // The module can still be between accepting the command
+                // and handing the shared interface to the new SIM.
+                lane.switches == self.lane.switches
+                    && lane.phase == self.lane.phase
+                    && lane.step <= 4
+                    && lane.want == if self.to.slot == Slot::Two { 1 } else { 2 }
+            } else {
+                lane.slot == self.to.slot
+                    && lane.want == 0
+                    && lane.step == 0
+                    && lane.phase <= 5
+                    && self.lane.switches.checked_add(1) == Some(lane.switches)
+            }
+    }
+}
+
+impl Snapshot {
+    // A pure change of the unused primary line while data is on SIM2.
+    // Compare every other field, including the PDN witnesses and both
+    // card generations. Keep no copy of either line after this check.
+    pub(super) fn primary_lost(&self, after: &Self) -> bool {
+        let (Some(primary), Some(gap)) = (&self.lines[0], &after.lines[0]) else {
+            return false;
+        };
+        if self.lines[1] != after.lines[1]
+            || !self.files.same_link(Slot::Two, after.files)
+            || primary.state != 8
+            || primary.rat != net::PacketRat::Lte
+            || !primary
+                .registration
+                .is_some_and(|r| matches!((r.packet, r.advertised), (2, 1) | (6, 5)))
+        {
+            return false;
+        }
+        let mut missing = primary.clone();
+        missing.state = 6;
+        missing.rat = net::PacketRat::Unconfirmed;
+        missing.registration = None;
+        missing == *gap
+    }
+}
+
 fn secondary_ready(view: net::View) -> bool {
     view.selected == Some(Slot::Two)
         && !view.blocked
@@ -76,6 +149,9 @@ impl Service {
             return Err(Error::Stale);
         }
         self.clock(now_ns)?;
+        if self.release.is_some_and(|r| !r.current(self, f)) {
+            self.release = None;
+        }
         // The retained activation can outlive the link child's receipt.
         // Revoke on the first intervening cut proving a different PDN,
         // even if its alias and addresses have since been reused.
@@ -104,6 +180,7 @@ impl Service {
                 || old.files.status.faults != f.status.faults
                 || old.files.status.pdn != f.status.pdn;
             if stale_target {
+                self.note_target_change(&snapshot);
                 self.revoke_target(out)?;
             }
             if self.selected() != f.selected {
@@ -112,12 +189,25 @@ impl Service {
         } else {
             out.changed = true;
         }
-        self.settings
-            .get_or_insert_with(|| net::Settings::new(f.setting()));
+        self.settings.get_or_insert_with(|| {
+            if self.monitor.active {
+                net::Settings::watched(f.setting())
+            } else {
+                net::Settings::new(f.setting())
+            }
+        });
         // A bad observation during a different in-flight action still
         // breaks the continuous SIM2 registration dwell.
         let view = snapshot.view(Slot::Two, self.wwan != Some(false));
-        self.dwell_broken |= !secondary_ready(view);
+        // Observe every cut, including those for which flight temporarily
+        // prevents lane(). A transition back cannot reuse either old clock.
+        self.dwell_broken |= !secondary_ready(view)
+            || self.current.as_ref().is_some_and(|old| {
+                old.view(Slot::Two, self.wwan != Some(false))
+                    .secondary
+                    .map(net::Secondary::packet)
+                    != view.secondary.map(net::Secondary::packet)
+            });
         let mut usable = false;
         let mut present = false;
         if let Some(line) = &snapshot.lines[0] {
@@ -206,6 +296,42 @@ impl Service {
         Ok(out)
     }
 
+    /// Explain an idle result of confirm() for SIM2 using only the already
+    /// sampled state. This cannot start, reset or extend either dwell.
+    pub fn secondary_lane_wait(&self) -> &'static str {
+        if self.checking_wwan() {
+            return "WWAN check";
+        }
+        let Some(current) = &self.current else {
+            return "no current sample";
+        };
+        let view = current.view(Slot::Two, self.wwan != Some(false));
+        let Some(card) = view.secondary else {
+            return "secondary absent";
+        };
+        match () {
+            _ if self.flight.is_some() => "operation in progress",
+            _ if self.uncertain().is_some() => "uncertain",
+            _ if self.wwan == Some(false) => "WWAN disabled",
+            _ if view.blocked => "choice or radio",
+            _ if !view.present || !card.ready => "secondary not ready",
+            _ if !matches!(card.packet_state, 2 | 6) => "packet registration",
+            _ if card.rat == net::PacketRat::Unconfirmed => "packet registration",
+            _ if !card.eligible() => "profile or generation",
+            _ if !secondary_ready(view) => "lane changed",
+            _ if self.dwell_broken || self.secondary_since_ms.is_none() => "dwell interrupted",
+            _ if self.secondary_since_ms.is_some_and(|(packet, at)| {
+                packet != card.packet()
+                    || current.files.monotonic_ms.saturating_sub(at) < card.dwell_ms()
+            }) =>
+            {
+                "packet dwell"
+            }
+            _ if self.network.deadline_ns().is_some_and(|d| d > self.now) => "lane timer",
+            _ => "lane policy",
+        }
+    }
+
     /// Independent, immediately preceding read for a possible lane switch.
     /// The caller retains the profile and passes it to the file adapter only
     /// after validating its binding again. No APN is cached by this service.
@@ -225,10 +351,20 @@ impl Service {
             .as_ref()
             .ok_or(Error::WrongState)?
             .view(binding.slot, self.wwan != Some(false));
+        let next = second.view(binding.slot, self.wwan != Some(false));
+        // A valid new packet registration starts both clocks now. Discard
+        // the earlier confirmation and its borrowed profile on this cut.
+        let restart = binding.slot == Slot::Two
+            && first.lane.is_some_and(|lane| lane.slot != binding.slot)
+            && first.lane == next.lane
+            && secondary_ready(first)
+            && secondary_ready(next)
+            && first.secondary.map(net::Secondary::packet)
+                != next.secondary.map(net::Secondary::packet);
         let mut out = Update::default();
         self.set_current(now_ns, second, &mut out)?;
         self.project(&mut out)?;
-        if self.selected() == Some(binding.slot) {
+        if self.selected() == Some(binding.slot) && !restart {
             self.lane(Some(first), apn, &mut out)?;
         } else {
             self.lane(None, None, &mut out)?;
@@ -247,6 +383,46 @@ impl Service {
             self.reconnect = Some(binding);
         }
         Ok(())
+    }
+
+    /// The chosen SIM has its session and its profile is on, but the device
+    /// still carries the latch of our own earlier refusal. Nobody else ends
+    /// it: not the choice, not data off and on, not the flight mode. The
+    /// ordinary reconnect then brings the data up, with all its checks.
+    fn lift_refusal(&mut self, binding: Binding) -> Result<(), Error> {
+        let slot = binding.slot;
+        // At home only: a profile may allow nothing else, and abroad it would
+        // be refused again and again.
+        let home = (self.current.as_ref())
+            .and_then(|s| s.lines[slot as usize].as_ref())
+            .is_some_and(|line| !line.roaming());
+        if !(self.refused[slot as usize] || self.late[slot as usize] && home)
+            || self.reconnect.is_some()
+            || self.now < self.refused_next
+            || self.call.is_some()
+            || self.held != [false; 2]
+            || self.old_peer.is_some()
+            || self.wwan == Some(false)
+            || self.bearer.connected(slot)
+            || self.choice_unsettled()
+            || self
+                .settings
+                .as_ref()
+                .is_none_or(|s| s.enabled()[slot as usize] != Some(true))
+        {
+            return Ok(());
+        }
+        let f = self.current.as_ref().ok_or(Error::WrongState)?.files;
+        if f.explicit != Some(slot)
+            || net::data_owner(f.lane, f.selected) != Some(slot)
+            || !f.mobile_enabled
+            || !f.radio_on
+            || self.sample(binding)?.session.is_none()
+        {
+            return Ok(());
+        }
+        self.refused_next = self.now.saturating_add(REFUSED_PAUSE_NS);
+        self.schedule(slot, 0)
     }
 
     fn lane(
@@ -278,6 +454,7 @@ impl Service {
                 return Ok(());
             }
         }
+        self.lift_refusal(binding)?;
         let serial = self.serial()?;
         let current = self.current.as_ref().ok_or(Error::WrongState)?;
         let slot = binding.slot;
@@ -296,9 +473,9 @@ impl Service {
             let now = current.files.monotonic_ms;
             let card = view.secondary.ok_or(Error::WrongState)?;
             let since = match self.secondary_since_ms {
-                Some((lte, since)) if lte == card.lte => since,
+                Some((packet, since)) if packet == card.packet() => since,
                 _ => {
-                    self.secondary_since_ms = Some((card.lte, now));
+                    self.secondary_since_ms = Some((card.packet(), now));
                     now
                 }
             };
@@ -318,9 +495,19 @@ impl Service {
             session: self.sample(binding)?.session.is_some(),
             connected,
             preparing,
-            nm_busy: self.call.is_some() || self.old_peer.is_some(),
+            // A Connect of this SIM held by MM is an activation already
+            // under way: asking NM again would cancel it.
+            nm_busy: self.call.is_some() || self.old_peer.is_some() || self.held[slot as usize],
         };
-        match self.network.prepare(binding, serial, self.now, request)? {
+        let previous = (current.files.explicit == Some(slot)
+            && self.held == [false; 2]
+            && self.bearer.can_inspect_target(binding))
+        .then_some(self.cards[peer(slot) as usize])
+        .flatten();
+        match self
+            .network
+            .prepare_with_inspection(binding, serial, self.now, request, previous)?
+        {
             net::Intent::Idle => {
                 if connected[slot as usize]
                     || self
@@ -338,6 +525,19 @@ impl Service {
                 });
             }
             net::Intent::Switch { op, from, .. } => {
+                self.release = self
+                    .release
+                    .take()
+                    .filter(|r| {
+                        r.issued.is_none()
+                            && r.lane == from
+                            && r.to == op.binding
+                            && r.current(self, current.files)
+                    })
+                    .map(|mut r| {
+                        r.issued = Some(op);
+                        r
+                    });
                 self.reconnect = None;
                 self.issue(
                     op,
@@ -385,11 +585,24 @@ impl Service {
                 outcome,
             },
         )?;
+        let release = self.release.take().filter(|r| {
+            r.issued == Some(op)
+                && self
+                    .current
+                    .as_ref()
+                    .is_some_and(|s| r.current(self, s.files))
+        });
         if let Some(slot) = update.switched_from {
             if let Some(old) = self.cards[slot as usize] {
-                let update = self
-                    .bearer
-                    .observe(old, self.now, bearer::Event::Switched)?;
+                let update = match release.filter(|r| r.from == old && r.to == op.binding) {
+                    Some(r) => {
+                        self.bearer
+                            .switched_after_withdrawal(old, r.to, r.withdrawn, self.now)?
+                    }
+                    None => self
+                        .bearer
+                        .observe(old, self.now, bearer::Event::Switched)?,
+                };
                 self.absorb(update, out)?;
             }
             out.resample = true;
@@ -420,17 +633,34 @@ impl Service {
             .ok_or(Error::Stale)?;
         if matches!(flight.stage, Stage::Setup(_))
             && outcome != Outcome::Rejected
-            && self
-                .call
-                .as_ref()
-                .is_none_or(|c| c.op != op || c.setup != SetupPhase::External)
+            && self.call.as_ref().is_none_or(|c| {
+                c.op != op || !matches!(c.setup, SetupPhase::External | SetupPhase::Retiring)
+            })
         {
             return Err(Error::Stale);
         }
         let mut out = Update::default();
         self.set_current(now_ns, snapshot, &mut out)?;
+        if matches!(flight.stage, Stage::Setup(_)) {
+            if let Some(call) = self
+                .call
+                .as_mut()
+                .filter(|c| c.op == op && c.timing.setup.is_some())
+            {
+                call.timing.done = Some(self.now);
+            }
+        }
         self.flight = None;
+        let mut detached = None;
         match flight.stage {
+            Stage::Setup(_)
+                if self.retiring_setup() == Some(op) && outcome == Outcome::Confirmed =>
+            {
+                // A final child can already have completed when the profile
+                // changes. Record the known outcome, but refuse this Connect.
+                self.call.as_mut().ok_or(Error::Stale)?.setup = SetupPhase::Confirmed;
+                self.cancel_call(&mut out)?;
+            }
             Stage::Setup(Some(_))
                 if outcome == Outcome::Confirmed && self.now < flight.deadline =>
             {
@@ -447,7 +677,11 @@ impl Service {
             Stage::Switch => self.observe_network(op, outcome, &mut out)?,
             Stage::Store(target) => {
                 let effective = if outcome == Outcome::Confirmed
-                    && self.current.as_ref().and_then(|s| s.files.explicit) != Some(target)
+                    && self
+                        .current
+                        .as_ref()
+                        .and_then(|s| s.files.setting().explicit())
+                        != Some(target)
                 {
                     Outcome::Unknown
                 } else {
@@ -457,6 +691,37 @@ impl Service {
                     .as_mut()
                     .ok_or(Error::Stale)?
                     .stored(op, effective)?;
+                // The old bearer is withdrawn by project() below. The Store
+                // receipt is not a lane sample. Ask for the first fresh cut
+                // now, keeping both dwell clocks and the independent confirm.
+                let moved = effective == Outcome::Confirmed
+                    && target != op.binding.slot
+                    && self.cards[target as usize].is_some()
+                    && self.wwan != Some(false)
+                    && self.current.as_ref().is_some_and(|s| {
+                        let f = s.files;
+                        f.radio_on
+                            && f.mobile_enabled
+                            && f.lane.is_some_and(|l| l.fail == 0)
+                            && net::data_owner(f.lane, Some(op.binding.slot))
+                                == Some(op.binding.slot)
+                    });
+                out.resample |= moved;
+                self.release = None;
+                if moved && self.bearer.connected(op.binding.slot) {
+                    if let (Some(to), Some(lane)) = (
+                        self.cards[target as usize],
+                        self.current.as_ref().and_then(|s| s.files.lane),
+                    ) {
+                        detached = Some(Release {
+                            from: op.binding,
+                            to,
+                            lane,
+                            withdrawn: self.now,
+                            issued: None,
+                        });
+                    }
+                }
             }
             _ => unreachable!(),
         }
@@ -465,6 +730,60 @@ impl Service {
             self.cancel_reconnect();
         }
         self.project(&mut out)?;
+        if let Some(r) = detached {
+            if !self.bearer.connected(r.from.slot)
+                && self
+                    .current
+                    .as_ref()
+                    .is_some_and(|s| r.current(self, s.files))
+            {
+                self.release = Some(r);
+            }
+        }
         Ok(out)
+    }
+}
+
+#[test]
+fn two_transitions_between_lane_turns_cannot_reuse_an_old_dwell() {
+    use net::PacketRat::{Lte, Standalone};
+    let one = Binding {
+        slot: Slot::One,
+        generation: 3,
+    };
+    let two = Binding {
+        slot: Slot::Two,
+        generation: 5,
+    };
+    let sample = |at, rat| {
+        let mut cut = super::internet_tests::snapshot(one, at);
+        cut.files.explicit = Some(Slot::Two);
+        cut.files.selected = Some(Slot::Two);
+        cut.files.owner = None;
+        cut.lines[1].as_mut().unwrap().rat = rat;
+        cut
+    };
+    for (a, b) in [(Lte, Standalone), (Standalone, Lte)] {
+        let mut service = Service::default();
+        for binding in [one, two] {
+            let _ = service.bind(binding).unwrap();
+        }
+        let _ = service.observe(one, SEC, sample(SEC, a)).unwrap();
+        // Another operation can prevent lane() while set_current() still
+        // samples two switches. The old timer must remain invalidated.
+        for (now, rat) in [(SEC * 2, b), (SEC * 3, a)] {
+            service
+                .set_current(now, sample(now, rat), &mut Update::default())
+                .unwrap();
+        }
+        let _ = service.observe(one, 4 * SEC, sample(4 * SEC, a)).unwrap();
+        let due = 4 * SEC + SEC / 2;
+        for now in [due - 1, due] {
+            let apn = net::Apn::new(6, "example", "", "").unwrap();
+            let update = service
+                .confirm(two, now, sample(now, a), Some(apn))
+                .unwrap();
+            assert_eq!(update.effects.len(), usize::from(now == due));
+        }
     }
 }

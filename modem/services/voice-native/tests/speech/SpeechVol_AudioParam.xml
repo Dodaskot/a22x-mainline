@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<AudioParam>
+ <ParamTree>
+  <Param path="RCV" param_id="0"/>
+  <Param path="HS" param_id="2"/>
+  <Param path="SPK" param_id="1"/>
+  <Param path="WB,SPK,GSM" param_id="3"/>
+ </ParamTree>
+ <ParamUnitPool>
+  <ParamUnit param_id="0">
+   <Param name="dl_gain" value="9,8,7,6,5,4,3,2"/>
+   <Param name="ul_gain" value="1"/>
+  </ParamUnit>
+  <ParamUnit param_id="1">
+   <Param name="dl_gain" value="9,8,7,6,5,4,3,2"/>
+   <Param name="ul_gain" value="4"/>
+  </ParamUnit>
+  <ParamUnit param_id="2">
+   <Param name="dl_gain" value="9,8,7,6,5,4,3,2"/>
+   <Param name="ul_gain" value="7"/>
+  </ParamUnit>
+  <ParamUnit param_id="3">
+   <Param name="dl_gain" value="10,9,8,7,6,5,4,3"/>
+   <Param name="ul_gain" value="5"/>
+  </ParamUnit>
+ </ParamUnitPool>
+</AudioParam>

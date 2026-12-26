@@ -214,6 +214,12 @@ impl Gate {
         }
     }
 
+    /// The line whose registration serves or served a dialogue.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(super) fn line(&self) -> Option<a22x_telephony::subscription::Slot> {
+        self.latest.map(|(link, _)| link.owner.slot)
+    }
+
     #[cfg(not(feature = "guest"))]
     pub(super) fn profile_idle(&self, controller: &ims_adapter::Controller) -> bool {
         if self.ready.is_some() || self.cleanup.is_some() {
@@ -231,6 +237,40 @@ impl Gate {
         }
         self.sample
             .is_some_and(|s| !s.stopping && !s.pending_end && !s.switching)
+    }
+
+    /// An incomplete external sample withdraws permission immediately.
+    /// Its absence alone is not a USSI request. Only an unexpired inert
+    /// mode wait may bridge the next observation of the same registration.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(super) fn mode_sample_gap(
+        &self,
+        controller: &ims_adapter::Controller,
+        b: &Backend,
+    ) -> bool {
+        let Some((link, _)) = self.latest else {
+            return false;
+        };
+        let state = controller.readiness(link.owner);
+        state.worker
+            && state.registered
+            && link.current(b).is_ok()
+            && self.gap_for(Link::live(controller, link.owner).ok())
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    fn gap_for(&self, live: Option<Link>) -> bool {
+        let Some((link, _)) = self.latest else {
+            return false;
+        };
+        self.sample.is_none()
+            && self.ready.is_none()
+            && self.cancelled.is_none()
+            && self.cleanup.is_none()
+            && live == Some(link)
+            && !self.is_retired(link)
+            && self.link.is_none_or(|bound| bound == link)
+            && self.accepted.is_none_or(|(bound, _)| bound == link)
     }
 
     #[cfg(any(test, all(feature = "service", not(feature = "guest"))))]

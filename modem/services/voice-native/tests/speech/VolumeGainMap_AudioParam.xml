@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<AudioParam>
+ <ParamTree>
+  <Param path="SPK_LO" param_id="0"/>
+ </ParamTree>
+ <ParamUnitPool>
+  <ParamUnit param_id="0">
+   <Param name="dl_analog_gain" value="-2,-2,-2,-2,-2,-2"/>
+   <Param name="dl_digital_gain" value="0,-1,-2,-3,-4,-5"/>
+  </ParamUnit>
+ </ParamUnitPool>
+</AudioParam>

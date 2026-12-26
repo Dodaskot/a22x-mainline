@@ -2,7 +2,7 @@
 //! Synthetic fixtures only. No system root, kernel images, real mounts,
 //! programs, device nodes or production release digests are needed.
 use super::*;
-use crate::index::{BASE, DIR, MEMBERS};
+use crate::index::{BASE, COLD, DIR, MEMBERS, OWNER, POWER, Set};
 use a22x_platform_native::RELEASE;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -22,9 +22,9 @@ fn synthetic_elf() -> Vec<u8> {
     bytes
 }
 
-fn data() -> BTreeMap<String, Vec<u8>> {
+fn data(set: Set) -> BTreeMap<String, Vec<u8>> {
     let mut bytes = BTreeMap::new();
-    for e in entries() {
+    for e in entries(set) {
         let raw = match e.kind {
             Kind::Member(name) => format!("fixture-{name}").into_bytes(),
             Kind::Launcher | Kind::BoundLauncher | Kind::Selector => synthetic_elf(),
@@ -76,10 +76,14 @@ struct Tree {
 
 impl Tree {
     fn new() -> Self {
+        Self::of(Set::Five)
+    }
+
+    fn of(set: Set) -> Self {
         let root = scratch();
         let m = root.metadata().unwrap();
-        let bytes = data();
-        for e in entries() {
+        let bytes = data(set);
+        for e in entries(set) {
             write(root.join(&e.path), &bytes[&e.path], e.mode());
         }
         chmod(root.join(DIR), 0o700);
@@ -137,11 +141,44 @@ impl FileSource for Tree {
 
 #[test]
 fn canonical_inventory_without_any_hash_list() {
-    assert_eq!(paths().len(), 29);
-    assert!(paths().iter().all(|p| !p.starts_with('/')));
-    assert!(!paths().iter().any(|p| p.ends_with("kernel-set.json")));
-    assert_eq!(entries().iter().filter(|e| e.mode() == 0o644).count(), 21);
-    assert_eq!(entries().iter().filter(|e| e.mode() == 0o755).count(), 3);
+    assert_eq!(paths(Set::Five).len(), 29);
+    assert_eq!(paths(Set::Three).len(), 27);
+    assert_eq!(paths(Set::Two).len(), 26);
+    assert_eq!(paths(Set::One).len(), 25);
+    for set in [Set::Five, Set::Three, Set::Two, Set::One] {
+        assert!(paths(set).iter().all(|p| !p.starts_with('/')));
+        assert!(!paths(set).iter().any(|p| p.ends_with("kernel-set.json")));
+        assert_eq!(
+            entries(set).iter().filter(|e| e.mode() == 0o644).count(),
+            21
+        );
+        assert_eq!(entries(set).iter().filter(|e| e.mode() == 0o755).count(), 3);
+    }
+    // The three are the five without the owner, in the same order.
+    let three: Vec<String> = paths(Set::Five)
+        .into_iter()
+        .filter(|p| !OWNER.iter().any(|o| p.ends_with(&format!("/{o}"))))
+        .collect();
+    assert_eq!(three, paths(Set::Three));
+    assert_eq!(
+        Set::Three.members(),
+        ["runtime.ko", "power-restore.ko", "cold-initializer.ko"]
+    );
+    assert_eq!(Set::Five.members(), MEMBERS);
+    // The two are the three without the cold initializer, in the same order.
+    let two: Vec<String> = paths(Set::Three)
+        .into_iter()
+        .filter(|p| !p.ends_with(&format!("/{COLD}")))
+        .collect();
+    assert_eq!(two, paths(Set::Two));
+    assert_eq!(Set::Two.members(), ["runtime.ko", "power-restore.ko"]);
+    // The one is the two without the power restore, in the same order.
+    let one: Vec<String> = paths(Set::Two)
+        .into_iter()
+        .filter(|p| !p.ends_with(&format!("/{POWER}")))
+        .collect();
+    assert_eq!(one, paths(Set::One));
+    assert_eq!(Set::One.members(), ["runtime.ko"]);
     assert!(DIR.ends_with(RELEASE));
 }
 
@@ -157,7 +194,13 @@ fn initial_success_keeps_only_the_five_group_files() {
         let actual = f.metadata().unwrap();
         assert!(Identity::from(&actual) == Identity::from(&group));
     }
-    for name in ["", "a22x-modem", "kernel-set.json", "../runtime.ko", "runtime.ko/"] {
+    for name in [
+        "",
+        "a22x-modem",
+        "kernel-set.json",
+        "../runtime.ko",
+        "runtime.ko/",
+    ] {
         assert!(result.get(name).is_err());
     }
     result.recheck_from(&tree).unwrap();
@@ -166,7 +209,11 @@ fn initial_success_keeps_only_the_five_group_files() {
 #[test]
 fn another_build_of_a_member_is_accepted_by_structure() {
     let tree = Tree::new();
-    write(tree.path(&format!("{DIR}/runtime.ko")), b"another build", 0o600);
+    write(
+        tree.path(&format!("{DIR}/runtime.ko")),
+        b"another build",
+        0o600,
+    );
     verify_from(&tree).unwrap();
 }
 
@@ -193,7 +240,7 @@ fn same_content_is_insufficient_for_launcher_bind() {
 #[test]
 fn metadata_each_path_and_both_directories() {
     let mut tree = Tree::new();
-    for e in entries() {
+    for e in entries(Set::Five) {
         let path = if e.kind == Kind::BoundLauncher {
             tree.path(&launcher())
         } else {
@@ -262,7 +309,10 @@ fn reject_change_before_return_and_after_capture() {
         format!("run/a22x/modules/{RELEASE}/modules.dep"),
     ] {
         let mut tree = Tree::new();
-        tree.replace = Some((format!("run/a22x/modules/{RELEASE}/modules.weakdep"), target.clone()));
+        tree.replace = Some((
+            format!("run/a22x/modules/{RELEASE}/modules.weakdep"),
+            target.clone(),
+        ));
         assert!(verify_from(&tree).is_err());
         let tree = Tree::new();
         let result = verify_from(&tree).unwrap();
@@ -276,4 +326,155 @@ fn reject_change_before_return_and_after_capture() {
     let result = verify_from(&tree).unwrap();
     write(tree.path(DIR).join("unlisted"), b"extra", 0o600);
     assert!(result.recheck_from(&tree).is_err());
+}
+
+#[test]
+fn the_three_module_set_with_the_owner_inside_runtime() {
+    let tree = Tree::of(Set::Three);
+    let result = verify_from(&tree).unwrap();
+    assert_eq!(result.set(), Set::Three);
+    assert_eq!(result.files.iter().filter(|e| e.held.is_some()).count(), 3);
+    for name in Set::Three.members() {
+        assert_eq!(result.get(name).unwrap().stream_position().unwrap(), 0);
+    }
+    for name in OWNER {
+        assert!(matches!(result.get(name), Err("kernel-name")));
+    }
+    result.recheck_from(&tree).unwrap();
+    // An owner module appearing later is a changed directory.
+    write(tree.path(&format!("{DIR}/{}", OWNER[1])), b"late", 0o600);
+    assert!(result.recheck_from(&tree).is_err());
+    assert_eq!(verify_from(&Tree::new()).unwrap().set(), Set::Five);
+}
+
+#[test]
+fn no_mix_of_the_two_sets() {
+    // The five without the second owner module: incomplete.
+    let tree = Tree::new();
+    fs::rename(
+        tree.path(&format!("{DIR}/{}", OWNER[1])),
+        tree.root.join("away"),
+    )
+    .unwrap();
+    assert!(matches!(verify_from(&tree), Err("kernel-list")));
+    // The five without the first: read as three, the second is one too many.
+    let tree = Tree::new();
+    fs::rename(
+        tree.path(&format!("{DIR}/{}", OWNER[0])),
+        tree.root.join("away"),
+    )
+    .unwrap();
+    assert!(matches!(verify_from(&tree), Err("kernel-entry")));
+    // The three plus either owner module.
+    for name in OWNER {
+        let tree = Tree::of(Set::Three);
+        write(tree.path(&format!("{DIR}/{name}")), b"extra", 0o600);
+        assert!(verify_from(&tree).is_err());
+    }
+    // The first owner module as a symbolic link is not a reason to read three.
+    let tree = Tree::new();
+    let path = tree.path(&format!("{DIR}/{}", OWNER[0]));
+    fs::rename(&path, tree.root.join("ordinary")).unwrap();
+    symlink(tree.root.join("ordinary"), &path).unwrap();
+    assert!(verify_from(&tree).is_err());
+}
+
+#[test]
+fn the_two_module_set_with_the_cold_initializer_inside_runtime() {
+    let tree = Tree::of(Set::Two);
+    let result = verify_from(&tree).unwrap();
+    assert_eq!(result.set(), Set::Two);
+    assert_eq!(result.files.iter().filter(|e| e.held.is_some()).count(), 2);
+    for name in Set::Two.members() {
+        assert_eq!(result.get(name).unwrap().stream_position().unwrap(), 0);
+    }
+    for name in OWNER.into_iter().chain([COLD]) {
+        assert!(matches!(result.get(name), Err("kernel-name")));
+    }
+    result.recheck_from(&tree).unwrap();
+    // A cold initializer appearing later is a changed directory.
+    write(tree.path(&format!("{DIR}/{COLD}")), b"late", 0o600);
+    assert!(result.recheck_from(&tree).is_err());
+    assert_eq!(
+        verify_from(&Tree::of(Set::Three)).unwrap().set(),
+        Set::Three
+    );
+}
+
+#[test]
+fn no_mix_with_the_two_set() {
+    // The two plus an owner module: read as five, incomplete.
+    for name in OWNER {
+        let tree = Tree::of(Set::Two);
+        write(tree.path(&format!("{DIR}/{name}")), b"extra", 0o600);
+        assert!(verify_from(&tree).is_err());
+    }
+    // The five without the cold initializer: incomplete.
+    let tree = Tree::new();
+    fs::rename(tree.path(&format!("{DIR}/{COLD}")), tree.root.join("away")).unwrap();
+    assert!(matches!(verify_from(&tree), Err("kernel-list")));
+    // The three without the cold initializer and with an owner module: no set.
+    let tree = Tree::of(Set::Three);
+    fs::rename(tree.path(&format!("{DIR}/{COLD}")), tree.root.join("away")).unwrap();
+    write(tree.path(&format!("{DIR}/{}", OWNER[1])), b"extra", 0o600);
+    assert!(verify_from(&tree).is_err());
+    // The cold initializer as a symbolic link is not a reason to read three.
+    let tree = Tree::of(Set::Three);
+    let path = tree.path(&format!("{DIR}/{COLD}"));
+    fs::rename(&path, tree.root.join("ordinary")).unwrap();
+    symlink(tree.root.join("ordinary"), &path).unwrap();
+    assert!(verify_from(&tree).is_err());
+}
+
+#[test]
+fn the_one_module_set_with_everything_inside_runtime() {
+    let tree = Tree::of(Set::One);
+    let result = verify_from(&tree).unwrap();
+    assert_eq!(result.set(), Set::One);
+    assert_eq!(result.files.iter().filter(|e| e.held.is_some()).count(), 1);
+    assert_eq!(
+        result.get("runtime.ko").unwrap().stream_position().unwrap(),
+        0
+    );
+    for name in OWNER.into_iter().chain([COLD, POWER]) {
+        assert!(matches!(result.get(name), Err("kernel-name")));
+    }
+    result.recheck_from(&tree).unwrap();
+    // A power restore appearing later is a changed directory.
+    write(tree.path(&format!("{DIR}/{POWER}")), b"late", 0o600);
+    assert!(result.recheck_from(&tree).is_err());
+    // The other sets still verify as themselves.
+    for set in [Set::Five, Set::Three, Set::Two] {
+        assert_eq!(verify_from(&Tree::of(set)).unwrap().set(), set);
+    }
+}
+
+#[test]
+fn no_mix_with_the_one_set() {
+    // The one plus an owner module: read as five, incomplete.
+    for name in OWNER {
+        let tree = Tree::of(Set::One);
+        write(tree.path(&format!("{DIR}/{name}")), b"extra", 0o600);
+        assert!(verify_from(&tree).is_err());
+    }
+    // The one plus the cold initializer: read as three, without power-restore.ko.
+    let tree = Tree::of(Set::One);
+    write(tree.path(&format!("{DIR}/{COLD}")), b"extra", 0o600);
+    assert!(verify_from(&tree).is_err());
+    // The three without the power restore: incomplete.
+    let tree = Tree::of(Set::Three);
+    fs::rename(tree.path(&format!("{DIR}/{POWER}")), tree.root.join("away")).unwrap();
+    assert!(verify_from(&tree).is_err());
+    // The two without the power restore but with the cold initializer: three,
+    // incomplete.
+    let tree = Tree::of(Set::Two);
+    fs::rename(tree.path(&format!("{DIR}/{POWER}")), tree.root.join("away")).unwrap();
+    write(tree.path(&format!("{DIR}/{COLD}")), b"extra", 0o600);
+    assert!(verify_from(&tree).is_err());
+    // The power restore as a symbolic link is not a reason to read two.
+    let tree = Tree::of(Set::Two);
+    let path = tree.path(&format!("{DIR}/{POWER}"));
+    fs::rename(&path, tree.root.join("ordinary")).unwrap();
+    symlink(tree.root.join("ordinary"), &path).unwrap();
+    assert!(verify_from(&tree).is_err());
 }

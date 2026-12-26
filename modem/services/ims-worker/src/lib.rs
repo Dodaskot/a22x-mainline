@@ -6,6 +6,10 @@ pub use a22x_telephony::{
     subscription::{Binding, Slot},
     Error,
 };
+// The one address type of the service, see there.
+#[allow(dead_code)]
+#[path = "../../ims-core/src/address.rs"]
+mod address;
 pub mod lifecycle;
 pub mod link;
 pub mod marker;

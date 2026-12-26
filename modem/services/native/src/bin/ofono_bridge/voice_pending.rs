@@ -96,6 +96,10 @@ pub(crate) struct Queue {
 }
 
 impl Queue {
+    pub(crate) fn quiet(&self) -> bool {
+        self.job.is_none() && self.uncertain.is_none() && self.release.is_none()
+    }
+
     pub(super) fn available(&self) -> ActionResult<()> {
         if self.job.is_some() {
             Err(of_error(Error::InProgress))

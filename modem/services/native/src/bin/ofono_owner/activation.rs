@@ -37,7 +37,6 @@ fn mask_in(root: &Path) -> &'static str {
         .unwrap_or(MASKS[1])
 }
 const DESCRIPTOR: &str = "usr/share/dbus-1/system-services/org.freedesktop.ModemManager1.service";
-const DEBIAN: &str = include_str!("../../../tests/debian13-mm-activation.fixture");
 const UNIT_DIRS: [&str; 12] = [
     "etc/systemd/system.control",
     "run/systemd/system.control",
@@ -590,6 +589,7 @@ mod alias_tests {
     use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    const DEBIAN: &str = include_str!("../../../tests/debian13-mm-activation.fixture");
     const RUN_MASK: &str = "/run/systemd/system/ModemManager.service";
     const TWEAKS: &str = "/usr/lib/systemd/system/ModemManager.service.d/mobile-tweaks.conf";
 

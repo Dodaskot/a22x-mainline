@@ -2,6 +2,42 @@
 //! taking a CS event boundary. A worker leg must never use the CS port.
 use super::*;
 
+// Legacy D18 can reinterpret Replace as Accept when the active peer
+// disappears. The MM action promises to release one specific live peer.
+// Check again immediately before handing the prepared pair to the worker.
+fn require_active_peer(
+    voice: &calls::Service,
+    backend: &Backend,
+    roster: calls::CurrentCalls,
+) -> Result<()> {
+    if !roster.multiple()
+        || voice.closing()
+        || !voice
+            .active(backend)
+            .is_some_and(|(owner, id)| owner == roster.binding && roster.is_ims_call(id))
+    {
+        return Err(Error::WrongState);
+    }
+    Ok(())
+}
+
+pub(super) fn check_ims_replace(
+    voice: &calls::Service,
+    backend: &Backend,
+    token: calls::Token,
+) -> Result<()> {
+    if matches!(
+        token.operation,
+        calls::Operation::Multi {
+            action: calls::ims::client::MultiAction::Replace,
+            ..
+        }
+    ) {
+        require_active_peer(voice, backend, voice.current_calls(backend, token.binding)?)?;
+    }
+    Ok(())
+}
+
 pub(super) fn needs_cs_cut(
     voice: &calls::Service,
     backend: &Backend,
@@ -15,6 +51,7 @@ pub(super) fn needs_cs_cut(
         | Op::Answer(id)
         | Op::Hangup(id)
         | Op::DeleteCall(id)
+        | Op::Join(id)
         | Op::SetHeld(id, _) => {
             if voice.voice_lane(backend, *id)? != owner {
                 return Err(Error::WrongState);
@@ -27,7 +64,10 @@ pub(super) fn needs_cs_cut(
                     _ => Err(Error::WrongState),
                 };
             }
-            if matches!(op, Op::Start(_)) && roster.current != Some(*id) {
+            if matches!(op, Op::Start(_))
+                && roster.current != Some(*id)
+                && !voice.is_added_draft(owner, *id)
+            {
                 return Err(Error::WrongState);
             }
             Some(*id)
@@ -49,14 +89,19 @@ pub(super) fn needs_cs_cut(
         if roster.cs_live().next().is_some() {
             return Err(Error::WrongState);
         }
+        if matches!(op, Op::Manage { release: true }) {
+            require_active_peer(voice, backend, roster)?;
+        }
         return Ok(false);
     }
-    Ok(matches!(op, Op::Manage { .. } | Op::SetHeld(..))
-        || roster.cs_live().nth(1).is_some()
-            && matches!(
-                op,
-                Op::Answer(_) | Op::Hangup(_) | Op::DeleteCall(_) | Op::HangupAll
-            ))
+    Ok(
+        matches!(op, Op::Manage { .. } | Op::Join(_) | Op::SetHeld(..))
+            || roster.cs_live().nth(1).is_some()
+                && matches!(
+                    op,
+                    Op::Answer(_) | Op::Hangup(_) | Op::DeleteCall(_) | Op::HangupAll
+                ),
+    )
 }
 
 #[cfg(test)]
@@ -209,6 +254,143 @@ mod tests {
                 Op::Hangup(id),
             ] {
                 assert_eq!(needs_cs_cut(&voice, &b, owner, &op, false), Ok(false));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+    use crate::voice_fixture::{token, LegState, Rig, A, B, ONE, R, TWO};
+    use calls::ims::client::MultiAction;
+
+    fn replace(r: &Rig) -> Result<bool> {
+        needs_cs_cut(&r.s, &r.b, r.owner, &Op::Manage { release: true }, false)
+    }
+
+    #[test]
+    fn replace_needs_an_active_peer_but_accept_still_targets_the_waiter() {
+        for owner in [ONE, TWO] {
+            for held in [false, true] {
+                let mut r = Rig::new(owner, true);
+                let first = r.group();
+                if held {
+                    let t = token(r.req(R::SetHeld(first, true)).unwrap());
+                    let _ = r.write(t);
+                    let _ = r.leg(A, LegState::Held, Some("manual"));
+                }
+                let waiting = r.waiting();
+                if !held {
+                    let _ = r.leg(A, LegState::Ended, None);
+                }
+                let survivor = if held {
+                    CallState::Held
+                } else {
+                    CallState::Ended
+                };
+                assert_eq!(r.state(first), survivor);
+                assert_eq!(r.s.active(&r.b), None);
+                assert_eq!(r.state(waiting), CallState::Waiting);
+                r.b.drain().for_each(drop);
+                assert_eq!(replace(&r), Err(Error::WrongState));
+                assert!(!r.s.action_pending(waiting));
+                assert_eq!(r.b.drain().count(), 0);
+
+                assert_eq!(
+                    needs_cs_cut(&r.s, &r.b, owner, &Op::Answer(waiting), false),
+                    Ok(false)
+                );
+                let t = token(r.req(R::Answer(waiting)).unwrap());
+                assert_eq!(
+                    t.operation,
+                    calls::Operation::Multi {
+                        key: B,
+                        action: MultiAction::Accept
+                    }
+                );
+                let _ = r.write(t);
+                assert_eq!(r.state(waiting), CallState::Waiting);
+                let _ = r.leg(B, LegState::Active, None);
+                assert_eq!(r.s.active(&r.b), Some((owner, waiting)));
+                assert_eq!(r.state(first), survivor);
+            }
+        }
+    }
+
+    #[test]
+    fn replace_cannot_release_a_hidden_or_retiring_peer() {
+        for owner in [ONE, TWO] {
+            for hide in [false, true] {
+                let mut r = Rig::new(owner, true);
+                let first = r.group();
+                let waiting = r.waiting();
+                assert_eq!(replace(&r), Ok(false));
+                let drop = token(
+                    r.req(if hide {
+                        R::Delete(first)
+                    } else {
+                        R::Hangup(first)
+                    })
+                    .unwrap(),
+                );
+                let _ = r.write(drop);
+                assert_eq!(replace(&r), Err(Error::WrongState));
+                assert_eq!(r.state(waiting), CallState::Waiting);
+            }
+        }
+    }
+
+    #[test]
+    fn a_hold_between_admission_and_dispatch_revokes_replace_without_changing_ids() {
+        for owner in [ONE, TWO] {
+            let mut r = Rig::new(owner, true);
+            let first = r.group();
+            let waiting = r.waiting();
+            assert_eq!(replace(&r), Ok(false));
+            let t = token(r.req(R::HangupAndAccept).unwrap());
+            assert_eq!(check_ims_replace(&r.s, &r.b, t), Ok(()));
+            let _ = r.leg(A, LegState::Held, Some("manual"));
+            assert_eq!(check_ims_replace(&r.s, &r.b, t), Err(Error::WrongState));
+            let _ = r.finish(t, Outcome::Rejected);
+            assert_eq!(r.state(first), CallState::Held);
+            assert_eq!(r.state(waiting), CallState::Waiting);
+            assert!(!r.s.action_pending(waiting));
+        }
+    }
+
+    #[test]
+    fn replace_still_needs_both_worker_transitions_in_either_order_of_calls() {
+        for owner in [ONE, TWO] {
+            for swap in [false, true] {
+                let mut r = Rig::new(owner, true);
+                let first = r.group();
+                let waiting = r.waiting();
+                let (active, other, old, target) = if swap {
+                    let t = token(r.req(R::Answer(waiting)).unwrap());
+                    let _ = r.write(t);
+                    let _ = r.leg(A, LegState::Held, None);
+                    let _ = r.leg(B, LegState::Active, None);
+                    (waiting, first, B, A)
+                } else {
+                    (first, waiting, A, B)
+                };
+                assert_eq!(replace(&r), Ok(false));
+                let t = token(r.req(R::HangupAndAccept).unwrap());
+                assert_eq!(
+                    t.operation,
+                    calls::Operation::Multi {
+                        key: target,
+                        action: MultiAction::Replace
+                    }
+                );
+                let _ = r.write(t);
+                assert_eq!(r.s.active(&r.b), Some((owner, active)));
+                let _ = r.leg(old, LegState::Ended, None);
+                assert_eq!(r.s.active(&r.b), None);
+                let _ = r.leg(target, LegState::Active, None);
+                assert_eq!(r.state(active), CallState::Ended);
+                assert_eq!(r.s.active(&r.b), Some((owner, other)));
             }
         }
     }

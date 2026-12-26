@@ -4,10 +4,19 @@ use crate::{headers_with_compact, Error, MAX_BODY, MAX_HEADER};
 const DELIMITER: &[u8] = b"\r\n\r\n";
 pub const MAX_RECORDS: usize = 32;
 
-/// Incremental request framing for one server stream. Byte counts precede
+#[derive(Clone, Copy, Default)]
+enum Kind {
+    #[default]
+    Requests,
+    Responses,
+    Both,
+}
+
+/// Incremental framing in one SIP stream direction. Byte counts precede
 /// lossy text decoding. On framing error the owner must close that stream.
 #[derive(Default)]
 pub struct SipRecords {
+    kind: Kind,
     header: Vec<u8>,
     body: Vec<u8>,
     start: String,
@@ -18,6 +27,23 @@ pub struct SipRecords {
 impl SipRecords {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Responses only, on a connection the UE opened.
+    pub fn responses() -> Self {
+        Self {
+            kind: Kind::Responses,
+            ..Self::default()
+        }
+    }
+
+    /// Both directions of such a connection. A proxy can send its requests on
+    /// it instead of opening another one to the port of our Contact.
+    pub fn both() -> Self {
+        Self {
+            kind: Kind::Both,
+            ..Self::default()
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -54,7 +80,7 @@ impl SipRecords {
                 }
                 let end = self.header.len() - DELIMITER.len();
                 let text = String::from_utf8_lossy(&self.header[..end]);
-                self.remaining = normalize(&text, &mut self.start)?;
+                self.remaining = normalize(&text, &mut self.start, self.kind)?;
                 self.header.clear();
             }
             if self.remaining != 0 {
@@ -69,28 +95,49 @@ impl SipRecords {
             if result.len() >= MAX_RECORDS {
                 return Err(Error::TooMany);
             }
-            let mut message = std::mem::take(&mut self.start);
-            if !self.body.is_empty() {
-                message.push_str(&String::from_utf8_lossy(&self.body));
-                self.body.clear();
+            let message = std::mem::take(&mut self.start);
+            if self.body.is_empty() {
+                result.push(message);
+            } else {
+                let mut whole = message.into_bytes();
+                whole.append(&mut self.body);
+                result.push(crate::body::from_network(&whole));
             }
-            result.push(message);
         }
         Ok(result)
     }
 }
 
-fn normalize(raw: &str, output: &mut String) -> Result<usize, Error> {
+fn normalize(raw: &str, output: &mut String, kind: Kind) -> Result<usize, Error> {
     let h = unfold(raw);
     let mut lines = h.split("\r\n");
     let start = lines.next().ok_or(Error::InvalidRequest)?;
-    let (method, tail) = start.split_once(' ').ok_or(Error::InvalidRequest)?;
-    let uri = tail.strip_suffix(" SIP/2.0").ok_or(Error::InvalidRequest)?;
-    if !valid_method(method)
-        || uri.is_empty()
-        || uri.bytes().any(|b| b.is_ascii_whitespace() || b == 0)
-    {
-        return Err(Error::InvalidRequest);
+    let response = match kind {
+        Kind::Requests => false,
+        Kind::Responses => true,
+        Kind::Both => start.starts_with("SIP/2.0 "),
+    };
+    if response {
+        let (status, reason) = start
+            .strip_prefix("SIP/2.0 ")
+            .and_then(|s| s.split_once(' '))
+            .ok_or(Error::InvalidRequest)?;
+        if status.len() != 3
+            || !digits(status)
+            || !matches!(status.as_bytes()[0], b'1'..=b'6')
+            || reason.contains(['\r', '\n', '\0'])
+        {
+            return Err(Error::InvalidRequest);
+        }
+    } else {
+        let (method, tail) = start.split_once(' ').ok_or(Error::InvalidRequest)?;
+        let uri = tail.strip_suffix(" SIP/2.0").ok_or(Error::InvalidRequest)?;
+        if !valid_method(method)
+            || uri.is_empty()
+            || uri.bytes().any(|b| b.is_ascii_whitespace() || b == 0)
+        {
+            return Err(Error::InvalidRequest);
+        }
     }
     output.reserve(h.len() + 4);
     output.push_str(start);

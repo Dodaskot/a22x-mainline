@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<AudioParam>
+ <ParamTree>
+  <Param path="GSM" param_id="0"/>
+  <Param path="WCDMA" param_id="1"/>
+  <Param path="VoLTE" param_id="2"/>
+  <Param path="ViLTE" param_id="3"/>
+  <Param path="CDMA" param_id="4"/>
+ </ParamTree>
+ <ParamUnitPool>
+  <ParamUnit param_id="0">
+   <Param name="speech_network_support" value="0x1"/>
+  </ParamUnit>
+  <ParamUnit param_id="1">
+   <Param name="speech_network_support" value="0xF86"/>
+  </ParamUnit>
+  <ParamUnit param_id="2">
+   <Param name="speech_network_support" value="0x8"/>
+  </ParamUnit>
+  <ParamUnit param_id="3">
+   <Param name="speech_network_support" value="0x40"/>
+  </ParamUnit>
+  <ParamUnit param_id="4">
+   <Param name="speech_network_support" value="0x10"/>
+  </ParamUnit>
+ </ParamUnitPool>
+</AudioParam>

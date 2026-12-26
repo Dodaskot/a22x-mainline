@@ -15,9 +15,15 @@ const MODEM: &str = "a22x-modem.service";
 const MODEM_SELECTION: &str = "a22x-modem.service.d/90-e4bt-selection.conf";
 const IMS: &str = "a22x-ims-net.service";
 const MM: &str = "a22x-modemd.service";
+const OLD_MM_UNIT: &str = "c856d605b3065e2092df14bfe721938163734453259738f6abfeb47845e5fe9f";
 const SELECT: &str = "a22x-select.service";
 const SYSTEM: &str = "/run/a22x/libexec/a22x-system";
 const SLEEP: &str = "a22x-sleep.service";
+const POWER_KEY: &str = "a22x-power-key.service";
+/// t2-powerd's settings: `a22x-system powerd-conf` leaves them here before
+/// each start, from the user's /etc/t2-powerd.conf or the built-in ones.
+const POWERD: &str = "/run/a22x/bin/t2-powerd";
+const POWERD_CONF: &str = "/run/a22x/etc/t2-powerd.conf";
 const FILE: u32 = 0o100644;
 const LINK: u32 = 0o120777;
 const DIR: u32 = 0o040755;
@@ -26,8 +32,10 @@ const DIR: u32 = 0o040755;
 // 1aecd712. The seals cover names, file types, modes, lengths, bodies,
 // Wants and Requires link bytes and directories. See verify for framing.
 const BASE: &str = "3eab5dd874e3ea6b5ca86dd2652f88f2e6efc2c37690a1fa86f879eb28e5751e";
-const R1: &str = "c68a162a4e5b796590901bb2375471385045b60a594e1f897b1fee7d0c74dfe7";
-const COUNT: usize = 69;
+const R1: &str = "53663aaf87ecc92ef2c80ef6eb21815415b48da164e50f03cf0b90c7ba4180a1";
+/// The same units with OLD_MM_UNIT, as in the images before r8.0.
+const OLD_R1: &str = "9694d084fc7e19b7b6a1005be774a09f9dd29c4e4b271b851d17a3ea2d44770a";
+const COUNT: usize = 71;
 const SHARED_STATE: &str = "a22x-shared-state.service";
 const SHARED_CHOICES: &str = "a22x-shared-choices.service";
 const SHARED_CHOICES_PATH: &str = "a22x-shared-choices.path";
@@ -112,7 +120,7 @@ fn verify(units: &View<'_>, native: bool) -> Result<()> {
         record.extend_from_slice(&entry.data);
     }
     if native {
-        if units.len() != COUNT || digest(record) != R1 {
+        if units.len() != COUNT || ![R1, OLD_R1].contains(&digest(record).as_str()) {
             return Err("units-r1");
         }
     } else if units.len() != 59 || digest(record) != BASE {
@@ -141,7 +149,10 @@ fn rewrite(source: &View<'_>, name: &str, changes: &[(&str, &str)]) -> Result<En
 }
 
 fn edits(source: &View<'_>, mm: &[u8]) -> Result<Entries> {
-    if mm.len() != 725 || digest(mm.to_vec()) != R1_MM_UNIT {
+    // The programs of an image know one unit each: those before r8.0 the first,
+    // later ones that with its own stop limit. The caller has to match them.
+    let known = [(725, OLD_MM_UNIT), (744, R1_MM_UNIT)];
+    if !known.contains(&(mm.len(), digest(mm.to_vec()).as_str())) {
         return Err("units-mm-pin");
     }
     let mut changes = Entries::new();
@@ -218,7 +229,18 @@ fn edits(source: &View<'_>, mm: &[u8]) -> Result<Entries> {
             "a22x-usbnet.service",
             &[("ExecStart=", start("usb-network"))],
         ),
-        ("t2-powerd.service", &[("Environment=", hooks)]),
+        (
+            "t2-powerd.service",
+            &[
+                ("Environment=", hooks),
+                (
+                    "ExecStart=",
+                    format!(
+                        "ExecStartPre=-{SYSTEM} powerd-conf\nExecStart={POWERD} -c {POWERD_CONF} -f"
+                    ),
+                ),
+            ],
+        ),
         // Replaced as a whole by the connectivity selection drop-in.
         (
             // Wi-Fi is the last driver of the shared power controller, and the
@@ -290,6 +312,21 @@ ConditionPathIsDirectory=/.a22x-systems/shared/modem\n\n\
             .into_bytes(),
         ),
     );
+    // The power key belongs to the shell; logind is told before it starts,
+    // or by a hangup when it already runs. Nothing is written to /etc.
+    changes.insert(
+        POWER_KEY.into(),
+        Entry::new(
+            FILE,
+            format!(
+                "[Unit]\nDescription=A22x power key: a short press to the shell, a long one switches off\n\
+DefaultDependencies=no\nAfter=local-fs.target\n\
+Before=systemd-logind.service sysinit.target shutdown.target\nConflicts=shutdown.target\n\n\
+[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart={SYSTEM} power-key\n"
+            )
+            .into_bytes(),
+        ),
+    );
     changes.insert("sysinit.target.wants".into(), Entry::empty(DIR));
     changes.insert("sleep.target.wants".into(), Entry::empty(DIR));
     changes.insert("a22x-ofono.service.requires".into(), Entry::empty(DIR));
@@ -297,6 +334,7 @@ ConditionPathIsDirectory=/.a22x-systems/shared/modem\n\n\
         ("sleep.target.wants", SLEEP),
         ("multi-user.target.wants", "a22x-ofono-start.service"),
         ("sysinit.target.wants", SHARED_STATE),
+        ("sysinit.target.wants", POWER_KEY),
         ("multi-user.target.wants", SHARED_CHOICES_PATH),
         ("a22x-ofono.service.requires", "a22x-ofono-prepare.service"),
     ] {

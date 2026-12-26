@@ -44,8 +44,7 @@ mod interface {
     #[allow(unsafe_code)]
     fn open_path(path: &std::path::Path) -> Result<File> {
         use std::os::unix::ffi::OsStrExt;
-        let name =
-            std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| Fail::Policy)?;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| Fail::Policy)?;
         // SAFETY: name is a valid C string for the duration of the call.
         let fd = unsafe {
             libc::open(
@@ -172,6 +171,11 @@ mod interface {
             Ok(true)
         }
 
+        /// The data side starts again and opens the same interface anew.
+        pub(super) fn ready_again(&self) -> bool {
+            self.issued.get().is_some()
+        }
+
         pub(super) fn verify(&self, iface: &File, mode: &File) -> Result<()> {
             self.iface.verify(iface)?;
             self.mode.verify(mode)
@@ -180,6 +184,19 @@ mod interface {
 }
 
 impl Profile {
+    #[cfg(all(test, feature = "service", not(feature = "guest")))]
+    pub(crate) fn wait_for_link(&mut self) {
+        use std::os::unix::fs::DirBuilderExt;
+        for name in [CLASS, INTERFACE, "proc/sys/net/ipv6/conf/a22x0"] {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(self.root.join(name).parent().unwrap())
+                .unwrap();
+        }
+        self.interface = Some(Default::default());
+    }
+
     /// Both documents belong to the same sealed admission, even though
     /// only the first one supplies the shared data index. Never open the
     /// other slot's contents as a substitute for missing metadata.
@@ -225,9 +242,7 @@ impl Profile {
     fn tool(&self, names: &[&'static str]) -> Result<&'static str> {
         for name in names {
             let path = self.root.join(name);
-            if self.parents(&path).is_ok()
-                && path.symlink_metadata().is_ok_and(|md| md.is_file())
-            {
+            if self.parents(&path).is_ok() && path.symlink_metadata().is_ok_and(|md| md.is_file()) {
                 return Ok(name);
             }
         }
@@ -238,8 +253,8 @@ impl Profile {
         self.pin_link(CLASS, CLASS_TARGET)?;
         crate::stage("data-inputs xtables");
         // No candidate at all: the distribution's package is not installed.
-        let xt = self.tool(&XT).map_err(|_| Fail::Layout)?;
-        for name in [xt] {
+        {
+            let name = self.tool(&XT).map_err(|_| Fail::Layout)?;
             crate::stage(name);
             let bin = self.program(name, false).map_err(|e| {
                 self.settled(e, name, |md| {
@@ -399,6 +414,12 @@ impl Profile {
         if !pins.take_ready()? {
             return Ok(None);
         }
+        self.open_link()
+    }
+
+    fn open_link(&self) -> Result<Option<(File, links::Link)>> {
+        #[cfg(feature = "service")]
+        let pins = self.interface.as_ref().ok_or(Fail::Policy)?;
         let iface = self.data_input(INTERFACE, true)?;
         let mode = self.data_input(MODE, false)?;
         #[cfg(feature = "service")]
@@ -426,6 +447,34 @@ impl Profile {
     pub fn data(&self) -> Result<crate::data::Controller> {
         let (interface, link) = self.data_link()?.unzip();
         crate::stage("data-registry");
+        let io = self.data_files(interface)?;
+        crate::stage("data-profiles");
+        Ok(crate::data::Controller::new(
+            io,
+            link,
+            self.data_profiles()?,
+        ))
+    }
+
+    /// Everything of the data side anew, for a start after an error in it.
+    /// The inputs are the ones this service was admitted with.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn data_parts(&self, profiles: bool) -> Result<crate::data::Parts> {
+        require(self.paired && self.writer_lock.is_some())?;
+        self.confirm()?;
+        let taken = self
+            .interface
+            .as_ref()
+            .is_some_and(interface::InterfacePins::ready_again);
+        let (interface, link) = if taken { self.open_link()? } else { None }.unzip();
+        Ok(crate::data::Parts {
+            files: self.data_files(interface)?,
+            link,
+            profiles: profiles.then(|| self.data_profiles()).transpose()?,
+        })
+    }
+
+    fn data_files(&self, interface: Option<File>) -> Result<files::Files> {
         let io = files::Files::open(files::Config {
             sms: self.data_input(DEBUG, true)?,
             interface,
@@ -434,7 +483,10 @@ impl Profile {
         })
         .map_err(|_| Fail::Policy)?;
         self.confirm()?;
-        crate::stage("data-profiles");
+        Ok(io)
+    }
+
+    fn data_profiles(&self) -> Result<crate::profiles::Profiles> {
         let index = self.data_input(INDEX, false)?;
         require(self.media_indices()?[0] == mark(&index.metadata().map_err(|_| Fail::Policy)?))?;
         let files = a22x_profile_io::Files::open(a22x_profile_io::Config {
@@ -446,11 +498,7 @@ impl Profile {
         .map_err(|_| Fail::Policy)?;
         let store = a22x_profile_io::open_records(|| self.home_root()).map_err(|_| Fail::Policy)?;
         self.confirm()?;
-        Ok(crate::data::Controller::new(
-            io,
-            link,
-            crate::profiles::Profiles::new(files, store).map_err(|_| Fail::Policy)?,
-        ))
+        crate::profiles::Profiles::new(files, store).map_err(|_| Fail::Policy)
     }
 }
 

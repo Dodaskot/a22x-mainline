@@ -383,3 +383,211 @@ fn reject_retrofit_and_disagreeing_outgoing_serial() {
     assert_eq!(r.why(id), Reason::Declined);
     assert_eq!(view(&r, id).reason, Reason::Declined);
 }
+
+fn planned_exit() -> N {
+    N::Withdraw(E::Exited {
+        code: Some(0),
+        signal: None,
+        planned: true,
+    })
+}
+
+#[test]
+fn reaped_worker_accepts_only_a_fresh_ready_and_rejects_all_late_events() {
+    for line in [ONE, TWO] {
+        for groups in [false, true] {
+            let mut r = scoped(line, groups);
+            r.online();
+            let _ = r.notice(planned_exit(), None).unwrap();
+            for epoch in [0, EPOCH - 1, EPOCH] {
+                r.epoch = Some(epoch);
+                assert_eq!(
+                    r.notice(N::Publish(E::Ready), None).err(),
+                    Some(Error::Stale)
+                );
+            }
+            r.epoch = Some(EPOCH + 7);
+            assert_eq!(
+                r.notice(N::Publish(E::Ready), Some(1)).err(),
+                Some(Error::Stale)
+            );
+            assert_eq!(
+                r.notice(N::Publish(E::Registered), None).err(),
+                Some(Error::Stale)
+            );
+            let ready = r.notice(N::Publish(E::Ready), None).unwrap();
+            assert_eq!(ready.automatic, groups.then_some(Automatic::EnableMulti));
+            assert_eq!(
+                r.notice(N::Publish(E::Ready), None).err(),
+                Some(Error::Stale)
+            );
+            if let Some(op) = ready.automatic {
+                let t = token(r.req(Request::Automatic(op)).unwrap());
+                let _ = r.write(t);
+                let _ = r.notice(N::Publish(E::MultiReady), Some(t.serial)).unwrap();
+            }
+            let _ = r.notice(N::Publish(E::Registered), None).unwrap();
+            r.s.refresh_worker(line, EPOCH + 7, true, true, true)
+                .unwrap();
+            let id = r.active();
+            r.epoch = Some(EPOCH);
+            for event in [
+                planned_exit(),
+                N::Publish(E::Ready),
+                N::Publish(E::Registered),
+                N::Voice(E::Active),
+                ended("busy"),
+            ] {
+                assert_eq!(r.notice(event, None).err(), Some(Error::Stale));
+            }
+            assert_eq!(
+                r.s.refresh_worker(line, EPOCH, true, false, false),
+                Err(Error::Stale)
+            );
+            assert_eq!(r.s.active(&r.b), Some((line, id)));
+        }
+    }
+}
+
+/// Live 25.12.2026: a worker which had gone in the middle of its call left
+/// the line without IMS for good. Whatever took the process away, it is gone,
+/// and the next one starts from nothing. A mere fault is no end of a process.
+#[test]
+fn any_reaped_worker_makes_room_for_the_next_one_and_a_fault_does_not() {
+    for line in [ONE, TWO] {
+        for event in [
+            N::Withdraw(E::Fault(ims::client::Fault::WorkerCrash)),
+            N::Withdraw(E::Exited {
+                code: Some(0),
+                signal: None,
+                planned: false,
+            }),
+            N::Withdraw(E::Exited {
+                code: Some(1),
+                signal: None,
+                planned: true,
+            }),
+            N::Withdraw(E::Exited {
+                code: None,
+                signal: Some(9),
+                planned: true,
+            }),
+        ] {
+            let mut r = scoped(line, false);
+            r.online();
+            let reaped = matches!(event, N::Withdraw(E::Exited { .. }));
+            let _ = r.notice(event, None).unwrap();
+            assert_eq!(r.notice(planned_exit(), None).err(), Some(Error::Stale));
+            let old = r.notice(N::Publish(E::Ready), None).err();
+            assert_eq!(old, Some(Error::Stale));
+            r.epoch = Some(EPOCH + 1);
+            let next = r.notice(N::Publish(E::Ready), None);
+            assert_eq!(next.err(), (!reaped).then_some(Error::Stale));
+        }
+    }
+}
+
+#[test]
+fn reaped_worker_does_not_change_or_join_the_other_lines_call() {
+    for (line, peer) in [(ONE, TWO), (TWO, ONE)] {
+        let mut r = scoped(line, false);
+        r.online();
+        let _ = r.notice(planned_exit(), None).unwrap();
+        r.owner = peer;
+        r.online();
+        let (id, dial) = r.dial();
+        let _ = r.out(dial, CallEvent::Active);
+        r.owner = line;
+        // The next worker of this line is welcome next to that call, and has
+        // no part in it.
+        for epoch in [EPOCH, EPOCH + 1] {
+            r.epoch = Some(epoch);
+            let ready = r.notice(N::Publish(E::Ready), None).err();
+            assert_eq!(ready, (epoch == EPOCH).then_some(Error::Stale));
+            assert_eq!(
+                r.worker(Some(id), ended("busy"), None).err(),
+                Some(Error::Stale)
+            );
+            assert_eq!(r.s.active(&r.b), Some((peer, id)));
+        }
+        r.owner = peer;
+        r.epoch = Some(EPOCH);
+        let _ = r
+            .worker(
+                Some(id),
+                N::Voice(E::Outgoing {
+                    dial,
+                    event: CallEvent::Ended("ended".into()),
+                }),
+                Some(dial),
+            )
+            .unwrap();
+        assert_eq!(r.state(id), Phase::Ended);
+        r.owner = line;
+        r.epoch = Some(EPOCH + 1);
+        let _ = r.notice(planned_exit(), None).unwrap();
+        r.epoch = Some(EPOCH + 2);
+        r.online();
+        assert_eq!(r.state(id), Phase::Ended);
+    }
+}
+
+#[test]
+fn reaped_worker_returns_while_the_peer_call_is_active() {
+    for (line, peer) in [(ONE, TWO), (TWO, ONE)] {
+        let mut r = scoped(line, false);
+        r.online();
+        // The peer acquired a call while this line was already draining.
+        r.owner = peer;
+        r.online();
+        let (id, dial) = r.dial();
+        let _ = r.out(dial, CallEvent::Active);
+        r.owner = line;
+        let _ = r.notice(planned_exit(), None).unwrap();
+        for epoch in [EPOCH, EPOCH + 1] {
+            r.epoch = Some(epoch);
+            let ready = r.notice(N::Publish(E::Ready), None).err();
+            assert_eq!(ready, (epoch == EPOCH).then_some(Error::Stale));
+            assert_eq!(r.s.active(&r.b), Some((peer, id)));
+        }
+        let _ = r.notice(planned_exit(), None).unwrap();
+        r.owner = peer;
+        r.epoch = Some(EPOCH);
+        let _ = r
+            .worker(
+                Some(id),
+                N::Voice(E::Outgoing {
+                    dial,
+                    event: CallEvent::Ended("ended".into()),
+                }),
+                Some(dial),
+            )
+            .unwrap();
+        assert_eq!(r.state(id), Phase::Ended);
+        r.owner = line;
+        r.epoch = Some(EPOCH);
+        assert_eq!(
+            r.notice(N::Publish(E::Ready), None).err(),
+            Some(Error::Stale)
+        );
+        r.epoch = Some(EPOCH + 2);
+        r.online();
+        assert_eq!(r.state(id), Phase::Ended);
+    }
+}
+
+#[test]
+fn reaped_worker_ends_its_own_call_and_the_next_one_can_begin() {
+    for line in [ONE, TWO] {
+        let mut r = scoped(line, false);
+        r.online();
+        let id = r.active();
+        let _ = r.notice(planned_exit(), None).unwrap();
+        assert_eq!(r.state(id), Phase::Ended);
+        r.epoch = Some(EPOCH + 1);
+        r.online();
+        assert_eq!(r.state(id), Phase::Ended);
+        let next = r.active();
+        assert_eq!(r.s.active(&r.b), Some((line, next)));
+    }
+}

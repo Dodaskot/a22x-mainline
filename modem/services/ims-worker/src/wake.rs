@@ -198,6 +198,12 @@ pub trait PowerPort {
     fn receive(&mut self, bytes: &mut [u8], timeout_ns: u64) -> io::Result<usize>;
 }
 
+/// One complete request line and its three-byte receipt within ACK_NS.
+/// Also used by the MM owner for its own short holds.
+pub fn request(port: &mut impl PowerPort, line: &str) -> Outcome {
+    power_request(port, line)
+}
+
 fn power_request(port: &mut impl PowerPort, request: &str) -> Outcome {
     match port.submit(request.as_bytes(), ACK_NS) {
         Ok(()) => {}

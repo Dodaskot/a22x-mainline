@@ -1,10 +1,10 @@
 use super::{
-    audio::{Audio, Mode},
+    audio::{Audio, Format, Mode, Refused},
     sip::{self, Lifetime},
     timers::Repeat,
-    Config, Control, Error, Handoff, Key, Media, Packet, Result, ALLOW, PROBE, SECOND,
+    Control, Error, Handoff, Key, Media, Packet, Path, Result, ALLOW, PROBE, SECOND,
 };
-use std::fmt::Write;
+use std::{fmt::Write, net::Ipv6Addr};
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub(crate) enum Phase {
@@ -24,7 +24,12 @@ pub(crate) struct Dialog {
     remote_tag: String,
     pub target: String,
     routes: Vec<String>,
+    /// This dialog already needed TCP. Later requests stay with it.
+    stream: bool,
 }
+
+/// RFC 3261 18.1.1 keeps 200 bytes below the 1400-byte IMS link.
+const SAFE_DATAGRAM: usize = 1200;
 
 pub(crate) enum Method<'a> {
     Invite(&'a str),
@@ -33,6 +38,8 @@ pub(crate) enum Method<'a> {
     /// A probe of the dialog only: no body and no session timer lines, so
     /// the answer can neither change the media nor take over the refresh.
     Options,
+    /// Ask the server of a conference to act on this Refer-To.
+    Refer(&'a str),
 }
 
 struct Request<'a> {
@@ -85,7 +92,24 @@ impl Dialog {
             remote_tag,
             target,
             routes,
+            stream: !incoming
+                && sip::header(invite, "Via")
+                    .get(..11)
+                    .is_some_and(|v| v.eq_ignore_ascii_case("SIP/2.0/TCP")),
         })
+    }
+
+    /// The identity of the other side as it stands in From or To.
+    pub fn peer(&self) -> &str {
+        &self.peer
+    }
+
+    /// This dialog as the other side has to name it (RFC 3891).
+    pub fn replaces(&self) -> String {
+        format!(
+            "{};to-tag={};from-tag={}",
+            self.cid, self.remote_tag, self.local_tag
+        )
     }
 
     pub fn matches(&self, message: &str, response: bool) -> Result<bool> {
@@ -100,10 +124,28 @@ impl Dialog {
     }
 
     fn request(
-        &self,
-        config: &Config,
+        &mut self,
+        config: &Path,
         io: &mut dyn Control,
         request: Request<'_>,
+    ) -> Result<Packet> {
+        // One branch for both forms of the same request.
+        let branch = request.original.is_none().then(|| io.random());
+        let stream = config.adaptive && self.stream;
+        let packet = self.render(config, branch, stream, &request)?;
+        if stream || !config.adaptive || branch.is_none() || packet.len() < SAFE_DATAGRAM {
+            return Ok(packet);
+        }
+        self.stream = true;
+        self.render(config, branch, true, &request)
+    }
+
+    fn render(
+        &self,
+        config: &Path,
+        branch: Option<u64>,
+        stream: bool,
+        request: &Request<'_>,
     ) -> Result<Packet> {
         let Request {
             method,
@@ -111,7 +153,7 @@ impl Dialog {
             body,
             timing,
             original,
-        } = request;
+        } = *request;
         let uri = match original {
             Some(reference) => sip::uri(reference)?,
             None => &self.target,
@@ -121,12 +163,17 @@ impl Dialog {
             msg.push_str(sip::one(reference, "Via")?);
             sip::one(reference, "Security-Verify")?
         } else {
+            let (proto, rport) = if stream {
+                ("TCP", "")
+            } else {
+                ("UDP", ";rport")
+            };
             let _ = write!(
                 msg,
-                "SIP/2.0/UDP [{}]:{};branch=z9hG4bK{:x};rport",
-                config.me,
-                config.pc,
-                io.random()
+                "SIP/2.0/{proto} {}:{};branch=z9hG4bK{:x}{rport}",
+                crate::address::host(config.me),
+                config.port,
+                branch.unwrap_or_default()
             );
             &config.server
         };
@@ -136,7 +183,7 @@ impl Dialog {
         }
         let _ = write!(msg, "From: {}\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: {seq} {method}\r\nSecurity-Verify: {security}\r\n",
                        self.local, self.peer, self.cid);
-        if matches!(method, "INVITE" | "UPDATE") {
+        if matches!(method, "INVITE" | "UPDATE" | "REFER") {
             let _ = write!(msg, "Contact: {}\r\n{timing}", config.contact);
         }
         if method == "INVITE" {
@@ -159,7 +206,7 @@ impl Dialog {
     /// target and a new branch are required, even for an already ended offer.
     pub fn ack(
         &mut self,
-        config: &Config,
+        config: &Path,
         io: &mut dyn Control,
         packet: &str,
         response: &str,
@@ -199,6 +246,10 @@ pub(crate) struct Leg {
     pub cseq: u32,
     pub local: Audio,
     pub peer: Audio,
+    /// Where the running or last channel of this call sends its audio.
+    pub endpoint: (Ipv6Addr, u16),
+    /// And what that channel carries.
+    pub format: Format,
     pub local_answer: bool,
     version: u64,
     pub phase: Phase,
@@ -404,6 +455,8 @@ impl Leg {
             remote_seq: incoming.then_some(invite_seq),
             cseq,
             version: local.version,
+            endpoint: peer.endpoint,
+            format: if incoming { &local } else { &peer }.format(),
             local,
             peer,
             local_answer: incoming,
@@ -467,7 +520,7 @@ impl Leg {
 
     pub fn request(
         &mut self,
-        config: &Config,
+        config: &Path,
         io: &mut dyn Control,
         kind: Method<'_>,
     ) -> Result<Packet> {
@@ -481,6 +534,11 @@ impl Leg {
             Method::Update => ("UPDATE", "", self.timing(true)),
             Method::Bye => ("BYE", "", String::new()),
             Method::Options => ("OPTIONS", "", String::new()),
+            Method::Refer(target) => (
+                "REFER",
+                "",
+                format!("Refer-To: {target}\r\nReferred-By: <{}>\r\n", self.identity),
+            ),
         };
         self.dialog.request(
             config,
@@ -498,6 +556,90 @@ impl Leg {
     pub fn new_sdp(&mut self, direction: Mode) -> Result<Audio> {
         self.version = self.version.checked_add(1).ok_or(Error::TooMany)?;
         self.local.describe(direction, self.version)
+    }
+
+    /// Our side as the answer to an offer inside the conversation.
+    pub fn answer_sdp(&mut self, direction: Mode, offer: &Audio) -> Result<Audio> {
+        let local = self.local.within(offer)?;
+        self.version = self.version.checked_add(1).ok_or(Error::TooMany)?;
+        local.describe(direction, self.version)
+    }
+
+    /// The same for any offer which has the codec in use. The description so
+    /// far is kept while it names that codec first, under its number. Else the
+    /// answer names it alone, under the number of the offer. With a new number
+    /// `State::retune` gives the call a new channel. Another codec is refused
+    /// and changes nothing.
+    pub(crate) fn answer_offer(
+        &mut self,
+        direction: Mode,
+        offer: &Audio,
+        me: Ipv6Addr,
+        io: &mut dyn Control,
+    ) -> std::result::Result<Audio, Refused> {
+        let used = &self.format;
+        let now = if self.local_answer {
+            &self.local
+        } else {
+            &self.peer
+        };
+        let Some(next) = offer.find(used, now.modes(used)) else {
+            eprintln!(
+                "a22x-ims: in use {used:?}, ours {}, offered {}",
+                self.local.list(),
+                offer.list()
+            );
+            return Err((Error::Unsupported, "the codec in use is not offered"));
+        };
+        if next != *used {
+            return self
+                .answer_anew(direction, &next, &offer.only(&next), me, io)
+                .map_err(|e| (e, "our description with a new number"));
+        }
+        if offer.offered(&self.local) && self.local.format() == *used {
+            return self.new_sdp(direction).map_err(|e| (e, "our description"));
+        }
+        let less = self.local.within(offer);
+        if less.is_ok_and(|local| local.format() == *used) {
+            let answer = self.answer_sdp(direction, offer);
+            return answer.map_err(|e| (e, "our shorter description"));
+        }
+        let used = used.clone();
+        self.answer_anew(direction, &used, &offer.body, me, io)
+            .map_err(|e| (e, "our new description"))
+    }
+
+    fn answer_anew(
+        &mut self,
+        direction: Mode,
+        used: &Format,
+        offer: &str,
+        me: Ipv6Addr,
+        io: &mut dyn Control,
+    ) -> Result<Audio> {
+        let next = self.version.checked_add(1).ok_or(Error::TooMany)?;
+        let id = self.local.origin_id().ok_or(Error::Unsupported)?;
+        let local = io
+            .answer_update(me, (id, next), offer, self.media().body)
+            .and_then(Audio::parse)?;
+        if local.format() != *used {
+            return Err(Error::Unsupported);
+        }
+        self.version = next;
+        if local.mode == direction {
+            return Ok(local);
+        }
+        self.version = next.checked_add(1).ok_or(Error::TooMany)?;
+        local.describe(direction, self.version)
+    }
+
+    /// The format which the next channel for this call is opened with.
+    pub fn agreed(&self) -> Format {
+        if self.local_answer {
+            self.local.format()
+        } else {
+            self.peer.format()
+        }
     }
 
     pub fn media(&self) -> Media<'_> {

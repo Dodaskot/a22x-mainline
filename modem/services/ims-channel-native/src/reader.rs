@@ -1,4 +1,4 @@
-use crate::inbound::{Bridge, Peer, Scope};
+use crate::inbound::{Bridge, Note, Peer, Scope};
 use crate::registration::{
     timing::{Arrival, Arrived},
     Reader,
@@ -335,6 +335,11 @@ impl Channels {
             .filter_map(|p| p.inbound.as_ref())
             .find(|i| i.uncertain())
             .map(|i| i.scope().key)
+    }
+    pub fn notes(&mut self, out: &mut Vec<(Note, Option<sip::Error>)>) {
+        for bridge in self.paths.iter_mut().filter_map(|p| p.inbound.as_mut()) {
+            bridge.notes(out);
+        }
     }
     pub fn live(&self, route: Route) -> bool {
         self.socket(route).is_some()

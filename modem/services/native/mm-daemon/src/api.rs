@@ -35,6 +35,8 @@ pub enum Action {
     Hangup(Id),
     HangupAll,
     SetHeld(Id, bool),
+    /// Make this held call and the conversation one.
+    Join(Id),
     Manage {
         release: bool,
     },
@@ -143,7 +145,7 @@ fn require(
 ) -> Result<Binding> {
     let current = backend.line(slot);
     if current.owner.generation == 0
-        || !current.state.unlocked()
+        || !backend.speaks(current.owner)
         || guard.is_some_and(|g| g != current.owner)
         || object.is_some_and(|o| o != current.owner)
     {
@@ -192,6 +194,7 @@ fn route(member: &str, wrapped: bool) -> Result<(&'static str, &'static str)> {
         "DeleteCall" if !wrapped => (VOICE, "o"),
         "HangupAll" | "HoldAndAccept" | "HangupAndAccept" if !wrapped => (VOICE, ""),
         "A22xSetHeld" if !wrapped => (CALL, "b"),
+        "JoinMultiparty" if !wrapped => (CALL, ""),
         _ => return Err(Error::Unsupported),
     })
 }
@@ -362,6 +365,7 @@ fn ordinary(
             id.ok_or_else(bad)?,
             arg.ok_or_else(bad)?.read::<bool>().map_err(|_| bad())?,
         ),
+        "JoinMultiparty" => Action::Join(id.ok_or_else(bad)?),
         "HangupAll" => Action::HangupAll,
         "SendDtmf" => Action::SendDtmf(
             id.ok_or_else(bad)?,

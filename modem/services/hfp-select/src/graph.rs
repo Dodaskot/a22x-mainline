@@ -16,6 +16,7 @@ type Result<T> = std::result::Result<T, Error>;
 pub type Serials = [u64; 4];
 
 const NODE: &str = "PipeWire:Interface:Node";
+const DEVICE: &str = "PipeWire:Interface:Device";
 const PORT: &str = "PipeWire:Interface:Port";
 const LINK: &str = "PipeWire:Interface:Link";
 
@@ -63,24 +64,56 @@ impl Value<'_> {
             value => Ok(number(value)? == expected),
         }
     }
-
-    fn loopback(&self) -> bool {
-        self.label("media.class") == Some("Stream/Input/Audio/Internal")
-            && self
-                .label("node.name")
-                .is_some_and(|s| s.starts_with("bluez_capture_internal."))
-    }
 }
 
-pub struct Graph<'a>(Vec<Value<'a>>);
+pub struct Graph<'a> {
+    rows: Vec<Value<'a>>,
+    /// The address of the headset the person chose.
+    wanted: Option<&'a str>,
+}
 
 impl<'a> Graph<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
-        json::parse(bytes).map(Self).ok_or(Invalid)
+        let rows = json::parse(bytes).ok_or(Invalid)?;
+        Ok(Self { rows, wanted: None })
+    }
+
+    pub fn choose(mut self, address: Option<&'a str>) -> Self {
+        self.wanted = address;
+        self
+    }
+
+    /// Whether this node belongs to the chosen headset. Without a choice any
+    /// device will do except a watch, which must not take the voice alone.
+    fn eligible(&self, p: &Value<'_>) -> bool {
+        let Some(wanted) = self.wanted else {
+            return !self.watch(p);
+        };
+        if let Some(address) = p.label("api.bluez5.address") {
+            return address.eq_ignore_ascii_case(wanted);
+        }
+        p.label("node.name").is_some_and(|name| {
+            let name = name.replace('_', ":").to_ascii_uppercase();
+            name.contains(&wanted.to_ascii_uppercase())
+        })
+    }
+
+    /// Class of Device: major class wearable, minor class wrist watch.
+    fn watch(&self, p: &Value<'_>) -> bool {
+        let Ok(id) = number(p.get("device.id")) else {
+            return false;
+        };
+        self.rows(DEVICE)
+            .filter(|row| number(row.get("id")) == Ok(id))
+            .filter_map(|row| props(row).ok()?.label("api.bluez5.class"))
+            .filter_map(|s| u32::from_str_radix(s.strip_prefix("0x")?, 16).ok())
+            .any(|class| (class >> 8) & 0x1f == 7 && (class >> 2) & 0x3f == 1)
     }
 
     fn rows(&self, kind: &'static str) -> impl Iterator<Item = &Value<'a>> {
-        self.0.iter().filter(move |r| r.label("type") == Some(kind))
+        self.rows
+            .iter()
+            .filter(move |r| r.label("type") == Some(kind))
     }
 
     fn port_serial(&self, node: u64, direction: &str) -> Result<u64> {
@@ -130,6 +163,7 @@ impl<'a> Graph<'a> {
                 || !p.accepts("audio.channels", 1)?
                 || !p.accepts("audio.rate", 16000)?
                 || node.get("info").and_then(|i| i.label("state")) == Some("error")
+                || !self.eligible(p)
             {
                 continue;
             }
@@ -139,30 +173,44 @@ impl<'a> Graph<'a> {
                 return Err(NoPair);
             }
         }
-        if groups.len() != 1 {
-            return Err(NoPair);
+        // With two headsets, each with its own complete mSBC pair, use the one
+        // connected last (the newest sink object), as Android does. A pair is
+        // never assembled from two devices, and a half pair is never chosen.
+        let mut complete: Vec<_> = groups
+            .into_values()
+            .filter_map(|[src, dst]| Some((src?, dst?)))
+            .collect();
+        if complete.len() > 1 {
+            let mut ranked = Vec::with_capacity(complete.len());
+            for (src, dst) in complete {
+                ranked.push((number(props(dst)?.get("object.serial"))?, src, dst));
+            }
+            ranked.sort_by_key(|row| row.0);
+            let last = ranked.pop().ok_or(NoPair)?;
+            if ranked.last().is_some_and(|r| r.0 == last.0) {
+                return Err(NoPair);
+            }
+            complete = vec![(last.1, last.2)];
         }
-        let [Some(src), Some(dst)] = groups.into_values().next().ok_or(NoPair)? else {
-            return Err(NoPair);
-        };
+        let (src, dst) = complete.pop().ok_or(NoPair)?;
         let sid = number(src.get("id"))?;
         let did = number(dst.get("id"))?;
         if sid == did {
             return Err(NoPair);
         }
 
-        let mut nodes = HashMap::new();
         for row in self.rows(NODE) {
-            nodes.insert(number(row.get("id"))?, props(row)?.loopback());
+            number(row.get("id"))?;
+            props(row)?;
         }
+        // Other sounds of the session may play to the headset as well: a key
+        // tone, a message, music which has not paused yet. PipeWire mixes them,
+        // and they end by themselves. Only the headset must not hear itself.
         for link in self.rows(LINK) {
             let info = link.get("info").ok_or(Invalid)?;
             let out = number(info.get("output-node-id"))?;
             let input = number(info.get("input-node-id"))?;
-            if out == sid && nodes.get(&input) == Some(&true) {
-                continue;
-            }
-            if [out, input].iter().any(|id| *id == sid || *id == did) {
+            if out == sid && input == did {
                 return Err(NoPair);
             }
         }
@@ -182,7 +230,7 @@ impl<'a> Graph<'a> {
     }
 
     pub fn headset_input(&self) -> Result<&str> {
-        let mut target = None;
+        let mut found = Vec::new();
         for node in self.rows(NODE) {
             let p = props(node)?;
             if p.label("media.class") != Some("Audio/Source") {
@@ -191,13 +239,28 @@ impl<'a> Graph<'a> {
             if let Some(name) = p
                 .label("node.name")
                 .filter(|n| n.starts_with("bluez_input."))
+                .filter(|_| self.eligible(p))
             {
-                if target.replace(name).is_some() {
-                    return Err(NoPair);
-                }
+                found.push((p.get("object.serial"), name));
             }
         }
-        let name = target.ok_or(NoPair)?;
+        // One source needs no order. Several are ordered by their object
+        // serial; without distinct serials the choice would be a guess.
+        let name = match found.len() {
+            1 => found[0].1,
+            _ => {
+                let mut ranked = Vec::with_capacity(found.len());
+                for (serial, name) in found {
+                    ranked.push((number(serial).map_err(|_| NoPair)?, name));
+                }
+                ranked.sort_by_key(|row| row.0);
+                let last = ranked.pop().ok_or(NoPair)?;
+                if ranked.last().is_some_and(|r| r.0 == last.0) {
+                    return Err(NoPair);
+                }
+                last.1
+            }
+        };
         if !name.chars().all(crate::printable::printable) {
             return Err(NoPair);
         }

@@ -1447,7 +1447,8 @@ enum BEACON_REPORT_DETAIL {
 /* two pairwise, one AKM suite, one PMKID */
 #define ELEM_MAX_LEN_WPA                            38
 /* two pairwise, one AKM suite, one PMKID */
-#define ELEM_MAX_LEN_RSN                            42
+/* CCMP with eight key managements, a PMKID count and a management cipher */
+#define ELEM_MAX_LEN_RSN                            54
 /* one pairwise, one AKM suite, one BKID */
 #define ELEM_MAX_LEN_WAPI                           38
 /* one pairwise, one AKM suite, one BKID */

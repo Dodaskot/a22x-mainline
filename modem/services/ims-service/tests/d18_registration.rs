@@ -83,6 +83,17 @@ fn unpack(field: &str) -> Vec<String> {
         .collect()
 }
 
+// The archived D18 generator predates db44b60. Only this one complete
+// header line changed. Keep asserting every byte and reject a different,
+// absent or duplicated User-Agent, including a reversion to the old value.
+fn current_public(reference: &str) -> String {
+    const HEADER: &str = "\r\nUser-Agent: ";
+    const D18: &str = "\r\nUser-Agent: A22x Debian\r\n";
+    assert_eq!(reference.matches(HEADER).count(), 1);
+    let (before, after) = reference.split_once(D18).expect("exact D18 User-Agent");
+    format!("{before}{HEADER}A22x\r\n{after}")
+}
+
 // The two reference generators live in ims-registration/tests. Use their
 // immutable public output on both CPUs. Select the matching row by all keys.
 fn trace(slot: Slot, name: &str, case: &str) -> (Vec<String>, Vec<String>) {
@@ -172,7 +183,7 @@ fn initial(slot: Slot, case: &str) {
             let id = fields.next().unwrap().parse::<u64>().unwrap();
             let at = fields.next().unwrap().parse::<u64>().unwrap();
             assert_eq!(at, now);
-            let projected = fields.next().unwrap();
+            let projected = current_public(fields.next().unwrap());
             let n = &mut attempts[usize::try_from(id - 1).unwrap()];
             let offered = Step::Send {
                 path: id,
@@ -188,7 +199,7 @@ fn initial(slot: Slot, case: &str) {
                 continue;
             }
             if now == 0 {
-                pair(key, "public", projected, public.as_str());
+                pair(key, "public", projected.as_str(), public.as_str());
             }
             assert_eq!(projected, public);
             *n += 1;
@@ -374,7 +385,7 @@ mod service {
         pair(
             (slot, "Ims._register", case, 0),
             "public",
-            reference[0].strip_prefix("public ").unwrap(),
+            current_public(reference[0].strip_prefix("public ").unwrap()).as_str(),
             public.as_str(),
         );
         pair(

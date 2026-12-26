@@ -1,4 +1,5 @@
-//! Synthetic notice attribution. No transport, device or worker is opened.
+//! Synthetic notices and calls. Only the hold hint fixture opens a private
+//! Unix datagram. No device or worker is opened.
 use super::*;
 use a22x_telephony::subscription::{Line, LineState, Selection, Slot};
 use calls::ims::{client::LegKey, Notice};
@@ -44,7 +45,7 @@ fn command(
     let kind = match operation {
         calls::Operation::Automatic(calls::Automatic::EnableMulti) => rt::Kind::EnableMulti,
         calls::Operation::DropAll => rt::Kind::DropAll,
-        calls::Operation::Multi { .. } => rt::Kind::Multi,
+        calls::Operation::Multi { .. } | calls::Operation::Add { .. } => rt::Kind::Multi,
         _ => panic!(),
     };
     GroupCommand {
@@ -165,5 +166,112 @@ fn enabling_and_whole_group_release_have_distinct_acknowledgements() {
             .is_none());
         assert!(j.receipt(&done, None).is_err());
         assert!(j.receipt(&done, Some(primary)).unwrap() == Some(marker));
+    }
+}
+
+#[cfg(not(feature = "service"))]
+#[test]
+fn the_hold_hint_requires_a_live_local_path_for_resume_and_swap() {
+    use crate::{
+        transport::{Configuration, Transport},
+        voice_fixture::{ticket, Rig, ONE, R, TWO},
+    };
+    use std::{
+        fs,
+        os::unix::{
+            fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+            net::UnixDatagram,
+        },
+    };
+    let root = std::env::temp_dir().join(format!("h{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let peer = UnixDatagram::bind(root.join("peer.sock")).unwrap();
+    fs::set_permissions(root.join("peer.sock"), fs::Permissions::from_mode(0o600)).unwrap();
+    let io = Transport::attach(
+        Configuration::Datagram(&root),
+        fs::metadata(&root).unwrap().uid(),
+        1,
+    )
+    .unwrap();
+    let mut work = Work::new(Some(io));
+    work.enable_multi().unwrap();
+    // The last service observation had audio. No local media route is
+    // attached to the owner at the subsequent D-Bus read.
+    let mut actual = vec![];
+    for owner in [ONE, TWO] {
+        let mut r = Rig::new(owner, false);
+        let a = r.draft();
+        let start = ticket(r.req(R::Start(a)).unwrap());
+        let _ = r.cs_write(start);
+        let _ = r.frame(1, &[2, 6, 2, 1, 0, 0, 7, 1, 1, 0, 0, 0]).unwrap();
+        let mut sample = |r: &mut Rig, id| {
+            assert!(r.s.can_hold(&r.b, id));
+            std::mem::swap(&mut work.voice, &mut r.s);
+            let visible = work.hold_available(&r.b, id);
+            std::mem::swap(&mut work.voice, &mut r.s);
+            visible
+        };
+        let single = sample(&mut r, a);
+        let _ = r.frame(2, &[2, 6, 2, 1, 0, 0, 7, 1, 2, 0, 0, 0]).unwrap();
+        let held = sample(&mut r, a);
+        let _ = r.frame(3, &[2, 6, 2, 1, 0, 0, 7, 1, 1, 0, 0, 0]).unwrap();
+        let _ = r.frame(4, &[2, 2, 3]).unwrap();
+        let b = r
+            .frame(
+                5,
+                &[2, 6, 2, 2, 0, 0, 7, 1, 1, 0, 0, 0, 0, 0, 8, 0, 6, 0, 0, 0],
+            )
+            .unwrap()
+            .announce[0]
+            .unwrap();
+        let _ = r
+            .frame(
+                6,
+                &[2, 6, 2, 2, 0, 0, 7, 1, 2, 0, 0, 0, 0, 0, 8, 0, 1, 0, 0, 0],
+            )
+            .unwrap();
+        actual.push([single, held, sample(&mut r, a), sample(&mut r, b)]);
+    }
+    drop(work);
+    drop(peer);
+    fs::remove_dir_all(&root).unwrap();
+    assert_eq!(actual, [[true, false, false, false]; 2]);
+}
+
+#[test]
+fn a_second_dial_is_settled_by_its_own_leg_or_refusal() {
+    for slot in Slot::ALL {
+        let owner = Binding {
+            slot,
+            generation: 2,
+        };
+        let primary = object(owner, 1);
+        let added = object(owner, 2);
+        let marker = Attempt::fixture(8, owner, SERIAL, 0);
+        let refused = |serial| {
+            let kind = NoticeKind::Voice(EventKind::MultiRefused("busy".into()));
+            notice(owner, kind, serial)
+        };
+        for answer in [
+            leg(owner, KEY, LegState::Dialing, Some(SERIAL)),
+            refused(Some(SERIAL)),
+        ] {
+            let mut j = GroupJournal::default();
+            assert!(j.receipt(&answer, Some(added)).is_err());
+            let plan = command(
+                owner,
+                calls::Operation::Add { id: added },
+                Some((primary, added)),
+            );
+            j.record(plan, marker).unwrap();
+            // The first call may change meanwhile without settling the dial.
+            for state in [LegState::Held, LegState::Ended] {
+                let other = leg(owner, KEY, state, None);
+                assert!(j.receipt(&other, Some(primary)).unwrap().is_none());
+            }
+            assert!(j.receipt(&answer, Some(primary)).is_err());
+            assert!(j.receipt(&refused(None), Some(added)).is_err());
+            assert!(j.receipt(&answer, Some(added)).unwrap() == Some(marker));
+        }
     }
 }

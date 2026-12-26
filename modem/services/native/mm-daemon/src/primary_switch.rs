@@ -1,5 +1,6 @@
-//! Same-turn evidence for a request to return from SIM2 to SIM1. The lane
-//! command itself carries no SIM1 APN. Never replace the template here.
+//! Same-turn evidence for a request to return from SIM2 to SIM1. A blank
+//! template may use a checked Internet profile on this activation only.
+//! The saved template and the initial attach policy stay untouched.
 use super::{files, Controller, Operation, Slot, Work};
 use crate::{source::Source, transport::Template};
 
@@ -7,6 +8,7 @@ pub(super) struct PrimarySwitch {
     op: Operation,
     from: files::Lane,
     template: Template,
+    pub(super) profile: Option<files::ReturnProfile>,
 }
 
 impl PrimarySwitch {
@@ -29,17 +31,42 @@ impl PrimarySwitch {
         view: files::Snapshot,
         template: Template,
         selected: &files::Apn<'_>,
+        only: bool,
     ) -> Option<Self> {
-        (Self::accepts(op, from, view)
-            && template.owner == op.binding
-            && (template.control.matches_apn(selected) || template.control.network_default()))
-        .then_some(Self { op, from, template })
+        if !Self::accepts(op, from, view) || template.owner != op.binding {
+            return None;
+        }
+        let profile = if only && template.control.network_default() {
+            // The command with a name takes the witnesses of two cards. The
+            // plain one brings SIM1 back as it starts alone after a boot.
+            // `access_turn` gives it the access point then, as it does there.
+            None
+        } else if template.control.network_default() {
+            Some(files::ReturnProfile::from_selection(selected)?)
+        } else if template.control.matches_apn(selected) {
+            None
+        } else {
+            return None;
+        };
+        Some(Self {
+            op,
+            from,
+            template,
+            profile,
+        })
     }
 
+    fn confirmed(self, mut fresh: Self) -> Option<Self> {
+        if self.op != fresh.op || self.from != fresh.from || self.profile != fresh.profile {
+            return None;
+        }
+        fresh.template = self.template.confirm(fresh.template).ok()?;
+        Some(fresh)
+    }
+
+    #[cfg(test)]
     fn confirms(self, fresh: Self) -> bool {
-        self.op == fresh.op
-            && self.from == fresh.from
-            && self.template.confirm(fresh.template).is_ok()
+        self.confirmed(fresh).is_some()
     }
 }
 
@@ -55,8 +82,9 @@ impl Controller {
         if !PrimarySwitch::accepts(op, from, view) {
             return None;
         }
+        let only = self.alone(op.binding);
         self.read_primary_template(op.binding, source, work, Some(op), |template, selected| {
-            PrimarySwitch::observe(op, from, view, template, selected)
+            PrimarySwitch::observe(op, from, view, template, selected, only)
         })
     }
 
@@ -67,7 +95,7 @@ impl Controller {
         from: files::Lane,
         source: &Source,
         work: &mut Work,
-    ) -> Option<()> {
+    ) -> Option<PrimarySwitch> {
         if !self.idle_except(Some(op)) {
             return None;
         }
@@ -75,9 +103,10 @@ impl Controller {
         // before reserve. It takes its own fresh sample at handoff.
         let view = self.sample?;
         let fresh = work.io().ok()?.apn_control(op.binding).ok()?;
+        let only = self.alone(op.binding);
         let selected = self.profile_apn(op.binding, source, work)?;
-        let second = PrimarySwitch::observe(op, from, view, fresh, &selected)?;
-        original.confirms(second).then_some(())
+        let second = PrimarySwitch::observe(op, from, view, fresh, &selected, only)?;
+        original.confirmed(second)
     }
 }
 

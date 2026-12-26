@@ -5,12 +5,18 @@
 mod archive;
 mod disk;
 mod journal;
+mod mailbox_seed;
 mod mms;
 mod snapshot;
 mod watch;
 mod writer;
 
-pub use a22x_inbox_core::{Binding, Clock, Error, Slot};
+use a22x_inbox_core::disposition::{self, Kind as Kind0, Replacements};
+pub use a22x_inbox_core::ims_ready;
+use a22x_inbox_core::report::{decode_report, Ledger, Verdict};
+pub use a22x_inbox_core::report::{CountLog, PduCounts};
+pub use a22x_inbox_core::sim_mail::Record as CardRecord;
+pub use a22x_inbox_core::{Binding, Clock, Error, Slot, Voicemail};
 use a22x_inbox_core::{Delivery, Entry, State, Update as Observed, MAX_FILES};
 pub use a22x_inbox_io::Record;
 use a22x_inbox_io::Spool;
@@ -19,6 +25,7 @@ use a22x_telephony::sms_store::Layout;
 use archive::Pending;
 use disk::{Disk, Job, Reply};
 use journal::Journal;
+pub use mailbox_seed::MailboxSeed;
 pub use snapshot::Published;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
@@ -33,7 +40,20 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Update {
     pub added: Vec<Id>,
     pub removed: Vec<Id>,
+    /// Matched delivery reports. The owner applies each to the backend.
+    pub reported: Vec<Reported>,
     pub completion: Option<Completion>,
+}
+
+/// A status report matched an outgoing message of this exact binding.
+/// `status` is the aggregate TP-ST to publish as DeliveryState.
+pub struct Reported {
+    pub owner: Binding,
+    pub id: Id,
+    pub status: u8,
+    /// Recipient and TP-MR as the report names them.
+    pub number: String,
+    pub reference: u8,
 }
 
 pub struct Completion {
@@ -67,11 +87,14 @@ struct Message {
     files: Vec<u64>,
     timestamp: String,
     payload: Payload,
+    /// Octets of a data SMS. Not MMS: those are in `Payload::Mms`.
+    binary: Option<Vec<u8>>,
 }
 
 #[derive(PartialEq, Eq)]
 enum Kind {
     Sms,
+    Indicator,
     Held,
     Published(Id),
     Duplicate,
@@ -114,7 +137,13 @@ pub struct Inbox {
     disk: Disk,
     publish_while_searching: bool,
     lines: [Option<Binding>; 2],
+    voicemail: [Option<(Binding, Voicemail)>; 2],
+    mailbox_read: [Option<Arc<()>>; 2],
     core: State,
+    reports: Ledger,
+    report_ids: BTreeMap<u64, Id>,
+    reported: Vec<Reported>,
+    counts: [PduCounts; 2],
     boottime_ns: u64,
     publications: Publications,
     last_serial: u64,
@@ -132,7 +161,9 @@ pub struct Inbox {
     waiting: Vec<(Binding, Record)>,
     active: BTreeMap<u64, Active>,
     deferred: VecDeque<Delivery>,
-    duplicates: VecDeque<u64>,
+    automatic: VecDeque<u64>,
+    replacements: Replacements,
+    replaced: VecDeque<u64>,
     messages: BTreeMap<Id, Message>,
     retired: Vec<Id>,
 }
@@ -171,7 +202,13 @@ impl Inbox {
             disk: Disk::spawn(spool, journal)?,
             publish_while_searching: false,
             lines: [None, None],
+            voicemail: [None, None],
+            mailbox_read: [None, None],
             core: State::default(),
+            reports: Ledger::default(),
+            report_ids: BTreeMap::new(),
+            reported: Vec::new(),
+            counts: [PduCounts::default(); 2],
             boottime_ns: now.boottime_ns,
             publications: Publications::default(),
             last_serial: 0,
@@ -185,7 +222,9 @@ impl Inbox {
             waiting: Vec::new(),
             active: BTreeMap::new(),
             deferred: VecDeque::new(),
-            duplicates: VecDeque::new(),
+            automatic: VecDeque::new(),
+            replacements: Replacements::default(),
+            replaced: VecDeque::new(),
             messages: BTreeMap::new(),
             retired: Vec::new(),
         };
@@ -205,6 +244,16 @@ impl Inbox {
 
     fn current(&self, owner: Binding) -> bool {
         self.lines[owner.slot as usize] == Some(owner)
+    }
+
+    /// Only a confirmed card snapshot or a live, durably admitted indication
+    /// belongs to this card. Historical spool entries never seed it.
+    pub fn voicemail(&self, owner: Binding) -> Option<Voicemail> {
+        if self.fault || !self.current(owner) {
+            return None;
+        }
+        let (source, value) = self.voicemail[owner.slot as usize]?;
+        (source == owner).then_some(value)
     }
 
     fn refresh(&mut self, backend: &Backend, now: Option<Clock>) -> Result<()> {
@@ -229,6 +278,7 @@ impl Inbox {
                 if self.core.bind(owner)?.owner.is_some() {
                     return Err(Error::Protocol);
                 }
+                self.reports.bind(owner)?;
                 self.lines[lane] = Some(owner);
             }
         }
@@ -255,12 +305,16 @@ impl Inbox {
             return Err(Error::Protocol);
         }
         self.publications.retire(&mut self.lines, owner)?;
+        self.reports.interrupt(owner);
+        self.replacements.retire(owner);
+        self.reported.retain(|r| r.owner != owner);
+        self.voicemail[lane] = None;
+        self.mailbox_read[lane] = None;
         self.arrivals.retain(|(b, _)| *b != owner);
         self.waiting.retain(|(b, _)| *b != owner);
         self.deferred.retain(|d| d.owner != owner);
         self.active.retain(|_, f| f.owner != owner);
-        self.duplicates
-            .retain(|file| self.active.contains_key(file));
+        self.automatic.retain(|file| self.active.contains_key(file));
         self.messages.retain(|id, m| {
             if m.owner == owner {
                 self.retired.push(*id);
@@ -297,8 +351,79 @@ impl Inbox {
     pub fn watch_fd(&self) -> BorrowedFd<'_> {
         self.watch.fd()
     }
+    /// Passive totals of admitted PDUs by type for one lane, since start.
+    pub fn pdu_counts(&self, slot: Slot) -> PduCounts {
+        self.counts[slot as usize]
+    }
+
+    /// Start matching delivery reports for a message the modem accepted.
+    /// Call only after the Send reply was validated. Nothing is tracked
+    /// unless a report was requested and every part has a confirmed
+    /// reference; the reference comes from the modem's reply, never a guess.
+    pub fn track_sms(
+        &mut self,
+        backend: &Backend,
+        owner: Binding,
+        id: Id,
+        now_ns: u64,
+    ) -> Result<()> {
+        if !self.current(owner) {
+            return Err(Error::Stale);
+        }
+        let object = backend.object(id)?;
+        if object.owner != owner || !object.sms_options.delivery_report_request {
+            return Ok(());
+        }
+        let parts = backend.sms_acceptances(owner, id)?;
+        let Some(first) = parts.first() else {
+            return Ok(());
+        };
+        if parts.len() != usize::from(first.total) {
+            return Ok(());
+        }
+        let refs: Vec<Option<u8>> = parts.iter().map(|p| Some(p.reference)).collect();
+        let validity = object.sms_options.validity().map(|m| m.saturating_mul(60));
+        if self.report_ids.len() >= 1024 {
+            let ledger = &self.reports;
+            self.report_ids.retain(|raw, _| ledger.knows(*raw));
+        }
+        self.reports
+            .submitted(owner, id.raw(), &object.number, &refs, now_ns, validity)?;
+        self.report_ids.insert(id.raw(), id);
+        Ok(())
+    }
+
+    /// A PDU of another type than DELIVER. Only a status report with a
+    /// unique match on this lane changes anything; the rest is dropped.
+    fn status_pdu(&mut self, owner: Binding, now: Clock, record: &Record) {
+        let counts = &mut self.counts[owner.slot as usize];
+        let Ok(Some(report)) = decode_report(&record.raw) else {
+            return;
+        };
+        match self.reports.report(owner, now.boottime_ns, &report) {
+            Verdict::Update { id, mm_state, .. } => {
+                counts.matched = counts.matched.saturating_add(1);
+                let status = u8::try_from(mm_state).ok();
+                if let (Some(&id), Some(status)) = (self.report_ids.get(&id), status) {
+                    self.reported.push(Reported {
+                        owner,
+                        id,
+                        status,
+                        number: report.recipient.clone(),
+                        reference: report.reference,
+                    });
+                }
+            }
+            _ => counts.unmatched = counts.unmatched.saturating_add(1),
+        }
+    }
+
     pub fn deadline_ns(&self) -> Option<u64> {
         self.core.deadline_ns()
+    }
+    /// Octets of a received data SMS, for the MM `Data` property.
+    pub fn binary(&self, id: Id) -> Option<&[u8]> {
+        self.messages.get(&id)?.binary.as_deref()
     }
     pub fn timestamp(&self, id: Id) -> Option<&str> {
         self.messages.get(&id).map(|m| m.timestamp.as_str())
@@ -311,7 +436,8 @@ impl Inbox {
             || self.scanning
             || self.pending.is_some()
             || !self.arrivals.is_empty()
-            || !self.duplicates.is_empty()
+            || !self.automatic.is_empty()
+            || !self.replaced.is_empty()
     }
 
     /// Drive watch, archive and multipart deadlines without an MMS route.
@@ -337,8 +463,10 @@ impl Inbox {
         self.refresh(backend, Some(now))?;
         let mut update = Update {
             removed: std::mem::take(&mut self.retired),
+            reported: std::mem::take(&mut self.reported),
             ..Update::default()
         };
+        self.reports.expire(now.boottime_ns);
         if self.writer_pending() {
             return Ok(update);
         }
@@ -364,7 +492,13 @@ impl Inbox {
         self.deferred.extend(self.core.drain(now.boottime_ns));
         self.publish(backend, &mut update)?;
         if !self.scanning {
-            if let Some(id) = self.duplicates.pop_front() {
+            if let Some(raw) = self.replaced.pop_front() {
+                let old = self.messages.iter().find(|(id, _)| id.raw() == raw);
+                if let Some((&old_id, message)) = old {
+                    let (owner, files) = (message.owner, message.files.clone());
+                    self.archive_with(owner, serials(), Some(old_id), files, true)?;
+                }
+            } else if let Some(id) = self.automatic.pop_front() {
                 let owner = self.active.get(&id).ok_or(Error::Stale)?.owner;
                 self.archive(owner, serials(), None, vec![id])?;
             } else if self.changed && !fresh && update.added.is_empty() {
@@ -374,6 +508,7 @@ impl Inbox {
             }
         }
         self.fault = false;
+        update.reported.append(&mut self.reported);
         Ok(update)
     }
 
@@ -389,28 +524,46 @@ impl Inbox {
                 .map_err(io_error)?
                 .ok_or(Error::Protocol)?
                 .message;
-            decoded.push((owner, record, message, false));
+            decoded.push((owner, record, message, false, false));
         }
         for (owner, record) in std::mem::take(&mut self.arrivals) {
             if !self.current(owner) {
                 continue;
             }
+            self.counts[owner.slot as usize].note(&record.raw);
             // Writer admission already matched the complete IPC frame,
             // identity, lane and durable receipt. D18 skips only this
             // undecodable TPDU. Keep the original in the inventory without
             // another receipt, MMS callback, archive or MM object.
             let entry = match record.entry() {
                 Ok(Some(entry)) => entry,
-                Ok(None) | Err(a22x_inbox_io::Error::InvalidFrame) => continue,
+                // A status report is consumed here. It keeps its inventory
+                // slot and never reaches the MM object table or an archive.
+                Ok(None) | Err(a22x_inbox_io::Error::InvalidFrame) => {
+                    self.status_pdu(owner, now, &record);
+                    continue;
+                }
                 Err(error) => return Err(io_error(error)),
             };
             let held = owner.slot == Slot::One && route(owner, &record)?;
             let message = entry.message;
-            decoded.push((owner, record, message, held));
+            decoded.push((owner, record, message, held, true));
         }
-        for (owner, record, message, held) in decoded {
+        for (owner, record, message, held, fresh) in decoded {
+            // Type 0 is acknowledged by the writer and then shown to nobody.
+            let silent = fresh && !held && disposition::classify(&message).kind == Kind0::Silent;
+            let indication = message.indication.filter(|_| fresh && !held);
+            if let Some(info) = indication {
+                self.mailbox_read[owner.slot as usize] = None;
+                self.voicemail[owner.slot as usize] = Some((owner, info.voicemail));
+            }
             let kind = if held {
                 Kind::Held
+            } else if silent || indication.is_some_and(|i| !i.store) {
+                // Discard at the UI boundary only. Archive the original
+                // through the existing private, journalled spool operation.
+                self.automatic.push_back(record.id);
+                Kind::Indicator
             } else {
                 let entry = Entry {
                     name: &record.name,
@@ -429,7 +582,7 @@ impl Inbox {
                 match outcome {
                     Observed::Known => return Err(Error::Stale),
                     Observed::Duplicate => {
-                        self.duplicates.push_back(record.id);
+                        self.automatic.push_back(record.id);
                         Kind::Duplicate
                     }
                     Observed::Pending => Kind::Sms,
@@ -502,6 +655,8 @@ impl Inbox {
                 })
                 .collect::<Result<Vec<_>>>()?;
             let (counter, sequence) = self.publications.next(&self.lines, delivery.owner)?;
+            let class = delivery.class;
+            let (replace, sender) = (delivery.replace, delivery.sender.clone());
             let id = match backend.publish_stored_sms(
                 delivery.owner,
                 sequence,
@@ -517,6 +672,24 @@ impl Inbox {
                 other => other?,
             };
             *counter = sequence;
+            if let Some(class) = class {
+                // Cosmetic for clients: a failure never withdraws the SMS.
+                let _ = backend.set_sms_class(delivery.owner, id, class);
+            }
+            if let Some(pid) = replace {
+                let _ = backend.set_sms_replace(delivery.owner, id, pid);
+            }
+            // The new object exists and its record is durable. Only now is
+            // the previous one with the same sender and PID queued for
+            // removal; its files go to the archive, never deleted.
+            if let Some(pid) = replace {
+                if let Ok(Some(old)) =
+                    self.replacements
+                        .insert_key(delivery.owner, &sender, pid, id.raw())
+                {
+                    self.replaced.push_back(old);
+                }
+            }
             self.messages.insert(
                 id,
                 Message {
@@ -524,6 +697,7 @@ impl Inbox {
                     files,
                     timestamp: delivery.timestamp,
                     payload: Payload::Text(delivery.id),
+                    binary: delivery.binary,
                 },
             );
             update.added.push(id);

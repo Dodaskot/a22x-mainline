@@ -71,7 +71,10 @@ fn profiles_and_choice() {
                         ("sim-id", Text(id)),
                         ("home-only", Bool(high)),
                     ];
-                    let ip = [("route-metric", I64(if high { 1040 } else { 1050 }))];
+                    let ip = [
+                        ("method", Text("auto")),
+                        ("route-metric", I64(if high { 1040 } else { 1050 })),
+                    ];
                     let entry = Connection {
                         path: PROFILE,
                         version: 2,

@@ -72,6 +72,10 @@ enum Exit {
 trait Port {
     fn sample(&self) -> Result<Sample, Error>;
     fn start(&mut self, command: Command) -> Result<(), Error>;
+    /// A result produced during start, without reading or reaping a child.
+    fn ready_inline(&self) -> bool;
+    /// Take only a successful probe exit. The ordinary status must still see it.
+    fn ready_probe(&mut self) -> bool;
     fn status(&mut self) -> Result<Exit, Error>;
     fn stop(&mut self);
 }
@@ -90,9 +94,14 @@ struct Job {
     until: u64,
     next: u64,
     cancelled: bool,
+    retiring: bool,
 }
 
 impl Job {
+    fn probing(&self) -> bool {
+        matches!(self.step, Step::Probe(_)) && !self.cancelled && !self.retiring
+    }
+
     fn receipt(&self, outcome: Outcome) -> Completion {
         Completion {
             op: self.op,
@@ -209,6 +218,7 @@ impl State {
             until,
             next: now_ns + POLL_NS,
             cancelled: false,
+            retiring: false,
         };
         // Failure to launch the first read-only check has no network effect.
         if port.start(job.step.command()).is_err() {
@@ -216,6 +226,19 @@ impl State {
         }
         self.job = Some(job);
         Ok(None)
+    }
+
+    fn retire(&mut self, op: Operation, io_serial: u64) -> Result<(), Error> {
+        self.require(op.binding)?;
+        let job = self
+            .job
+            .as_mut()
+            .filter(|job| job.op == op && job.io_serial == io_serial && !job.cancelled)
+            .ok_or(Error::Stale)?;
+        // Do not kill the child or synthesize a receipt. A lost child,
+        // timeout or changed interface still produces Outcome::Unknown.
+        job.retiring = true;
+        Ok(())
     }
 
     fn finish(&mut self, outcome: Outcome) -> Option<Completion> {
@@ -227,14 +250,45 @@ impl State {
     }
 
     fn poll(&mut self, port: &mut impl Port, now_ns: u64) -> Result<Option<Completion>, Error> {
+        self.poll_inner(port, now_ns, |_| true)
+    }
+
+    fn poll_bound(
+        &mut self,
+        port: &mut impl Port,
+        now_ns: u64,
+        op: Operation,
+        io_serial: u64,
+        current: impl FnOnce(u64) -> bool,
+    ) -> Result<Option<Completion>, Error> {
+        if !self
+            .job
+            .as_ref()
+            .is_some_and(|j| j.op == op && j.io_serial == io_serial)
+        {
+            return Err(Error::Stale);
+        }
+        self.poll_inner(port, now_ns, current)
+    }
+
+    fn poll_inner(
+        &mut self,
+        port: &mut impl Port,
+        now_ns: u64,
+        current: impl FnOnce(u64) -> bool,
+    ) -> Result<Option<Completion>, Error> {
         if now_ns < self.now {
             return Err(Error::Stale);
         }
+        let later = now_ns > self.now;
         self.now = now_ns;
         let Some(job) = self.job.as_ref() else {
             return Ok(None);
         };
-        if now_ns < job.next {
+        // An existing MM turn has already verified the operation. Only
+        // advance a completed read-only probe. The regular status, link
+        // check and one-command limit below also apply to this path.
+        if now_ns < job.next && !(later && job.probing() && port.ready_probe()) {
             return Ok(None);
         }
         if now_ns >= job.until || self.require(job.op.binding).is_err() {
@@ -257,23 +311,40 @@ impl State {
             Exit::Code(code) if !job.cancelled => code,
             _ => return Ok(self.finish(Outcome::Unknown)),
         };
+        let next = job.step.advance(code);
+        // Only the initial probes are known to have had no side effects.
+        // On their final matching receipt, let MM veto the first change.
+        // Still check the interface below, even on a veto. Losing its
+        // identity or a child must retain the ordinary Unknown barrier.
+        if job.probing()
+            && matches!(next, Ok(Some(Step::Address | Step::Install(_))))
+            && !current(job.until)
+        {
+            job.retiring = true;
+        }
         // Recheck the held interface before every subsequent dispatch, including
         // after a helper returned zero. MM also rechecks lane, card and policy.
         let current = match port.sample() {
             Ok(sample) if job.initial.same_link(sample) => sample,
             _ => return Ok(self.finish(Outcome::Unknown)),
         };
-        match job.step.advance(code) {
+        match next {
             Err(()) => {
                 self.failed = Some((job.step.command().args, code));
                 Ok(self.finish(Outcome::Rejected))
             }
             Ok(None) if current.none => Ok(self.finish(Outcome::Confirmed)),
             Ok(None) => Ok(self.finish(Outcome::Rejected)),
+            Ok(Some(_)) if job.retiring => Ok(self.finish(Outcome::Rejected)),
             Ok(Some(step)) => {
                 job.step = step;
                 if port.start(step.command()).is_err() {
                     return Ok(self.finish(Outcome::Rejected));
+                }
+                // The mode write is synchronous. Ask MM for the next turn
+                // now, retaining its owner checks and our *later* readback.
+                if matches!(step, Step::Address) && port.ready_inline() {
+                    job.next = now_ns;
                 }
                 Ok(None)
             }
@@ -336,9 +407,38 @@ impl Link {
         self.state.poll(&mut self.port, now_ns)
     }
 
+    /// As poll, restricted to the exact MM reservation. The callback
+    /// sees the original BOOTTIME expiry only at the first change, after
+    /// a completed read-only probe. It cannot revoke a dispatched change.
+    pub fn poll_bound(
+        &mut self,
+        now_ns: u64,
+        op: Operation,
+        io_serial: u64,
+        current: impl FnOnce(u64) -> bool,
+    ) -> Result<Option<Completion>, Error> {
+        self.state
+            .poll_bound(&mut self.port, now_ns, op, io_serial, current)
+    }
+
+    /// Reap only the current child. Never start the next command under
+    /// an edited settings grant. poll() still owns the original receipt.
+    pub fn retire(&mut self, op: Operation, io_serial: u64) -> Result<(), Error> {
+        self.state.retire(op, io_serial)
+    }
+
     /// The fixed command that ended the last setup, and its exit code.
     pub fn failed(&mut self) -> Option<(&'static [&'static str], i32)> {
         self.state.failed.take()
+    }
+
+    /// On a turn that was due anyway, MM can check a finished read-only
+    /// probe after revalidating its owner. No earlier timer is requested.
+    pub fn may_poll(&self, now_ns: u64) -> bool {
+        self.state
+            .job
+            .as_ref()
+            .is_some_and(|job| now_ns >= job.next || (now_ns > self.state.now && job.probing()))
     }
 
     pub fn deadline_ns(&self) -> Option<u64> {

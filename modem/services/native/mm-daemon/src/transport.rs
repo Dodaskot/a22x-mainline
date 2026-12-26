@@ -101,6 +101,42 @@ pub enum OpKind {
     VoiceManagement = 27,
     RecoveryLab = 28,
     ImsAccess = 29,
+    // These retain the Generic fence. Neither is a shared access query.
+    AudioFocus = 30,
+    AudioTone = 31,
+}
+
+impl OpKind {
+    /// A record which has to survive the loss of power. The sound commands of
+    /// a call are not among them: the modem which had them has lost its power
+    /// as well. An end of this process alone leaves the record in place. On
+    /// 24.12.2026 the wait for the disk took the whole time of a command.
+    fn durable(self) -> bool {
+        self != Self::ImsCp
+    }
+
+    /// Mobile data: its link, its lane, its choice and NetworkManager.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    fn data(self) -> bool {
+        matches!(
+            self,
+            Self::DataSetup | Self::DataSwitch | Self::DataStore | Self::DataNm
+        )
+    }
+
+    /// The attach profile of a SIM and the lookup of its home network.
+    fn profile(self) -> bool {
+        matches!(
+            self,
+            Self::HomeBegin
+                | Self::Secondary
+                | Self::ProfileLookup
+                | Self::ProfileHomeBegin
+                | Self::ProfilePair
+                | Self::ProfileAttach
+                | Self::ProfileSubmit
+        )
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -163,6 +199,7 @@ impl Attempt {
         }
     }
 
+    #[cfg(test)]
     fn new(tag: u64, owner: Binding, serial: u64, part: u8) -> Self {
         Self::with_op(tag, owner, serial, part, OpKind::Generic)
     }
@@ -183,6 +220,8 @@ impl Attempt {
 }
 pub enum Output<'a> {
     Dial(&'a str),
+    /// An emergency number on a line without a network.
+    Help(&'a str),
     Answer(Option<VoiceCut>),
     Hangup(Option<VoiceCut>),
     Inventory,
@@ -198,6 +237,8 @@ pub enum Output<'a> {
     Pair(&'a [u8; 85], VoiceCut),
     #[cfg(not(feature = "guest"))]
     ModeGet,
+    #[cfg(not(feature = "guest"))]
+    NrConfigGet,
     #[cfg(not(feature = "guest"))]
     ModeSet(a22x_n084_io::Networks),
     #[cfg(not(feature = "guest"))]
@@ -219,8 +260,11 @@ pub(crate) enum Control<'a> {
     Pin(&'a [u8]),
     Radio(a22x_n084_io::Slot, a22x_n084_io::Power),
     Networks(a22x_n084_io::Slot, a22x_n084_io::Networks),
+    ReadNetworks(a22x_n084_io::Slot),
     SecondService(a22x_n084_io::Service),
     SecondIdentity,
+    ImsClose(a22x_n084_io::Slot),
+    FirstIdentity,
     SecondAttach(&'a [u8; 320]),
     Attach(&'a [u8; 320]),
 }
@@ -232,6 +276,10 @@ pub enum SecFrame {
     Indication,
     Verdict,
     Management(u16),
+    /// An answer, a verdict or a notice of the supplementary services.
+    LineService,
+    /// The modem has missed the packets of the running call for some time.
+    Silence,
     Other,
 }
 
@@ -272,8 +320,22 @@ pub struct Transport {
     epoch: u32,
     next: u32,
     stopped: bool,
+    /// The stop belongs to an effect of the data side alone, which can end
+    /// it by starting again.
+    #[cfg_attr(any(feature = "guest", not(feature = "service")), allow(dead_code))]
+    data_stop: bool,
+    /// Tags of the markers of this run not yet settled, and how many were
+    /// reserved and how many control writes went out without one: the
+    /// power hold keeps the phone awake while results are pending.
+    open: std::collections::BTreeMap<u64, OpKind>,
+    reserved: u64,
+    #[cfg_attr(feature = "guest", allow(dead_code))]
+    untracked: u64,
     #[cfg(all(feature = "service", not(feature = "guest")))]
     interface: Option<InterfaceClaim>,
+    /// Trial: a registration goes on beside a call of the other line.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    beside: bool,
 }
 impl Transport {
     pub fn attach(config: Configuration<'_>, uid: u32, epoch: u32) -> Result<Self> {
@@ -331,8 +393,14 @@ impl Transport {
             epoch,
             next: 0,
             stopped: false,
+            data_stop: false,
+            open: Default::default(),
+            reserved: 0,
+            untracked: 0,
             #[cfg(all(feature = "service", not(feature = "guest")))]
             interface: None,
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            beside: false,
         })
     }
 
@@ -367,6 +435,38 @@ impl Transport {
     #[cfg(not(feature = "guest"))]
     pub(crate) fn journal_idle(&self) -> Result<()> {
         self.journal_check(None)
+    }
+
+    /// For a change of the data line during a call. The call keeps its audio
+    /// lease and the record of its IMS session: both describe the call which
+    /// is up and no write which is on its way. Nothing else may be open.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn journal_in_call(&self) -> Result<()> {
+        const CALL: [OpKind; 2] = [OpKind::AudioFocus, OpKind::ImsVoice];
+        if self.journal_only(&CALL, None)? {
+            Ok(())
+        } else {
+            Err(Error::InProgress)
+        }
+    }
+
+    /// Before the first dial over the circuit path. The draft itself already
+    /// holds the audio lease of its line, reserved when it was published. That
+    /// lease is local and covers no modem write, so exactly this record may
+    /// stand beside the dial. Any other record still refuses it.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn journal_idle_beside(&self, owner: Binding, lease: Option<Attempt>) -> Result<()> {
+        let Some(lease) = lease else {
+            return self.journal_check(None);
+        };
+        if lease.op != OpKind::AudioFocus || lease.owner != owner {
+            return Err(Error::InProgress);
+        }
+        let file = identity(&self.check_marker(lease)?);
+        self.journal_check(Some(Exclusive {
+            attempt: lease,
+            file,
+        }))
     }
 
     // HOME must remain the only unresolved write on this transport across
@@ -448,6 +548,7 @@ impl Transport {
 
     /// The durable prefix contains no subscriber identity, text or destination.
     /// This guard precedes both borrowing a TPDU and issuing a voice command.
+    #[cfg(any(test, not(feature = "guest")))]
     pub fn reserve(&mut self, owner: Binding, serial: u64, part: u8) -> Result<Attempt> {
         self.reserve_op(owner, serial, part, OpKind::Generic)
     }
@@ -531,7 +632,7 @@ impl Transport {
                 };
                 match result {
                     Ok(Delivery::Unknown) => {
-                        self.unknown();
+                        self.data_unknown();
                         return Err(Error::Aborted);
                     }
                     Ok(Delivery::Written) => true,
@@ -550,7 +651,14 @@ impl Transport {
     /// must remain the last reservation of this transport.
     #[cfg(all(feature = "service", not(feature = "guest")))]
     fn access_allowed(&self) -> Result<bool> {
-        use std::io::Read;
+        self.access_beside(false)
+    }
+
+    /// A draft and its call hold the audio focus of the line. That record is
+    /// local and covers no modem write, so the question for the serving cell,
+    /// which changes nothing, may stand beside it. Nothing else may.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    fn access_beside(&self, focus: bool) -> Result<bool> {
         const SHARED: [OpKind; 15] = [
             OpKind::ImsCp,
             OpKind::Ussd,
@@ -568,6 +676,13 @@ impl Transport {
             OpKind::VoiceManagement,
             OpKind::ImsAccess,
         ];
+        self.journal_only(&SHARED, focus.then_some(OpKind::AudioFocus))
+    }
+
+    /// Whether every open record is one of these.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    fn journal_only(&self, allowed: &[OpKind], also: Option<OpKind>) -> Result<bool> {
+        use std::io::Read;
         self.ready()?;
         if self.interface.is_some() {
             return Ok(false);
@@ -588,7 +703,11 @@ impl Transport {
                 .open(entry.path())
                 .and_then(|mut f| f.read_exact(&mut prefix))
                 .map_err(bad)?;
-            if !SHARED.iter().any(|&op| op as u8 == prefix[8]) {
+            if !allowed
+                .iter()
+                .chain(also.iter())
+                .any(|&op| op as u8 == prefix[8])
+            {
                 return Ok(false);
             }
         }
@@ -605,6 +724,34 @@ impl Transport {
         owner: Binding,
         serial: u64,
         query: &a22x_ims_access::Query<'_>,
+        keep: bool,
+        expires: u64,
+    ) -> Result<bool> {
+        if !self.query_quiet(query)? {
+            return Ok(false);
+        }
+        let marker = self.reserve_op(owner, serial, 0, OpKind::ImsAccess)?;
+        let result = match &mut self.endpoint {
+            Endpoint::Device(w) => w.access_query(marker, query, keep, expires),
+            #[cfg(test)]
+            Endpoint::JournalOnly(_) => Err(Error::Unsupported),
+        };
+        if matches!(result, Ok(Delivery::Unknown)) {
+            self.unknown();
+            return Err(Error::Aborted);
+        }
+        self.settle(marker)?;
+        result.map(|_| true)
+    }
+
+    /// One read of a SIM file, journaled like the other queries. False if
+    /// the port or the journal is busy: nothing was written then.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn file_query(
+        &mut self,
+        owner: Binding,
+        serial: u64,
+        body: &[u8; a22x_n084_io::SIM_READ],
         expires: u64,
     ) -> Result<bool> {
         if !self.access_quiet()? {
@@ -612,7 +759,35 @@ impl Transport {
         }
         let marker = self.reserve_op(owner, serial, 0, OpKind::ImsAccess)?;
         let result = match &mut self.endpoint {
-            Endpoint::Device(w) => w.access_query(marker, query, expires),
+            Endpoint::Device(w) => w.file_query(marker, body, expires),
+            #[cfg(test)]
+            Endpoint::JournalOnly(_) => Err(Error::Unsupported),
+        };
+        if matches!(result, Ok(Delivery::Unknown)) {
+            self.unknown();
+            return Err(Error::Aborted);
+        }
+        self.settle(marker)?;
+        result.map(|_| true)
+    }
+
+    /// One request of a supplementary service, journaled like the queries.
+    /// The marker covers the local write only. What the network made of it
+    /// is known from the answer, and never repeated without one.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn line_service(
+        &mut self,
+        owner: Binding,
+        serial: u64,
+        request: &a22x_line_services::wire::Request,
+        expires: u64,
+    ) -> Result<bool> {
+        if !self.access_quiet()? {
+            return Ok(false);
+        }
+        let marker = self.reserve_op(owner, serial, 0, OpKind::ImsAccess)?;
+        let result = match &mut self.endpoint {
+            Endpoint::Device(w) => w.line_service(marker, request, expires),
             #[cfg(test)]
             Endpoint::JournalOnly(_) => Err(Error::Unsupported),
         };
@@ -627,11 +802,30 @@ impl Transport {
     /// Check before spending a serial number and two directory syncs.
     #[cfg(all(feature = "service", not(feature = "guest")))]
     pub(crate) fn access_quiet(&self) -> Result<bool> {
-        Ok(match &self.endpoint {
-            Endpoint::Device(w) => w.access_quiet()?,
+        Ok(self.line_quiet()? && self.access_allowed()?)
+    }
+
+    /// The same for one query of the registration owner.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn query_quiet(&self, query: &a22x_ims_access::Query<'_>) -> Result<bool> {
+        let cell = matches!(query, a22x_ims_access::Query::Cell);
+        Ok(self.line_quiet()? && self.access_beside(cell || self.beside)?)
+    }
+
+    /// The queries of a registration may stand beside the lease of the sound
+    /// of a call. Only the trial says so.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn go_beside(&mut self, beside: bool) {
+        self.beside = beside;
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    fn line_quiet(&self) -> Result<bool> {
+        match &self.endpoint {
+            Endpoint::Device(w) => w.access_quiet(),
             #[cfg(test)]
-            Endpoint::JournalOnly(_) => true,
-        } && self.access_allowed()?)
+            Endpoint::JournalOnly(_) => Ok(true),
+        }
     }
 
     /// Answers and the equipment receipt, only for the transport's device.
@@ -772,10 +966,21 @@ impl Transport {
         part: u8,
         op: OpKind,
     ) -> Result<(Attempt, File)> {
+        let attempt = self.number(owner, serial, part, op)?;
+        Ok((attempt, self.mark(attempt)?))
+    }
+
+    /// The identity of the next write, without its record.
+    fn number(&mut self, owner: Binding, serial: u64, part: u8, op: OpKind) -> Result<Attempt> {
         self.ready()?;
         self.next = self.next.checked_add(1).ok_or(Error::TooMany)?;
         let tag = u64::from(self.epoch) << 32 | u64::from(self.next);
-        let attempt = Attempt::with_op(tag, owner, serial, part, op);
+        Ok(Attempt::with_op(tag, owner, serial, part, op))
+    }
+
+    fn mark(&mut self, attempt: Attempt) -> Result<File> {
+        self.ready()?;
+        let (tag, op) = (attempt.tag, attempt.op);
         self.stopped = true;
         let mut marker = OpenOptions::new()
             .write(true)
@@ -783,17 +988,77 @@ impl Transport {
             .mode(0o600)
             .open(self.marker(tag))
             .map_err(bad)?;
-        marker
-            .write_all(&attempt.prefix)
-            .and_then(|_| marker.sync_all())
-            .and_then(|_| self.directory.sync_all())
-            .map_err(bad)?;
+        marker.write_all(&attempt.prefix).map_err(bad)?;
+        if op.durable() {
+            marker
+                .sync_all()
+                .and_then(|_| self.directory.sync_all())
+                .map_err(bad)?;
+        }
         self.stopped = false;
-        Ok((attempt, marker))
+        self.open.insert(tag, op);
+        self.reserved = self.reserved.saturating_add(1);
+        Ok(marker)
+    }
+
+    /// For the power hold: is a result pending, and the write counters.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn writes(&self) -> (bool, u64, u64) {
+        (!self.open.is_empty(), self.reserved, self.untracked)
     }
 
     pub fn unknown(&mut self) {
         self.stopped = true;
+        self.data_stop = false;
+    }
+
+    /// An effect of mobile data or of an attach profile has an unknown
+    /// result. Nobody may write before the data side has started again. A
+    /// stop by anybody else stays what it is.
+    pub(crate) fn data_unknown(&mut self) {
+        self.data_stop |= !self.stopped;
+        self.stopped = true;
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn data_in_doubt(&self) -> bool {
+        self.stopped && self.data_stop
+    }
+
+    /// The data side starts again and knows nothing of its earlier effects,
+    /// as after a start of the service: none of them is repeated, and their
+    /// markers are put aside. Every other marker stays. Refused while the
+    /// writer is stopped for another reason. `recovery` is the marker of a
+    /// reconnect of SIM1, which has the kind of a home network lookup.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn release_data(
+        &mut self,
+        profiles: bool,
+        recovery: Option<u64>,
+        mut set_aside: impl FnMut(&Path) -> bool,
+    ) -> Result<()> {
+        if self.stopped && !self.data_stop {
+            return Err(Error::InProgress);
+        }
+        self.stopped = true;
+        let left: Vec<_> = self
+            .open
+            .iter()
+            .filter(|(tag, op)| op.data() || recovery == Some(**tag) || profiles && op.profile())
+            .map(|(tag, op)| (*tag, *op))
+            .collect();
+        for (tag, op) in left {
+            if op.profile() {
+                self.release_home();
+            }
+            if !set_aside(&self.marker(tag)) {
+                return Err(Error::Aborted);
+            }
+            self.open.remove(&tag);
+        }
+        self.directory.sync_all().map_err(bad)?;
+        (self.stopped, self.data_stop) = (false, false);
+        Ok(())
     }
 
     fn check_marker(&self, attempt: Attempt) -> Result<std::fs::Metadata> {
@@ -868,7 +1133,15 @@ impl Transport {
         if matches!(attempt.op, OpKind::HomeBegin | OpKind::ProfileHomeBegin) {
             self.release_home();
         }
-        self.settle_marker(attempt, None)
+        self.settle_marker(attempt, None)?;
+        match &mut self.endpoint {
+            #[cfg(all(test, feature = "service", not(feature = "guest")))]
+            Endpoint::JournalOnly(_) => (),
+            Endpoint::Device(w) => w.settled(attempt.tag),
+            #[cfg(not(feature = "service"))]
+            Endpoint::Datagram(_) => (),
+        }
+        Ok(())
     }
 
     fn settle_marker(&mut self, attempt: Attempt, expected: Option<MarkerId>) -> Result<()> {
@@ -878,9 +1151,11 @@ impl Transport {
         if expected.is_some_and(|id| id != identity(&current)) {
             return Err(Error::Stale);
         }
-        std::fs::remove_file(self.marker(attempt.tag))
-            .and_then(|_| self.directory.sync_all())
-            .map_err(bad)?;
+        std::fs::remove_file(self.marker(attempt.tag)).map_err(bad)?;
+        if attempt.op.durable() {
+            self.directory.sync_all().map_err(bad)?;
+        }
+        self.open.remove(&attempt.tag);
         self.stopped = stopped;
         Ok(())
     }
@@ -894,10 +1169,20 @@ impl Transport {
             Endpoint::Datagram(_) => Ok((0, 0)),
         }
     }
+    /// A slot without a usable card, for a call for help. See `Wire::verify`.
+    pub(crate) fn bind_help(&mut self, owner: Binding) -> Result<u32> {
+        match &mut self.endpoint {
+            #[cfg(all(test, feature = "service", not(feature = "guest")))]
+            Endpoint::JournalOnly(_) => Ok(0),
+            Endpoint::Device(w) => w.bind_help(owner),
+            #[cfg(not(feature = "service"))]
+            Endpoint::Datagram(_) => Ok(0),
+        }
+    }
     pub fn interrupt(&mut self, owner: Binding) -> Result<()> {
         match &mut self.endpoint {
             #[cfg(all(test, feature = "service", not(feature = "guest")))]
-            Endpoint::JournalOnly(_) => Err(Error::Unsupported),
+            Endpoint::JournalOnly(_) => Ok(()),
             Endpoint::Device(w) => w.interrupt(owner),
             #[cfg(not(feature = "service"))]
             Endpoint::Datagram(_) => Ok(()),
@@ -926,6 +1211,13 @@ impl Transport {
             Endpoint::Device(w) => w.voice_cut(owner),
             #[cfg(not(feature = "service"))]
             Endpoint::Datagram(_) => Ok(VoiceCut { calls: 0, sec: 0 }),
+        }
+    }
+    /// The line of a card, or a slot which is open for a call for help.
+    pub(crate) fn confirm_call(&self, owner: Binding) -> Result<()> {
+        match &self.endpoint {
+            Endpoint::Device(w) if w.helps(owner) => Ok(()),
+            _ => self.confirm_line(owner),
         }
     }
     pub fn confirm_line(&self, owner: Binding) -> Result<()> {
@@ -970,6 +1262,16 @@ impl Transport {
         }
     }
 
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn take_registration(&mut self) -> Option<u32> {
+        self.ready().ok()?;
+        match &mut self.endpoint {
+            Endpoint::Device(w) => w.take_registration(),
+            #[cfg(test)]
+            Endpoint::JournalOnly(_) => None,
+        }
+    }
+
     pub fn scan(&mut self) -> Result<()> {
         match &mut self.endpoint {
             #[cfg(all(test, feature = "service", not(feature = "guest")))]
@@ -994,7 +1296,11 @@ impl Transport {
             ),
         };
         if matches!(result, Ok(Delivery::Unknown)) {
-            self.unknown()
+            if attempt.op.profile() {
+                self.data_unknown()
+            } else {
+                self.unknown()
+            }
         }
         result
     }
@@ -1008,6 +1314,9 @@ impl Transport {
             #[cfg(test)]
             Endpoint::JournalOnly(_) => Err(Error::Unsupported),
         };
+        if sent.is_ok() {
+            self.untracked = self.untracked.saturating_add(1);
+        }
         match sent {
             Err(Error::InProgress) => Ok(false),
             Err(e) => Err(e),
@@ -1047,6 +1356,11 @@ impl Transport {
                 data.extend_from_slice(number.as_bytes());
                 1
             }
+            // Only a model: the service has no such peer.
+            Output::Help(number) => {
+                data.extend_from_slice(number.as_bytes());
+                9
+            }
             Output::Answer(_) => 2,
             Output::Hangup(_) => 3,
             Output::Inventory => 7,
@@ -1073,6 +1387,7 @@ impl Transport {
                 9
             }
             Output::ModeGet
+            | Output::NrConfigGet
             | Output::ModeSet(_)
             | Output::HomeBegin(..)
             | Output::InitialSubmit(..)
@@ -1086,6 +1401,26 @@ impl Transport {
             return Ok(Delivery::Unknown);
         }
         Ok(Delivery::Written)
+    }
+
+    #[cfg(not(feature = "service"))]
+    pub(crate) fn fixture_send(
+        &mut self,
+        owner: Binding,
+        serial: u64,
+        code: u8,
+        text: &str,
+    ) -> Result<()> {
+        let Endpoint::Datagram(peer) = &self.endpoint else {
+            return Err(Error::Unsupported);
+        };
+        let mut data = b"A22TX001".to_vec();
+        data.extend_from_slice(&[code, owner.slot.number(), 0, 0]);
+        data.extend_from_slice(&owner.generation.to_le_bytes());
+        data.extend_from_slice(&serial.to_le_bytes());
+        data.extend_from_slice(&[0; 4]);
+        data.extend_from_slice(text.as_bytes());
+        peer.send(&data).map(drop).map_err(bad)
     }
 
     #[cfg(not(feature = "service"))]
@@ -1129,6 +1464,109 @@ impl Transport {
 mod op_tests {
     use super::*;
     use a22x_telephony::subscription::Slot;
+
+    /// A draft holds the focus of its line from the first moment. Its INVITE
+    /// still has to name the serving cell.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    #[test]
+    fn only_the_records_of_a_call_may_stand_beside_a_change_of_the_data_line() {
+        let owner = Binding {
+            slot: Slot::Two,
+            generation: 1,
+        };
+        let (mut t, _root) = Transport::interface_fixture(owner);
+        t.journal_in_call().unwrap();
+        let focus = t.reserve_op(owner, 5, 0, OpKind::AudioFocus).unwrap();
+        let voice = t.reserve_op(owner, 6, 0, OpKind::ImsVoice).unwrap();
+        t.journal_in_call().unwrap();
+        assert_eq!(t.journal_idle(), Err(Error::InProgress));
+        for (serial, op) in [
+            (7, OpKind::CsDial),
+            (8, OpKind::CsHangup),
+            (9, OpKind::SmsSubmit),
+            (10, OpKind::DataSwitch),
+            (11, OpKind::Generic),
+            (12, OpKind::ImsControl),
+        ] {
+            let other = t.reserve_op(owner, serial, 0, op).unwrap();
+            assert_eq!(t.journal_in_call(), Err(Error::InProgress), "{serial}");
+            t.settle(other).unwrap();
+        }
+        t.settle(focus).unwrap();
+        t.settle(voice).unwrap();
+        t.journal_idle().unwrap();
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    #[test]
+    fn only_the_cell_may_be_asked_beside_the_audio_focus_of_a_call() {
+        use a22x_ims_access::Query;
+        let owner = Binding {
+            slot: Slot::One,
+            generation: 1,
+        };
+        let (mut t, root) = Transport::interface_fixture(owner);
+        let quiet = |t: &Transport, query: &Query<'_>| t.query_quiet(query).unwrap();
+        for query in [Query::Cell, Query::Identity, Query::Equipment, Query::Idle] {
+            assert!(quiet(&t, &query));
+        }
+        let focus = t.reserve_op(owner, 1, 0, OpKind::AudioFocus).unwrap();
+        assert!(quiet(&t, &Query::Cell));
+        for query in [
+            Query::Identity,
+            Query::Equipment,
+            Query::Detached,
+            Query::Idle,
+        ] {
+            assert!(!quiet(&t, &query));
+        }
+        // A tone or any unknown record still stands alone.
+        for (serial, kind) in [(2, OpKind::AudioTone), (3, OpKind::Generic)] {
+            let other = t.reserve_op(owner, serial, 0, kind).unwrap();
+            assert!(!quiet(&t, &Query::Cell));
+            t.settle(other).unwrap();
+        }
+        // The call's own command does not hinder the question either.
+        let voice = t.reserve_op(owner, 4, 0, OpKind::ImsVoice).unwrap();
+        assert!(quiet(&t, &Query::Cell));
+        t.settle(voice).unwrap();
+        t.settle(focus).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    #[test]
+    fn audio_markers_distinguish_tone_from_focus_and_keep_the_generic_fence() {
+        let owner = Binding {
+            slot: Slot::One,
+            generation: 1,
+        };
+        let (mut t, root) = Transport::interface_fixture(owner);
+        for (i, (kind, code)) in [
+            (OpKind::Generic, 0),
+            (OpKind::AudioFocus, 30),
+            (OpKind::AudioTone, 31),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let serial = i as u64 + 1;
+            let a = t.reserve_op(owner, serial, 0, kind).unwrap();
+            let mut prefix = Attempt::new(a.tag, owner, serial, 0).prefix;
+            prefix[8] = code;
+            assert_eq!(a.prefix, prefix);
+            assert!(a.matches_serial(serial));
+            assert_eq!(t.access_allowed(), Ok(false));
+            assert!(t.journal_idle().is_err());
+            for other in [OpKind::Generic, OpKind::AudioFocus, OpKind::AudioTone] {
+                let b = Attempt::with_op(a.tag, owner, serial, 0, other);
+                assert_eq!(t.check_marker(b).is_ok(), kind == other);
+            }
+            t.settle(a).unwrap();
+            t.journal_idle().unwrap();
+        }
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn marker_prefix_encodes_operation_code_and_preserves_serial_check() {

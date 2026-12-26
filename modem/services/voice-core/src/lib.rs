@@ -32,6 +32,15 @@ pub struct Gate {
     pub tone_on: bool,
     /// Snapshot floor for the independent SEC 8001/2 management verdicts.
     pub sec_floor: Option<u64>,
+    /// Flight mode has switched the radio off. A call for help ends it, so
+    /// its draft does not need a network yet.
+    pub flight: bool,
+    /// The line had a network a moment ago and gets the next one now. A new
+    /// call has its draft already, and its Start waits for that network.
+    pub moving: bool,
+    /// No card has a network, none is about to get one, and the radio is on.
+    /// A call for help goes out all the same: the modem may use the cells of any network for it.
+    pub limited: bool,
 }
 
 impl Gate {
@@ -270,7 +279,7 @@ impl State {
     fn route(&self, binding: Binding, number: &str, allow_ims: bool) -> bool {
         let status = self.services[binding.slot as usize];
         binding.slot == Slot::One
-            || wire::emergency(number)
+            || wire::emergency(number, true)
             || (status.generation == binding.generation && (status.cs || allow_ims && status.ims))
     }
 
@@ -496,6 +505,23 @@ impl State {
             live.0[i] = Some(l.target());
         }
         live
+    }
+
+    /// Take back a Start of which its owner has written nothing. The leg is
+    /// an unattempted draft again. A receipt, a doubt or a reply forbids it.
+    pub fn withdraw_start(&mut self, backend: &mut Backend, ticket: Ticket) -> Result<(), Error> {
+        let ours = self.flight.is_some_and(|p| {
+            p.ticket == ticket && !p.uncertain && !p.answered && !p.replied && !p.delete
+        });
+        if !ours || ticket.action() != Action::Start {
+            return Err(Error::Stale);
+        }
+        backend.withdraw_start(ticket)?;
+        self.flight = None;
+        if let Some(leg) = self.leg_mut(ticket.object()) {
+            leg.attempt = None;
+        }
+        Ok(())
     }
 
     /// Include objects created by either native frontend. A held or waiting

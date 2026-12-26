@@ -1525,10 +1525,10 @@ uint32_t _addRSNIE_impl(IN struct ADAPTER *prAdapter,
 		prP2PConnSettings[prBssInfo->u4PrivateData]))
 		return FALSE;
 
-	/* PMF only */
-	if (!prBssInfo->rApPmfCfg.fgMfpc)
-		return FALSE;
-
+	/* The supplicant repeats its element in the 4-way handshake, and the
+	 * client compares it with the beacon. A generated one names only one
+	 * key management, so it differs with and without PMF.
+	 */
 	prP2pSpecBssInfo =
 		prAdapter->rWifiVar.
 		prP2pSpecificBssInfo[prBssInfo->u4PrivateData];
@@ -2049,6 +2049,49 @@ rsnParseCheckForWFAInfoElem(IN struct ADAPTER *prAdapter,
 
 }				/* end of rsnParseCheckForWFAInfoElem() */
 
+/* An access point offers several key managements, each client picks one. The
+ * driver keeps a single "selected" one, which decides who answers an
+ * authentication: with SAE or OWE among them it must be that one, wherever
+ * it stands in the list.
+ */
+uint32_t rsnApSelectAkm(IN const uint32_t *pau4Akm, IN uint32_t u4Count)
+{
+	static const uint32_t au4Order[] = {
+		RSN_AKM_SUITE_SAE, RSN_AKM_SUITE_OWE,
+		RSN_AKM_SUITE_PSK, RSN_AKM_SUITE_PSK_SHA256,
+		RSN_AKM_SUITE_802_1X_SHA256,
+	};
+	uint32_t i, j;
+
+	for (i = 0; i < ARRAY_SIZE(au4Order); i++)
+		for (j = 0; j < u4Count; j++)
+			if (pau4Akm[j] == au4Order[i])
+				return au4Order[i];
+
+	return RSN_AKM_SUITE_PSK;
+}
+
+/* What the beacon offers and this driver can finish. */
+u_int8_t rsnApIsAkmOffered(IN const uint32_t *pau4Akm, IN uint32_t u4Count,
+		IN uint32_t u4Akm)
+{
+	uint32_t i;
+
+	if (u4Akm != RSN_AKM_SUITE_PSK &&
+	    u4Akm != RSN_AKM_SUITE_PSK_SHA256 &&
+#if CFG_SUPPORT_SOFTAP_WPA3
+	    u4Akm != RSN_AKM_SUITE_SAE &&
+#endif
+	    u4Akm != RSN_AKM_SUITE_OWE)
+		return FALSE;
+
+	for (i = 0; i < u4Count; i++)
+		if (pau4Akm[i] == u4Akm)
+			return TRUE;
+
+	return FALSE;
+}
+
 #if CFG_SUPPORT_AAA
 /*----------------------------------------------------------------------------*/
 /*!
@@ -2069,6 +2112,7 @@ void rsnParserCheckForRSNCCMPPSK(struct ADAPTER *prAdapter,
 {
 
 	struct RSN_INFO rRsnIe;
+	struct P2P_SPECIFIC_BSS_INFO *prP2pSpecBssInfo;
 	struct BSS_INFO *prBssInfo;
 	uint8_t i;
 	uint16_t statusCode;
@@ -2097,14 +2141,16 @@ void rsnParserCheckForRSNCCMPPSK(struct ADAPTER *prAdapter,
 			return;
 		}
 
+		prP2pSpecBssInfo = prAdapter->rWifiVar.prP2pSpecificBssInfo
+			[prBssInfo->u4PrivateData];
 		if ((rRsnIe.u4AuthKeyMgtSuiteCount != 1)
-			|| ((rRsnIe.au4AuthKeyMgtSuite[0] != RSN_AKM_SUITE_PSK)
-#if CFG_SUPPORT_SOFTAP_WPA3
-			&& (rRsnIe.au4AuthKeyMgtSuite[0] != RSN_AKM_SUITE_SAE)
-#endif
-			&& (rRsnIe.au4AuthKeyMgtSuite[0] != RSN_AKM_SUITE_OWE)
-			)) {
-			DBGLOG(RSN, WARN, "RSN with invalid AKMP\n");
+			|| !rsnApIsAkmOffered(prP2pSpecBssInfo->au4KeyMgtSuite,
+				prP2pSpecBssInfo->u4KeyMgtSuiteCount,
+				rRsnIe.au4AuthKeyMgtSuite[0])) {
+			DBGLOG(RSN, WARN,
+				"RSN with invalid AKMP, count %u, first 0x%08x\n",
+				rRsnIe.u4AuthKeyMgtSuiteCount,
+				rRsnIe.au4AuthKeyMgtSuite[0]);
 			*pu2StatusCode = STATUS_CODE_INVALID_AKMP;
 			return;
 		}

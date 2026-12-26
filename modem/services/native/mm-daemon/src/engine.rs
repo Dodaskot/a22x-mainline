@@ -42,6 +42,9 @@ pub(crate) mod ims_scheduler;
 #[cfg(all(feature = "service", not(feature = "guest")))]
 #[path = "ims_signaling.rs"]
 pub(crate) mod ims_signaling;
+#[cfg_attr(any(feature = "guest", not(feature = "service")), allow(dead_code))]
+#[path = "ims_sms.rs"]
+pub(crate) mod ims_sms;
 #[path = "ims_ussd.rs"]
 pub(crate) mod ims_ussd;
 #[cfg(all(feature = "service", not(feature = "guest")))]
@@ -52,6 +55,7 @@ pub(crate) mod ims_work;
 mod lab;
 #[path = "management.rs"]
 mod management;
+pub(crate) use management::WaitingOffer;
 #[cfg(not(feature = "guest"))]
 #[path = "profile_readiness.rs"]
 pub(crate) mod profile_readiness;
@@ -66,8 +70,25 @@ mod sms_dispatch;
 mod sms_withdraw_tests;
 #[path = "speech.rs"]
 mod speech;
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[path = "srvcc_probe.rs"]
+mod srvcc_probe;
 #[path = "worker_gate.rs"]
 mod worker_gate;
+#[cfg(all(feature = "service", not(feature = "guest")))]
+fn srvcc_line(_text: Option<String>) {
+    #[cfg(not(test))]
+    if let Some(text) = _text {
+        eprintln!("a22x-modemd: {text}");
+    }
+}
+#[cfg(all(feature = "service", not(feature = "guest")))]
+impl Work {
+    pub(crate) fn srvcc_access(&mut self, slot: a22x_ims_runtime::Slot, access: u32, now: u64) {
+        let ims = self.voice.owns_ims() || self.ims.voice_busy();
+        srvcc_line(self.srvcc.access(slot, access, ims, now));
+    }
+}
 fn clocks() -> Result<ussd::Clock> {
     let time = a22x_n084_io::clock()?;
     Ok(ussd::Clock {
@@ -75,7 +96,7 @@ fn clocks() -> Result<ussd::Clock> {
         monotonic_ns: time.monotonic_ns,
     })
 }
-fn boottime() -> Result<u64> {
+pub(crate) fn boottime() -> Result<u64> {
     Ok(a22x_n084_io::clock()?.boot_ns)
 }
 
@@ -87,10 +108,22 @@ pub enum Admission {
     Done(Response),
     Await(u64),
 }
+/// The service starts anew, but not into a call of the SIM which has no part
+/// in it. Nothing can be sent to the modem meanwhile, so the first thing
+/// anyone asks of a call ends the wait: also a hangup, or an emergency call.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) enum WriterDoubt {
+    #[default]
+    None,
+    AfterCall,
+    Now,
+}
+
 pub struct Work {
     io: Option<Transport>,
     serial: u64,
     pub voice: calls::Service,
+    peer_notes: speech::PeerNotes,
     pub cs_multi: bool,
     pub audio: Option<crate::audio::Controller>,
     #[cfg(not(feature = "service"))]
@@ -102,6 +135,7 @@ pub struct Work {
     #[cfg(not(feature = "guest"))]
     pub cb: Option<crate::service::cb_adapter::Controller>,
     ims: ims_adapter::Controller,
+    messages: ims_sms::Messages,
     ims_voice: speech::ImsJournal,
     ims_journal: ims_journal::Journal,
     ims_ussd: ims_ussd::Gate,
@@ -110,6 +144,11 @@ pub struct Work {
     #[cfg(not(feature = "service"))]
     lab: Option<crate::engine::lab::Adapters>,
     pub voice_ready: bool,
+    /// A bench without a modem port still publishes its calls.
+    #[cfg(test)]
+    pub(crate) bench: bool,
+    /// The check at which the last Start of a draft stood, for the journal.
+    pub(crate) start_stage: &'static str,
     pub sms: sms::State,
     pub ussd: ussd::State,
     call: Option<(Attempt, Ticket)>,
@@ -125,14 +164,74 @@ pub struct Work {
     pub ussd_changed: [ussd::Changed; 2],
     pub authority_changed: bool,
     pub announce: Vec<Id>,
+    /// The network announced a callback of the emergency services.
+    pub emergency_callback: bool,
+    missed: Vec<calls::Missed>,
+    yielding: Option<calls::Yielding>,
     pub completed: Vec<Completion>,
+    /// Rows of the supplementary services, in the order of the ring.
+    pub(crate) line_services: std::collections::VecDeque<ServiceRow>,
+    /// The radio is off because of flight mode.
+    pub(crate) flight: bool,
+    /// Somebody calls for help, or did so a moment ago. See `help_line`.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) help_rest: bool,
+    /// Lines between two networks, see `Manager::watch_networks`.
+    pub(crate) moving: [bool; 2],
+    /// A card has lost or left its network a moment ago, or it was unlocked
+    /// just now, and may still find one.
+    pub(crate) arriving: bool,
+    /// The sound of a former call without a client, since when, and whether
+    /// calls have stopped waiting for it. See `watch_sound`.
+    pub(super) sound_left: [(Option<u64>, bool, bool); 2],
+    /// The last row of the modem, and the first and last time that it was
+    /// asked for a sign of life. See `watch_sound`.
+    pub(crate) heard_ns: u64,
+    pub(crate) asked_ns: Option<(u64, u64)>,
+    pub(super) silent: [bool; 2],
+    /// A model of `Service::owed`.
+    #[cfg(test)]
+    pub(crate) sound_model: [Option<bool>; 2],
+    /// What the step of the workers ends with.
+    #[cfg(test)]
+    pub(crate) step_model: Option<Error>,
+    /// A call which starts again over the circuit, see `volte_unanswered`.
+    pub(crate) redial: Option<(Binding, Id)>,
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    srvcc: srvcc_probe::Probe,
+    /// The line which the user lets use its data during its own call.
+    pub(crate) call_data: Option<Binding>,
+    /// New calls whose own INVITE says that they were forwarded.
+    pub(crate) forwarded: Vec<Id>,
+    /// Calls of the server of a conference, known with their first ring.
+    pub(crate) conferences: Vec<Id>,
+    /// Unanswered calls which had to end for a caller on the other SIM.
+    pub(crate) yielded: Vec<Id>,
+    /// The conference server of each card's operator.
+    pub(crate) servers: [Option<(Binding, String)>; 2],
+    /// A write to the modem has no known result. Both SIMs share that writer.
+    pub(super) writer_doubt: WriterDoubt,
 }
+
+/// One complete row. It can hold a number and never enters the journal.
+#[cfg_attr(any(feature = "guest", not(feature = "service")), allow(dead_code))]
+pub(crate) struct ServiceRow {
+    pub owner: Binding,
+    pub command: u16,
+    pub kind: u8,
+    pub data: Vec<u8>,
+}
+
+/// More unread rows than the ring itself keeps are of no use to anybody.
+const SERVICE_ROWS: usize = 16;
+
 impl Work {
     pub fn new(io: Option<Transport>) -> Self {
         Self {
             io,
             serial: 0,
             voice: calls::Service::new(false, false),
+            peer_notes: Default::default(),
             cs_multi: false,
             audio: None,
             #[cfg(not(feature = "service"))]
@@ -144,7 +243,24 @@ impl Work {
             #[cfg(not(feature = "guest"))]
             cb: None,
             ims: ims_adapter::Controller::new(0),
+            messages: Default::default(),
             ims_voice: Default::default(),
+            flight: false,
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            help_rest: false,
+            moving: [false; 2],
+            arriving: false,
+            sound_left: Default::default(),
+            heard_ns: 0,
+            asked_ns: None,
+            silent: [false; 2],
+            #[cfg(test)]
+            sound_model: [None; 2],
+            #[cfg(test)]
+            step_model: None,
+            redial: None,
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            srvcc: Default::default(),
             ims_journal: Default::default(),
             ims_ussd: ims_ussd::Gate::default(),
             #[cfg(not(feature = "guest"))]
@@ -152,6 +268,9 @@ impl Work {
             #[cfg(not(feature = "service"))]
             lab: None,
             voice_ready: true,
+            #[cfg(test)]
+            bench: false,
+            start_stage: "",
             sms: sms::State::default(),
             ussd: ussd::State::default(),
             call: None,
@@ -166,11 +285,33 @@ impl Work {
             ussd_changed: Default::default(),
             authority_changed: false,
             announce: vec![],
+            emergency_callback: false,
+            missed: vec![],
+            yielding: None,
             completed: vec![],
+            line_services: Default::default(),
+            call_data: None,
+            forwarded: vec![],
+            conferences: vec![],
+            yielded: vec![],
+            servers: [None, None],
+            writer_doubt: WriterDoubt::None,
         }
     }
     pub fn enabled(&self) -> bool {
+        #[cfg(test)]
+        if self.bench {
+            return true;
+        }
         self.io.is_some()
+    }
+
+    /// Whether the registered IMS client of this line can carry a call now.
+    /// None without a registration: then nothing is known about voice.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn ims_voice_usable(&self, owner: Binding) -> Option<bool> {
+        let ready = self.ims.readiness(owner);
+        ready.registered.then_some(ready.voice)
     }
 
     /// Absolute BOOTTIME. A queued SMS can expire between parts or with
@@ -183,6 +324,11 @@ impl Work {
             .chain(self.voice.deadline_ns())
             .chain(self.switch_deadline())
             .min()
+    }
+
+    #[cfg(all(test, not(feature = "service")))]
+    pub(crate) fn call_attempt(&self) -> Option<(Attempt, Ticket)> {
+        self.call
     }
 
     pub fn next_serial(&mut self) -> Result<u64> {
@@ -247,6 +393,10 @@ impl Work {
         if !self.enabled() {
             return Ok(());
         }
+        #[cfg(test)]
+        if self.bench {
+            return self.voice.seed(owner, 0);
+        }
         if let Some(rx) = &mut self.incoming {
             rx.bind(self.io.as_ref().ok_or(Error::Unsupported)?, owner)?;
         }
@@ -264,6 +414,28 @@ impl Work {
         self.sms_floor.bind(owner, calls);
         Ok(())
     }
+    /// The calls of a slot without a usable card, and nothing else of it.
+    pub(crate) fn open_help(&mut self, b: &mut Backend, owner: Binding) -> Result<()> {
+        if b.helps(owner) {
+            return Ok(());
+        }
+        let floor = self.io()?.bind_help(owner)?;
+        self.voice.seed(owner, u64::from(floor))?;
+        b.open_help(owner)
+    }
+    pub(crate) fn close_help(&mut self, owner: Binding) -> Result<()> {
+        if let Some(reply) = self.voice.interrupt(owner) {
+            self.voice_reply(reply);
+        }
+        if self.inventory.as_ref().is_some_and(|q| q.binding == owner) {
+            self.inventory = None;
+        }
+        if self.call.is_some_and(|(a, _)| a.owner == owner) {
+            self.io()?.unknown();
+            self.call = None;
+        }
+        self.io()?.interrupt(owner)
+    }
     pub fn scan(&mut self) -> Result<()> {
         self.ussd_timer(true)?;
         let result = self.io()?.scan();
@@ -274,7 +446,9 @@ impl Work {
     }
     pub fn interrupt(&mut self, b: &mut Backend, owner: Binding) -> Result<()> {
         self.sms_floor.interrupt(owner);
+        self.ims_sms_interrupt(owner);
         self.sms.retire_reader(owner);
+        self.line_services.retain(|row| row.owner != owner);
         #[cfg(not(feature = "guest"))]
         self.profile_owner.invalidate();
         if !self.enabled() {
@@ -291,8 +465,18 @@ impl Work {
         if let Some(cb) = &mut self.cb {
             cb.interrupt(owner)?;
         }
+        #[allow(unused_mut)]
+        let mut client = false;
         if self.ims.binding(owner.slot) == Some(owner) {
             self.ims.interrupt(owner)?;
+            // Its commands went to its own client, which ends with the card.
+            // What was open there is settled when that process is gone.
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            if self.ims.uncertain(owner.slot).is_some() || self.ims_voice.holds(owner) {
+                self.ims_fence(owner.slot)?;
+                client = true;
+            }
+            #[cfg(any(not(feature = "service"), feature = "guest"))]
             if self.ims.uncertain(owner.slot).is_some() {
                 self.io()?.unknown();
                 return Err(Error::Aborted);
@@ -313,7 +497,7 @@ impl Work {
         if self
             .active
             .is_some_and(|(attempt, _)| attempt.owner == owner)
-            || self.ims_voice.holds(owner)
+            || self.ims_voice.holds(owner) && !client
             || self.ims_journal.holds(owner)
             || self.session.is_some_and(|attempt| attempt.owner == owner)
         {
@@ -371,7 +555,11 @@ impl Work {
     }
     pub fn audio_sync(&mut self, b: &Backend) -> Result<()> {
         #[cfg(not(feature = "service"))]
-        if let Some(audio) = self.voice_fixture.as_mut() {
+        if let Some(audio) = self
+            .voice_fixture
+            .as_mut()
+            .filter(|_| !self.voice.owns_ims() || self.voice.call_management(false))
+        {
             audio.sync(self.io.as_mut().ok_or(Error::Protocol)?, b, &self.voice)?;
         }
         self.fence_ims_tones(b)?;
@@ -394,31 +582,74 @@ impl Work {
             request,
         )
     }
+    pub fn select_headset(
+        &mut self,
+        address: a22x_audio_core::Address,
+        monotonic_ns: u64,
+    ) -> Result<bool> {
+        self.serial = self.serial.checked_add(1).ok_or(Error::TooMany)?;
+        self.audio
+            .as_mut()
+            .ok_or(Error::Unsupported)?
+            .select_headset(
+                self.io.as_mut().ok_or(Error::Unsupported)?,
+                self.serial,
+                address,
+                monotonic_ns,
+            )
+    }
     fn gate(&mut self, b: &Backend, owner: Binding) {
         self.gate_at(b, owner, None)
     }
     fn gate_at(&mut self, b: &Backend, owner: Binding, cut: Option<crate::transport::VoiceCut>) {
+        self.voice.set_gate(self.voice_gate(b, owner, cut));
+    }
+    fn voice_gate(
+        &self,
+        b: &Backend,
+        owner: Binding,
+        cut: Option<crate::transport::VoiceCut>,
+    ) -> voice::Gate {
         let sec_floor = cut.map(|c| u64::from(c.sec));
         #[cfg(not(feature = "service"))]
         if let Some(audio) = self.voice_fixture.as_ref() {
-            self.voice.set_gate(voice::Gate {
+            return voice::Gate {
                 owns_bus_name: true,
-                present: b.line(owner.slot).state.unlocked(),
+                present: b.speaks(b.line(owner.slot).owner),
                 local_audio_ready: audio.local(),
                 tone_on: audio.busy(),
                 sec_floor,
                 ..Default::default()
-            });
-            return;
+            };
         }
-        self.voice.set_gate(voice::Gate {
+        voice::Gate {
             owns_bus_name: true,
-            present: b.line(owner.slot).state.unlocked(),
+            present: b.speaks(b.line(owner.slot).owner),
             local_audio_ready: self.audio.as_ref().is_some_and(|a| a.local()),
             tone_on: self.audio.as_ref().is_some_and(|a| a.tone_on()),
             sec_floor,
+            flight: self.flight,
+            moving: self.moving[owner.slot as usize],
+            limited: self.unserved(b, owner),
             ..Default::default()
-        });
+        }
+    }
+
+    /// No card has a network. This line is that of a ready card, or it is
+    /// open for a call for help. Wi-Fi is no network here: no call for help
+    /// goes over it.
+    pub(crate) fn unserved(&self, b: &Backend, owner: Binding) -> bool {
+        use a22x_telephony::subscription::{LineState, Slot};
+        !self.flight
+            && b.line(owner.slot).owner == owner
+            && (b.line(owner.slot).state == LineState::Searching || b.helps(owner))
+            && Slot::ALL.iter().all(|&s| !b.line(s).state.registered())
+    }
+
+    /// And none is about to get one: only then the modem is asked for a call
+    /// in the cells of any network.
+    pub(crate) fn limited(&self, b: &Backend, owner: Binding) -> bool {
+        !self.arriving && self.unserved(b, owner)
     }
 
     pub fn perform(
@@ -432,10 +663,23 @@ impl Work {
         if b.line(owner.slot).owner != owner {
             return Err(Error::Stale);
         }
-        // An unresolved Submit fences both SIMs. Report this specific
-        // refusal before the generic transport busy check or serial allocation.
+        // An unresolved Submit fences its own lane; with a stopped transport
+        // it fences both. Report this specific refusal before the generic
+        // transport busy check or serial allocation.
         if matches!(cmd.action, Op::Send(_)) {
-            self.sms.require_resolved()?;
+            if self.io().is_ok_and(|io| io.ready().is_ok()) {
+                self.sms.require_lane(owner.slot)?;
+            } else {
+                self.sms.require_resolved()?;
+            }
+        }
+        if self.writer_doubt == WriterDoubt::AfterCall
+            && matches!(
+                cmd.action,
+                Op::Start(_) | Op::Answer(_) | Op::Hangup(_) | Op::HangupAll | Op::DeleteCall(_)
+            )
+        {
+            self.writer_doubt = WriterDoubt::Now;
         }
         let now = boottime()?;
         let serial = self.next_serial()?;
@@ -555,12 +799,16 @@ impl Work {
     }
 
     pub fn event(&mut self, b: &mut Backend, event: Event) -> Result<()> {
+        #[cfg(not(feature = "service"))]
+        if self.voice_fixture.is_some() && event.kind == ims_adapter::fixture::KIND {
+            return self.fixture_worker(b, event);
+        }
         if event.command == 0 && event.sec.is_none() {
             self.check_outgoing_generation(b)?;
         }
         let owner = event.owner;
-        let line = b.line(owner.slot);
-        if line.owner != owner || !line.state.unlocked() {
+        // A slot which is open for a call for help has nothing else to tell.
+        if !b.speaks(owner) || b.helps(owner) && event.sec.is_some() {
             return Ok(());
         }
         let now = boottime()?;
@@ -627,9 +875,29 @@ impl Work {
         if event.tag != 0 {
             return Ok(());
         }
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        if event.sec.is_none() {
+            let ims = self.voice.owns_ims() || self.ims.voice_busy();
+            let frame = (event.command, event.kind, &event.data[..]);
+            srvcc_line(self.srvcc.frame(owner.slot, frame, ims, now));
+        }
         if let Some(frame) = event.sec {
-            if let crate::transport::SecFrame::Management(code) = frame {
-                self.management_verdict(b, &event, code)?;
+            match frame {
+                crate::transport::SecFrame::Management(code) => {
+                    self.management_verdict(b, &event, code)?;
+                }
+                crate::transport::SecFrame::LineService => {
+                    if self.line_services.len() == SERVICE_ROWS {
+                        self.line_services.pop_front();
+                    }
+                    self.line_services.push_back(ServiceRow {
+                        owner,
+                        command: event.command,
+                        kind: event.kind,
+                        data: event.data.clone(),
+                    });
+                }
+                _ => (),
             }
             return self.ussd_event(&event, frame);
         }
@@ -676,7 +944,11 @@ impl Work {
     }
 
     pub fn next_event(&mut self) -> Result<Option<Event>> {
-        self.io()?.poll()
+        let event = self.io()?.poll()?;
+        if event.as_ref().is_some_and(|e| e.sec.is_some()) {
+            self.heard_ns = boottime()?;
+        }
+        Ok(event)
     }
 
     fn voice_timer(&mut self, b: &mut Backend, now: u64) -> Result<()> {
@@ -733,10 +1005,7 @@ impl Work {
         if let Some(read) = self.inventory.take() {
             let owner = read.binding;
             let token = read.token;
-            if b.line(owner.slot).owner == owner
-                && b.line(owner.slot).state.unlocked()
-                && self.io()?.ready().is_ok()
-            {
+            if b.speaks(owner) && self.io()?.ready().is_ok() {
                 self.serial = self.serial.checked_add(1).ok_or(Error::TooMany)?;
                 let serial = self.serial;
                 let query = self.io()?.reserve_op(

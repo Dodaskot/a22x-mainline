@@ -1,6 +1,8 @@
 //! Typed handset control operations. The modem receives only the closed
 //! set of plans produced by the IMS call controller for this subscription.
-use super::{clock, Attempt, Command, Delivery, Error, Node, Result, Wire};
+#[cfg(all(feature = "service", not(feature = "guest")))]
+use super::{clock, Attempt, Delivery, Node, Wire};
+use super::{Command, Error, Result};
 use a22x_ims_runtime::service::dispatch::cp;
 
 fn sized<const N: usize>(data: &[u8]) -> Result<&[u8; N]> {
@@ -36,6 +38,15 @@ fn command(intent: &cp::Intent) -> Result<Command<'_>> {
     })
 }
 
+/// The checks in front of a write, without a device.
+#[cfg(test)]
+pub(crate) fn check(intent: &cp::Intent) -> Result<()> {
+    a22x_n084_io::well_formed(intent.binding.slot, command(intent)?)
+        .then_some(())
+        .ok_or(Error::InvalidArgs)
+}
+
+#[cfg(all(feature = "service", not(feature = "guest")))]
 impl Wire {
     pub(crate) fn submit_cp(
         &mut self,
@@ -50,14 +61,27 @@ impl Wire {
         let cmd = command(intent)?;
         self.settle_access()?;
         let fd = self.nodes.open(Node::Command)?;
-        self.confirm_line(a.owner)?;
-        // A response arriving during fsync or the second owner check cannot
-        // be credited to this operation. Do not silently advance the floor.
-        if self.boundary(a.owner, true)? != before {
+        let _slot = a.owner.slot.number();
+        let _command = intent.command;
+        let blocked = |_stage: &'static str| {
+            #[cfg(all(feature = "service", not(feature = "guest"), not(test)))]
+            eprintln!("a22x-modemd: IMS command SIM{_slot} {_command:?} denied {_stage}");
+        };
+        self.confirm_line(a.owner)
+            .inspect_err(|_| blocked("line"))?;
+        // The cut is taken once, after fsync. Reject a moving ring while
+        // confirming the physical line. Never advance it or enter twice.
+        if self
+            .boundary(a.owner, true)
+            .inspect_err(|_| blocked("ring"))?
+            != before
+        {
+            blocked("movement");
             return Err(Error::Stale);
         }
         self.io
             .submit_on(a.owner, a.tag, clock()?.boot_ns, expires, fd, cmd)
+            .inspect_err(|_| blocked("endpoint"))
     }
 }
 
@@ -70,6 +94,9 @@ mod tests {
     fn typed_control_never_downgrades_a_verdict_to_a_queue_receipt() {
         for slot in Slot::ALL {
             let mut intent = cp::Intent {
+                outgoing_start: None,
+                closes: false,
+                sound: None,
                 binding: Binding {
                     slot,
                     generation: 1,

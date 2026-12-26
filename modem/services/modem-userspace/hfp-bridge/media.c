@@ -1,4 +1,4 @@
-/* A22x SCO voice adapter. The graph thread only moves floats between explicit
+/* SPDX-License-Identifier: GPL-2.0-or-later */ /* A22x SCO voice adapter. The graph thread only moves floats between explicit
  * mono HFP ports and two bounded single-producer/single-consumer queues.
  * The main thread does sample-rate conversion and nonblocking PCM transfers.
  * There is no digital sidetone or path from speaker back to microphone. */
@@ -42,7 +42,14 @@ struct media {
     atomic_bool stop;
     atomic_uint bt_frames;
     unsigned long reprimes;
+    atomic_bool warm;
+    atomic_uint good_run;
+    /* Main thread only. */
+    bool ring;
+    unsigned ring_at;
+    float ring_level;
 };
+enum { WARM_STREAK=12 };
 
 static unsigned amount(struct fifo *q) {
     unsigned w=atomic_load_explicit(&q->w,memory_order_acquire);
@@ -140,6 +147,8 @@ static void *bt_main(void *data) {
     int16_t pcm[BT_FRAME*4], out[BT_FRAME];
     unsigned idle=0;
     while (!atomic_load(&m->stop) && !media_failed(m)) {
+        unsigned long ok0=0,lost0=0,tx0=0;
+        btcvsd_stats(m->bt,&ok0,&lost0,&tx0);
         int got=btcvsd_read(m->bt,pcm,4,50);
         if (got<0) { syslog(LOG_WARNING,"a22x-hfp: btcvsd read error"); media_fault(m); break; }
         /* eSCO may still be coming up after a fresh link: allow 3 s for the first frame, then 600 ms. */
@@ -159,6 +168,20 @@ static void *bt_main(void *data) {
             continue;
         }
         idle=0;
+        if (atomic_load(&m->warm)) {
+            /* Warm-up: only watch the link and keep it fed with encoded silence.
+             * No audio moves between the call and the headset yet. */
+            unsigned long ok1,lost1;
+            btcvsd_stats(m->bt,&ok1,&lost1,&tx0);
+            if (lost1==lost0) atomic_fetch_add(&m->good_run,(unsigned)got);
+            else atomic_store(&m->good_run,0);
+            memset(out,0,sizeof out);
+            for (int f=0;f<got;++f) {
+                if (btcvsd_write(m->bt,out)<0) { syslog(LOG_WARNING,"a22x-hfp: btcvsd write error"); media_fault(m); break; }
+                atomic_fetch_add(&m->bt_frames,1);
+            }
+            continue;
+        }
         for (int f=0;f<got;++f) {
             bt_frame(m,pcm+f*BT_FRAME,out);
             if (btcvsd_write(m->bt,out)<0) { syslog(LOG_WARNING,"a22x-hfp: btcvsd write error"); media_fault(m); break; }
@@ -174,8 +197,35 @@ bool media_graph_started(const struct media *m) {
 uint32_t media_cycles(const struct media *m) {
     return atomic_load(&m->cycles);
 }
+int media_warm(struct media *m) {
+    if (media_failed(m) || m->hw || m->bt || m->thread_live) return -1;
+    m->bt=btcvsd_open();
+    if (!m->bt) return -1;
+    atomic_store(&m->good_run,0);
+    atomic_store(&m->warm,true);
+    if (pthread_create(&m->thread,NULL,bt_main,m)) return -1;
+    m->thread_live=true;
+    return 0;
+}
+bool media_warm_ready(const struct media *m) {
+    return atomic_load(&m->warm) && !atomic_load(&m->failed) &&
+           atomic_load(&m->good_run)>=WARM_STREAK;
+}
+/* Anything that proves the link or the graph still moves. */
+unsigned media_progress(const struct media *m) {
+    return atomic_load(&m->cycles)+atomic_load(&m->bt_frames);
+}
 int media_start(struct media *m) {
     if (!media_graph_started(m) || media_failed(m) || m->hw) return -1;
+    if (atomic_load(&m->warm)) {
+        /* Hand the warmed link over: the warm thread ends, the real one starts. */
+        atomic_store(&m->stop,true);
+        if (m->thread_live) pthread_join(m->thread,NULL);
+        m->thread_live=false;
+        atomic_store(&m->stop,false);
+        atomic_store(&m->warm,false);
+        if (media_failed(m) || !m->bt) return -1;
+    }
     unsigned rate=atomic_load(&m->graph_rate), n=atomic_load(&m->quantum);
     /* Prime the uplink with silence. Do not copy microphone audio before
      * the voice owner has muted the old path and committed this one. */
@@ -183,7 +233,7 @@ int media_start(struct media *m) {
     if (!push(&m->tx,NULL,pad)) return -1;
     m->hw=pcm_open_pair();
     if (!m->hw) return -1;
-    m->bt=btcvsd_open();
+    if (!m->bt) m->bt=btcvsd_open();
     if (!m->bt) return -1;
     atomic_store(&m->opened,true);
     if (pthread_create(&m->thread,NULL,bt_main,m)) return -1;
@@ -206,6 +256,21 @@ static int convert(SRC_STATE *state, const float *in, unsigned n,
 static int16_t pcm16(float sample) {
     if (!isfinite(sample)) return 0;
     return (int16_t)lrintf(fminf(32767.f,fmaxf(-32768.f,32768.f*sample)));
+}
+void media_ring(struct media *m,bool on) {
+    if (on && !m->ring) m->ring_at=0;
+    m->ring=on;
+}
+/* The level moves in 5 ms from nothing to full, so nothing clicks, also when
+ * the peer answers in the middle of the tone. */
+static float ring_sample(struct media *m) {
+    const float full=.12f, step=full/(PCM_RATE/200);
+    bool sounds=m->ring && m->ring_at<PCM_RATE;
+    if (!m->ring && m->ring_level<=0.f) return 0.f;
+    m->ring_level=sounds ? fminf(full,m->ring_level+step) : fmaxf(0.f,m->ring_level-step);
+    float v=m->ring_level*sinf(2.f*(float)M_PI*425.f/PCM_RATE*(float)(m->ring_at%PCM_RATE));
+    m->ring_at=(m->ring_at+1)%(5*PCM_RATE);
+    return v;
 }
 static int tick_fail(int where) { syslog(LOG_WARNING,"a22x-hfp: pcm tick fail %d",where); return -1; }
 int media_tick(struct media *m) {
@@ -236,7 +301,7 @@ int media_tick(struct media *m) {
     if (got) {
         m->rx_silent=0;
         m->rx_frames+=got;
-        for (int i=0;i<got;++i) mono[i]=stereo[2*i]/32768.f;
+        for (int i=0;i<got;++i) mono[i]=stereo[2*i]/32768.f+ring_sample(m);
         if (convert(m->down,mono,got,&m->far,(double)rate/PCM_RATE,n/2+rate/50)<0)
             return tick_fail(5);
     } else if (++m->rx_silent>=30) return tick_fail(6);

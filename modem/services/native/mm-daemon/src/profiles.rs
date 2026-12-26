@@ -40,7 +40,35 @@ type Result<T> = std::result::Result<T, Error>;
 const SAMPLE: u64 = 150_000_000;
 #[cfg(feature = "service")]
 const UNSETTLED_NS: u64 = 3_000_000_000;
+
+/// See `Profiles::renewal_due`. `orphaned` is the line without an owner, and
+/// since when.
+#[cfg(all(feature = "service", not(feature = "guest")))]
+fn renewal(
+    orphaned: &mut Option<(Binding, u64)>,
+    detached: Option<Binding>,
+    now: u64,
+    flight: bool,
+) -> bool {
+    let Some(owner) = detached else {
+        *orphaned = None;
+        return false;
+    };
+    match *orphaned {
+        Some((b, since)) if b == owner && since <= now => !flight && now - since >= UNSETTLED_NS,
+        _ => {
+            *orphaned = Some((owner, now));
+            false
+        }
+    }
+}
 const LIMIT: u64 = 100_000_000;
+
+/// Only a HOME request whose own record is still open. A request which may
+/// never have been handed over is no such case.
+fn lookup_in_doubt(unresolved: Option<Ticket>, waiting: bool) -> bool {
+    waiting && unresolved.is_some_and(|t| t.effect() == Effect::Begin)
+}
 
 /// Recheck the health record after the descriptor has been opened. Even a
 /// registration with no published domain event cancels a dormant request.
@@ -84,6 +112,22 @@ pub struct Context<'a> {
     pub primary_exposed: bool,
 }
 
+// Only the 2G branch of Legacy can issue an initial profile. There,
+// re-read the saved choice of SIM2 at every observation, including the
+// post-reservation check. A missing or malformed file cannot add any
+// permission. The choice of SIM1, and whether there is a SIM1, is no part of
+// it. Other RATs need no extra file read, they are refused for the RAT.
+fn secondary_modes(current: Observation, saved: impl FnOnce() -> Option<[u32; 2]>) -> u32 {
+    if !current
+        .sample()
+        .cs()
+        .is_some_and(|cs| matches!(cs.act, 1..=3))
+    {
+        return 30;
+    }
+    saved().map_or(0, |pair| pair[Slot::Two as usize])
+}
+
 // Only a WouldBlock from the pinned secondary read can produce None.
 // Malformed bytes and open errors must never reach the no-write branch.
 fn secondary_crosscheck(raw: Result<Vec<u8>>, allow_deferred: bool) -> Result<Option<Observation>> {
@@ -120,7 +164,7 @@ impl Context<'_> {
         owner.generation != 0
             && line.owner == owner
             && line.state.unlocked()
-            && work.profile_ready(core, turn).idle
+            && (work.profile_ready(core, turn).idle || work.data_in_call(core, owner))
     }
 
     /// The data controller owns the outstanding switch. Reuse this turn's
@@ -130,7 +174,19 @@ impl Context<'_> {
         self.radio_on
             && self.current_bus()
             && Self::selection_quiet(self.core, work, &self.profile_turn, owner)
-            && (!cfg!(feature = "service") || self.verify_pair(work, owner).is_ok())
+            && (!cfg!(feature = "service") || self.verify_cards(work, owner).is_ok())
+    }
+
+    /// Both cards of a pair, or the one card that can be used.
+    fn verify_cards(&self, work: &mut Work, owner: Binding) -> Result<()> {
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        if self.lines[1 - owner.slot as usize].is_none_or(|peer| !peer.status.unlocked()) {
+            if !self.policy.permit_write(self.bus, None) {
+                return Err(Error::Aborted);
+            }
+            return profile_apn::Only::current(self, owner, work).ok_or(Error::Stale);
+        }
+        self.verify_pair(work, owner)
     }
 
     fn verify(&self, work: &mut Work, owner: Binding) -> Result<()> {
@@ -139,7 +195,9 @@ impl Context<'_> {
             return Err(Error::Stale);
         }
         if cfg!(feature = "service") && owner.slot == Slot::Two {
-            return self.verify_pair(work, owner);
+            // Also of a card which is alone. Each lookup of its home network
+            // ended here with "claim-lookup ... Stale", every 30 s.
+            return self.verify_cards(work, owner);
         }
         let transport = work.io()?;
         transport.ready()?;
@@ -198,14 +256,18 @@ impl Context<'_> {
             crosscheck: check,
             mms_idle: work.mms_idle(),
             legacy: Legacy {
-                flags: num("d17d_flags"),
+                // Bits 1 to 4 are the IMS session and the access point of
+                // SIM1. They have no say in the attach profile of SIM2:
+                // Samsung's RIL gives each SIM its own without a look at
+                // the other one. The rest shows that the record is there.
+                flags: num("d17d_flags").map(|flags| flags & !30),
                 d_run: Some(key.run_ns),
                 e_run: Some(key.run_ns),
-                ims_unregistered: readiness.ims_unregistered,
+                ims_unregistered: readiness.ims_unregistered[Slot::Two as usize],
                 no_initial_pending: true,
                 device_present: self.lines[0].is_some(),
                 // No allowed radio modes are inferred from the current RAT.
-                allowed_modes: self.primary_modes.unwrap_or(0),
+                allowed_modes: secondary_modes(current, || self.policy.profile.saved_networks()),
                 ..Default::default()
             },
             ..Default::default()
@@ -231,6 +293,28 @@ fn end_secondary(
         Some(_) => Err(Error::Stale),
         None => primary.detach_secondary(service, owner),
     }
+}
+
+// Use exactly the existing two checks. A short category is safe for the
+// refusal journal even if the record is malformed or belongs to a new card.
+fn secondary_witness(
+    cut: &home::Cut,
+    sample: Observation,
+    read: impl FnOnce() -> Result<Vec<u8>>,
+) -> std::result::Result<(), &'static str> {
+    if !cut.matches(sample) {
+        return Err("counters: dual mismatch");
+    }
+    let bytes = read().map_err(|error| match error {
+        Error::InProgress => "counters: secondary busy",
+        Error::Stale => "counters: secondary stale",
+        _ => "counters: secondary read",
+    })?;
+    let live = Observation::parse(&bytes).map_err(|_| "counters: secondary invalid")?;
+    if live != sample {
+        return Err("counters: secondary changed");
+    }
+    Ok(())
 }
 
 /// A row of the kernel may change between its two reads. That passes at once.
@@ -360,7 +444,12 @@ pub struct Profiles {
     /// Since when a present SIM2 has no profile owner.
     orphaned: Option<(Binding, u64)>,
     primary_waiting: Option<HomeClaim>,
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    lone: Option<(u8, String, String, String)>,
     primary_origin: Option<primary_home::Access>,
+    /// A newly witnessed pair for a verified card or run-cache readback.
+    /// Never appears in View::paired or the lookup/command paths.
+    primary_readback: Option<primary_home::Access>,
     primary_current: bool,
     // One-poll readback for display when the peer is explicitly absent.
     // Never consult it for APN selection, a command or an IMS grant.
@@ -405,7 +494,10 @@ impl Profiles {
             given: None,
             orphaned: None,
             primary_waiting: None,
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            lone: None,
             primary_origin: None,
+            primary_readback: None,
             primary_current: false,
             display_home: None,
             owners: None,
@@ -439,20 +531,13 @@ impl Profiles {
     }
     /// The profile owner was retired while the card stayed in place. Its
     /// generation cannot be used again, so the inventory has to withdraw the
-    /// line once and publish it as a new one.
+    /// line once and publish it as a new one. In flight mode every owner is
+    /// retired at once, as there is nothing to prepare for the radio. A new
+    /// line would only end what the present one does over Wi-Fi, so it comes
+    /// with the end of flight mode.
     #[cfg(all(feature = "service", not(feature = "guest")))]
-    pub fn renewal_due(&mut self, now: u64) -> bool {
-        let Some(owner) = self.detached else {
-            self.orphaned = None;
-            return false;
-        };
-        match self.orphaned {
-            Some((b, since)) if b == owner && since <= now => now - since >= UNSETTLED_NS,
-            _ => {
-                self.orphaned = Some((owner, now));
-                false
-            }
-        }
+    pub fn renewal_due(&mut self, now: u64, flight: bool) -> bool {
+        renewal(&mut self.orphaned, self.detached, now, flight)
     }
 
     /// The other card moved, or the answer got lost, while SIM1's home
@@ -464,12 +549,35 @@ impl Profiles {
         #[cfg(all(feature = "service", not(test)))]
         eprintln!("a22x-modemd: SIM1 home network lookup given up ({_why})");
         self.primary_origin = None;
+        self.primary_readback = None;
         self.primary_current = false;
         if !self.primary.abandon_reading() {
-            work.io()?.unknown();
+            work.io()?.data_unknown();
             return Err(Error::Aborted);
         }
         work.io()?.settle_home(claim)
+    }
+
+    /// The card of SIM2 left while its home network was being read, or the
+    /// answer cannot be used. As for SIM1: the request only reads this card.
+    /// Every other step in doubt still ends the service.
+    fn abandon_secondary(&mut self, work: &mut Work, _why: &str) -> Result<()> {
+        let Some(begun) = self.waiting.take() else {
+            return Ok(());
+        };
+        if let Some(ticket) = self
+            .service
+            .unresolved()
+            .filter(|t| t.effect() == Effect::Begin)
+        {
+            if self.files.uncertain() == Some(ticket) {
+                self.files.reconcile(ticket, Outcome::Rejected)?;
+            }
+            let _ = self.service.give_up(ticket)?;
+        }
+        #[cfg(all(feature = "service", not(test)))]
+        eprintln!("a22x-modemd: SIM2 home network lookup given up ({_why})");
+        work.io()?.settle(begun)
     }
 
     pub fn interrupt(&mut self, work: &mut Work, owner: Binding) -> Result<()> {
@@ -484,6 +592,7 @@ impl Profiles {
         self.held_pair = None;
         self.primary_current = false;
         self.primary_origin = None;
+        self.primary_readback = None;
         // Both cards were part of the issued HOME cut. No answer can be
         // attributed after either generation has been withdrawn.
         self.abandon_primary(work, "another card")?;
@@ -492,7 +601,7 @@ impl Profiles {
             self.primary_key = None;
             self.primary_next = 0;
             if self.primary.uncertain() {
-                work.io()?.unknown();
+                work.io()?.data_unknown();
                 return Err(Error::Aborted);
             }
             self.policy_changed(work)?;
@@ -512,9 +621,10 @@ impl Profiles {
             owner,
         )?;
         self.files.interrupt(owner)?;
+        self.abandon_secondary(work, "another card")?;
         self.check(work)?;
         if self.waiting.is_some() || update.ticket.is_some() {
-            work.io()?.unknown();
+            work.io()?.data_unknown();
             return Err(Error::Aborted);
         }
         interrupted
@@ -538,7 +648,12 @@ impl Profiles {
         } else if self.waiting.is_some() {
             "profile waiting"
         } else if self.service.home().is_none() {
-            "home network unknown"
+            let current = self
+                .primary
+                .secondary_line(&self.service)
+                .and_then(|line| line.last)
+                .filter(|&seen| self.owners.is_some_and(|o| o.observes_nr(b, seen)));
+            self.service.pending_home_reason(b, current)
         } else if self.service.uncertain() {
             "profile uncertain"
         } else {
@@ -578,13 +693,41 @@ impl Profiles {
     /// over 2G occupies the line before the LTE profile can be sent. The
     /// turn starts with the home network, not with the first request.
     #[cfg(all(feature = "service", not(feature = "guest")))]
-    pub fn settling(&self, b: Binding, now: u64) -> bool {
+    pub fn settling(&self, b: Binding, now: u64, packet: impl FnOnce() -> Option<u32>) -> bool {
         const TURN_NS: u64 = 20_000_000_000;
         self.service.work() == profile::Work::Resolved
             && !self.on_lte
-            && self
-                .resolved
-                .is_some_and(|(owner, since)| owner == b && now.saturating_sub(since) < TURN_NS)
+            && self.resolved.is_some_and(|(owner, since)| {
+                // Keep the original EDGE interval, including on clock rollback.
+                // A proven SA session can proceed to normal MM admission.
+                owner == b
+                    && now.checked_sub(since).is_none_or(|age| {
+                        age < TURN_NS
+                            && !packet().is_some_and(|code| self.retained_sa_data(b, code))
+                    })
+            })
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    fn retained_sa_data(&self, b: Binding, code: u32) -> bool {
+        let Some(current) = self
+            .primary
+            .secondary_line(&self.service)
+            .and_then(|line| line.last)
+        else {
+            return false;
+        };
+        self.valid
+            && !self.postponed
+            && self.resting()
+            && self.files.uncertain().is_none()
+            && self.service.gate() == profile::Gate::Registration
+            && self.owners.is_some_and(|o| o.observes_nr(b, current))
+            && current
+                .sample()
+                .ps()
+                .is_some_and(|ps| u32::from(ps.code) == code)
+            && self.service.retained_nr_apn(b, current).is_some()
     }
 
     #[cfg(all(feature = "service", not(feature = "guest")))]
@@ -604,43 +747,121 @@ impl Profiles {
     /// Validate the selection again on every use. The primary lookup and
     /// the secondary journal have different proofs of the resolved HOME.
     pub fn checked_apn(&mut self, b: Binding, source: &Source, work: &mut Work) -> Option<Apn<'_>> {
-        if !self.idle() || self.service.pending().is_some() || self.files.uncertain().is_some() {
+        self.checked_selection(b, source, work).ok()
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn lone_choice(&mut self, home: profile::Home) -> Option<&str> {
+        let (inputs, enabled) = self.files.inputs().ok()?;
+        let selected = inputs
+            .select(home.as_str(), false)
+            .apn
+            .filter(|_| enabled)?;
+        let (kind, name, user, password) = selected.fields();
+        self.lone = Some((kind, name.into(), user.into(), password.into()));
+        self.lone.as_ref().map(|(_, name, ..)| name.as_str())
+    }
+
+    /// The access point for the only ready card, by the home network which
+    /// the card itself names. The same tables as for a pair decide.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn lone_apn(
+        &mut self,
+        b: Binding,
+        home: profile::Home,
+        source: &Source,
+        work: &mut Work,
+    ) -> Option<Apn<'_>> {
+        self.lone = None;
+        if self.pending.is_some() || self.files.uncertain().is_some() {
             return None;
         }
+        source.epoch()?;
+        self.lone_choice(home)?;
+        work.io().ok()?.confirm_line(b).ok()?;
+        let (kind, name, user, password) = self.lone.as_ref()?;
+        Apn::new(*kind, name, user, password).ok()
+    }
+
+    /// The same reads and checks, in the same order. Only static categories
+    /// leave this method. No failed read is repeated for a diagnostic.
+    pub(crate) fn checked_selection(
+        &mut self,
+        b: Binding,
+        source: &Source,
+        work: &mut Work,
+    ) -> std::result::Result<Apn<'_>, &'static str> {
+        if !self.idle() || self.service.pending().is_some() || self.files.uncertain().is_some() {
+            return Err("profile busy");
+        }
         if cfg!(feature = "service") {
-            self.owners?.current(b, source, work)?;
+            self.owners
+                .ok_or("owner unavailable")?
+                .current(b, source, work)
+                .ok_or("owner changed")?;
         }
         if b.slot == Slot::One {
             if cfg!(feature = "service") {
-                self.primary_home(b)?;
+                self.primary_home(b).ok_or("primary home")?;
             }
-            return self.primary.checked_apn(b, source, work, &mut self.files);
+            return self
+                .primary
+                .checked_apn(b, source, work, &mut self.files)
+                .ok_or("primary policy");
         }
         if matches!(self.status(b), ProfileWork::Pending | ProfileWork::Disabled) {
-            return None;
+            return Err("unresolved profile");
         }
-        let current = source.profile_sample?;
-        if source.epoch()? != current.key().run_ns
-            || self.primary.secondary_line(&self.service)?.last != Some(current)
-            || !current.sample().ps()?.registered()
+        let current = source.profile_sample.ok_or("no current line")?;
+        if source.epoch() != Some(current.key().run_ns) {
+            return Err("run changed");
+        }
+        if self
+            .primary
+            .secondary_line(&self.service)
+            .and_then(|line| line.last)
+            != Some(current)
         {
-            return None;
+            return Err("line changed");
         }
-        let home = self.service.home()?;
-        let approved = self.service.apn(b)?;
-        let s = self.files.snapshot(b, clocks().ok()?).ok()?;
-        if !Selected::secondary(&s, b, current.key(), home, &approved)
-            || self.files.confirmed(b).ok()? != home
-            || Observation::parse(&source.nodes.read(Node::Secondary).ok()?).ok()? != current
-        {
-            return None;
+        if !current.sample().ps().is_some_and(|ps| ps.registered()) {
+            return Err("packet domain");
         }
-        work.io().ok()?.confirm_line(b).ok()?;
-        Some(approved)
+        let home = self.service.home().ok_or("no home")?;
+        let approved = self
+            .service
+            .apn(b)
+            .or_else(|| {
+                self.owners?.observes_nr(b, current).then_some(())?;
+                self.service.retained_nr_apn(b, current)
+            })
+            .ok_or("no approved selection")?;
+        let s = self
+            .files
+            .snapshot(b, clocks().map_err(|_| "clock")?)
+            .map_err(|_| "file observation")?;
+        if !Selected::secondary(&s, b, current.key(), home, &approved) {
+            return Err("selection recheck");
+        }
+        if self.files.confirmed(b).ok() != Some(home) {
+            return Err("home recheck");
+        }
+        let row = source
+            .nodes
+            .read(Node::Secondary)
+            .map_err(|_| "radio observation")?;
+        if Observation::parse(&row).ok() != Some(current) {
+            return Err("radio changed");
+        }
+        work.io()
+            .and_then(|io| io.confirm_line(b))
+            .map_err(|_| "transport recheck")?;
+        Ok(approved)
     }
+
     fn check(&self, work: &mut Work) -> Result<()> {
         if self.files.uncertain().is_some() || self.service.uncertain() {
-            work.io()?.unknown();
+            work.io()?.data_unknown();
             return Err(Error::Aborted);
         }
         Ok(())
@@ -662,6 +883,11 @@ impl Profiles {
             if self.pending.replace(t).is_some() {
                 return Err(Error::Protocol);
             }
+        }
+        // The peer's request, a registration or the time went in between.
+        // This used to end the service, and with it the lines of both SIMs.
+        if lookup_in_doubt(self.service.unresolved(), self.waiting.is_some()) {
+            self.abandon_secondary(work, "answer not usable")?;
         }
         self.check(work)
     }
@@ -720,6 +946,12 @@ impl Profiles {
             self.accept(work, u)?;
         }
         Ok(())
+    }
+
+    /// A step of an attach profile whose result nobody knows.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn in_doubt(&self) -> bool {
+        self.service.uncertain() || self.primary.uncertain() || self.files.uncertain().is_some()
     }
     // Both service and private mode must check profile work before retirement.
     pub(crate) fn idle(&self) -> bool {
@@ -781,34 +1013,114 @@ impl Profiles {
         self.primary_waiting.is_some()
     }
 
-    pub(crate) fn primary_home(&self, owner: Binding) -> Option<profile::Home> {
-        if !self.primary_current
-            || self.primary_key != Some(owner)
-            || self.primary_waiting.is_some()
-            || self.service.uncertain()
-            || self.files.uncertain().is_some()
-        {
-            return None;
-        }
-        self.primary.confirmed_home(owner)
+    /// Test both possible home codes against one validated provider catalogue.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn catalogue_knows(&mut self, codes: [&str; 2]) -> [bool; 2] {
+        self.files
+            .inputs()
+            .ok()
+            .and_then(|(inputs, _)| inputs.networks().ok())
+            .map_or([false; 2], |n| codes.map(|code| n.known(code)))
     }
 
-    /// The automatic choice for the confirmed home network. A manual file
-    /// is the caller's business and leaves both results empty here.
+    /// A choice which changes no selection leaves all work under way alone.
     #[cfg(all(feature = "service", not(feature = "guest")))]
-    pub(crate) fn primary_access(&mut self, owner: Binding) -> Option<Access> {
-        let home = self.primary_home(owner)?.as_str().to_owned();
+    pub(crate) fn card_apn(
+        &mut self,
+        slot: Slot,
+        card: Option<profile::CardApn>,
+        work: &mut Work,
+    ) -> Result<(io::CardUse, Option<String>)> {
+        let (used, name, changed) = self.files.card_apn(slot, card)?;
+        if changed {
+            self.policy_changed(work)?;
+        }
+        Ok((used, name))
+    }
+
+    /// The home network code derived from SIM1's own files, for when the
+    /// modem's lookup gives none.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn sim1_card_home(&mut self, owner: Binding, home: profile::Home) {
+        self.primary.card_home(owner, home);
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn constrain_secondary_home(&mut self, owner: Binding, home: profile::Home) {
+        if owner.slot != Slot::Two
+            || self.detached.is_some()
+            || self.service.binding() != Some(owner)
+            || self.service.home().is_some()
+        {
+            return;
+        }
+        if let Some(key) = self.service.card() {
+            // This evidence is optional. Files ignores a late or stale card
+            // and keeps contradictory evidence closed until withdrawal.
+            let _ = self.files.constrain_home(owner, key, home);
+        }
+    }
+
+    pub(crate) fn primary_home(&self, owner: Binding) -> Option<profile::Home> {
+        self.primary_result(owner).ok()
+    }
+
+    fn primary_result(&self, owner: Binding) -> std::result::Result<profile::Home, &'static str> {
+        if !self.primary_current {
+            return Err(if self.primary_origin.is_some() {
+                "pair"
+            } else {
+                "origin"
+            });
+        }
+        if self.primary_key != Some(owner) {
+            return Err("owner");
+        }
+        if self.primary_waiting.is_some() {
+            return Err("waiting");
+        }
+        if self.service.uncertain() || self.files.uncertain().is_some() {
+            return Err("uncertain");
+        }
+        self.primary.home_result(owner)
+    }
+
+    /// The same choice for a card which has just been put in, from the first
+    /// digits of its own number. No line exists yet, and nothing is kept: the
+    /// home network of the line is still confirmed in the ordinary way.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn new_card_access(&mut self, digits: [u8; 6]) -> Option<Access> {
+        let key = std::str::from_utf8(&digits).ok()?;
         let (inputs, _) = self.files.inputs().ok()?;
-        let selected = inputs.select(&home, true);
+        let networks = inputs.networks().ok()?;
+        let home = match (networks.known(&key[..5]), networks.known(key)) {
+            (true, false) => &key[..5],
+            (false, true) => key,
+            _ => return None,
+        };
+        Some(Self::access(&inputs, home))
+    }
+
+    /// The automatic choice for a home network. A manual file is the
+    /// caller's business and leaves both results empty here.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn home_access(&mut self, home: profile::Home) -> Option<Access> {
+        let (inputs, _) = self.files.inputs().ok()?;
+        Some(Self::access(&inputs, home.as_str()))
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    fn access(inputs: &a22x_profile_service::Inputs<'_>, home: &str) -> Access {
+        let selected = inputs.select(home, true);
         let apn = selected.apn.map(|apn| {
             let (kind, name, user, password) = apn.fields();
             (kind, name.to_owned(), user.to_owned(), password.to_owned())
         });
-        Some(Access {
-            home,
+        Access {
+            home: home.to_owned(),
             apn,
             body: selected.body,
-        })
+        }
     }
 
     pub(crate) fn clear_display(&mut self) {
@@ -1067,7 +1379,7 @@ impl Profiles {
                     self.primary.reading(),
                     self.primary.uncertain()
                 );
-                work.io()?.unknown();
+                work.io()?.data_unknown();
                 return Err(Error::Aborted);
             }
             return Ok(self.primary.suspend() && !cfg!(feature = "service"));
@@ -1114,7 +1426,7 @@ impl Profiles {
         if reading && self.primary_origin != Some(access) {
             #[cfg(feature = "service")]
             eprintln!("a22x-modemd: primary_poll_abort reason=origin_changed");
-            work.io()?.unknown();
+            work.io()?.data_unknown();
             return Err(Error::Aborted);
         }
         let preparing = self.primary.preparing_begin();
@@ -1158,11 +1470,26 @@ impl Profiles {
                     "a22x-modemd: primary_poll_abort reason=observe_err reading={reading} uncertain={} err={_err:?}",
                     self.primary.uncertain()
                 );
-                work.io()?.unknown();
+                work.io()?.data_unknown();
                 return Err(Error::Aborted);
             }
             Err(error) => return Err(error),
         };
+        // A failed Drain or renewal of SIM2 drops primary_origin. A SIM1
+        // file read can fill a missing result or corroborate a completed
+        // one. Recheck both cards and publish only a readback. The paired
+        // comparison above still requires the original live access.
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        if self.primary_origin.is_none() && self.primary_waiting.is_none() && ticket.is_none() {
+            if self.primary.recovered_for(b, run, event) && access.same_cards(ctx) {
+                if self.primary_readback.is_none() {
+                    crate::note("SIM1 restored home witnessed by current pair");
+                }
+                self.primary_readback = Some(access);
+            } else {
+                self.primary_readback = None;
+            }
+        }
         if let Some(ticket) = ticket {
             if ticket.owner() != b || self.primary_waiting.is_some() && ticket.mutating() {
                 return Err(Error::Stale);
@@ -1268,7 +1595,7 @@ impl Profiles {
                         self.primary.uncertain()
                     );
                 }
-                work.io()?.unknown();
+                work.io()?.data_unknown();
                 return Err(Error::Aborted);
             }
             if let Some(a) = attempt {
@@ -1377,19 +1704,19 @@ impl Profiles {
             }) && ctx.verify(work, b).is_ok()
                 && ctx.available_for_effect(work);
         }
+        #[cfg(all(feature = "service", not(feature = "guest"), not(test)))]
+        let witness_refusal = std::cell::Cell::new(None);
         let mut source = home::Reader {
             store: &mut self.store,
             root: || ctx.policy.profile.home_root(),
             clock: || clocks().unwrap_or_default(),
             guard: |cut: &home::Cut| {
-                cut.matches(sample.current)
-                    && ctx
-                        .source
-                        .nodes
-                        .read(Node::Secondary)
-                        .and_then(|row| Observation::parse(&row))
-                        .ok()
-                        == Some(sample.current)
+                let check = secondary_witness(cut, sample.current, || {
+                    ctx.source.nodes.read(Node::Secondary)
+                });
+                #[cfg(all(feature = "service", not(feature = "guest"), not(test)))]
+                witness_refusal.set(check.err());
+                check.is_ok()
             },
         };
         let mut write = |request: Output<'_>| -> io::Delivery {
@@ -1421,11 +1748,22 @@ impl Profiles {
         };
         #[cfg(all(feature = "service", not(feature = "guest"), not(test)))]
         let mut begin_refusal = None;
+        #[cfg(all(feature = "service", not(feature = "guest"), not(test)))]
+        let mut inspect_refusal = None;
         let output = if !permitted {
             Err(Error::Stale)
         } else {
             match effect {
-                Effect::Inspect => self.files.inspect(ticket, now, &mut source).map(Some),
+                Effect::Inspect => match self.files.inspect(ticket, now, &mut source) {
+                    Ok(ready) => Ok(Some(ready)),
+                    Err(error) => {
+                        #[cfg(all(feature = "service", not(feature = "guest"), not(test)))]
+                        {
+                            inspect_refusal = self.files.refusal();
+                        }
+                        Err(error)
+                    }
+                },
                 Effect::Restore(_) => self.files.restore(ticket, now, &mut source).map(Some),
                 Effect::Poll => self.files.poll_home(ticket, now, &mut source).map(Some),
                 Effect::Begin => {
@@ -1433,8 +1771,7 @@ impl Profiles {
                         ticket,
                         now,
                         &mut source,
-                        &mut self.service,
-                        sample,
+                        (&mut self.service, sample),
                         || {
                             ctx.source
                                 .nodes
@@ -1445,7 +1782,7 @@ impl Profiles {
                     );
                     #[cfg(all(feature = "service", not(feature = "guest"), not(test)))]
                     {
-                        begin_refusal = self.files.refusal();
+                        begin_refusal = witness_refusal.get().or_else(|| self.files.refusal());
                     }
                     sent.map(Some)
                 }
@@ -1517,7 +1854,9 @@ impl Profiles {
                     Ok(None) => "waiting".to_owned(),
                     Err(e) => format!("error {e:?}"),
                 },
-                if effect == Effect::Begin {
+                if effect == Effect::Inspect {
+                    inspect_refusal.map_or_else(String::new, |r| format!(" ({r})"))
+                } else if effect == Effect::Begin {
                     begin_refusal.map_or_else(String::new, |r| format!(" ({r})"))
                 } else {
                     String::new()
@@ -1572,7 +1911,13 @@ impl Profiles {
             ..check.evidence
         };
         let update = self.service.complete(ticket, clocks()?, done, sample)?;
+        #[cfg(all(feature = "service", not(feature = "guest"), not(test)))]
+        if effect == Effect::Poll && self.service.uncertain() {
+            let reason = self.files.refusal().unwrap_or("poll: completion");
+            eprintln!("a22x-modemd: SIM2 profile answer not confirmed ({reason})");
+        }
         self.completed_for(b)?;
+        let poll_lost = self.service.uncertain();
         self.accept(work, update)?;
         if let Some(a) = attempt {
             if began {
@@ -1583,7 +1928,8 @@ impl Profiles {
                 work.io()?.settle(a)?;
             }
         }
-        if replied {
+        // Given up above, its record is settled already.
+        if replied && !(poll_lost && self.waiting.is_none()) {
             let a = self
                 .waiting
                 .take()
@@ -1711,14 +2057,22 @@ impl Profiles {
     /// Only states and registration codes, never an identity or an APN.
     #[cfg(all(feature = "service", not(feature = "guest"), not(test)))]
     fn report(&mut self, error: Option<&Error>) {
-        let text = format!(
-            "SIM2 profile gate {:?} {:?} work {:?} via {:?}{}",
+        let mut text = format!(
+            "SIM2 profile gate {:?} {:?} work {:?} via {:?}{} SIM1 gate {}",
             self.service.gate(),
             self.service.diagnosis(),
             self.service.work(),
             self.service.registration(),
             error.map_or_else(String::new, |e| format!(" error {e:?}")),
+            self.primary_key.map_or("unbound", |owner| {
+                self.primary_result(owner)
+                    .map_or_else(|reason| reason, |_| "confirmed")
+            }),
         );
+        if let Some(detail) = self.service.legacy_wait() {
+            use std::fmt::Write;
+            let _ = write!(text, " {detail:?}");
+        }
         // A sample may flicker while the modem registers. Bound the volume.
         if text != self.reported && self.reports < 400 {
             self.reports += 1;
@@ -1785,9 +2139,15 @@ impl Profiles {
             return Ok(false);
         }
         let primary_changed = self.primary_poll(work, ctx, clocks()?, data)?;
+        // The home stays with the two cards it was read for, also while
+        // SIM1 is not attached for packets (the SIM without data in DSDS).
         self.primary_current = self
             .primary_origin
-            .is_some_and(|access| access.exposes(ctx));
+            .is_some_and(|access| access.exposes(ctx) || access.same_cards(ctx))
+            || (self.primary_origin.is_none()
+                && self
+                    .primary_readback
+                    .is_some_and(|access| access.same_cards(ctx)));
         if self.primary_waiting.is_some() {
             return Ok(primary_changed);
         }
@@ -1809,7 +2169,7 @@ impl Profiles {
                 || self.service.uncertain()
                 || self.files.uncertain().is_some()
             {
-                work.io()?.unknown();
+                work.io()?.data_unknown();
                 return Err(Error::Aborted);
             }
             if self.awaiting()
@@ -1847,7 +2207,7 @@ impl Profiles {
         let Some(sample) = sampled else {
             self.held_pair = None;
             if self.waiting.is_some() {
-                work.io()?.unknown();
+                work.io()?.data_unknown();
                 return Err(Error::Aborted);
             }
             // No pending read or effect can be transferred across a lost
@@ -1912,6 +2272,92 @@ mod tests {
     use super::*;
 
     #[test]
+    fn secondary_legacy_lte_follows_the_choice_of_sim2_alone() {
+        let row = |act| {
+            let text = format!("version=2 run_ns=1000000000 channel=195 boundary=7 card_event=9 cs_event=10 ps_event=11 epoch=2 events=11 status=READY cs=2 ps=2 cs_act={act} ps_act={act}\n");
+            Observation::parse(text.as_bytes()).unwrap()
+        };
+        for act in [1, 2, 3] {
+            for first in [0, 2, 6, 14, 30] {
+                for second in [2, 6, 14, 30] {
+                    let allowed = secondary_modes(row(act), || Some([first, second]));
+                    assert_eq!(allowed, second);
+                }
+            }
+        }
+        let edge = row(3);
+        assert_eq!(secondary_modes(edge, || None), 0);
+        assert_eq!(secondary_modes(row(33), || panic!()), 30);
+        // An intervening narrowing withdraws a prior observation.
+        let mut saved = [[14, 30], [14, 6]].into_iter();
+        let before = secondary_modes(edge, || saved.next());
+        let after = secondary_modes(edge, || saved.next());
+        assert_ne!(before, after);
+        assert_eq!(after & 8, 0);
+    }
+
+    #[test]
+    fn secondary_witness_requires_the_same_registered_second_card() {
+        let row = b"version=2 run_ns=1000000000 channel=195 boundary=13 card_event=13 cs_event=15 ps_event=16 epoch=7 events=16 status=READY cs=6 ps=6 cs_act=33 ps_act=33\n";
+        let current = Observation::parse(row).unwrap();
+        let card = home::Card {
+            epoch: 7,
+            boundary: 13,
+            card_event: 13,
+            card_ns: 2_000_000_000,
+            status: 2,
+        };
+        let mut cut = home::Cut {
+            run: 1_000_000_000,
+            source: 1_000_000_000,
+            control: 1,
+            head: 12,
+            cards: [card; 2],
+            receipts: [
+                home::Receipt {
+                    serial: 1,
+                    phase: 3,
+                    event: 10,
+                },
+                home::Receipt {
+                    serial: 1,
+                    phase: 4,
+                    event: 0,
+                },
+            ],
+            ps: 6,
+            ps_event: 16,
+        };
+        assert_eq!(
+            secondary_witness(&cut, current, || Ok(row.to_vec())),
+            Ok(())
+        );
+        for (error, why) in [
+            (Error::InProgress, "counters: secondary busy"),
+            (Error::Stale, "counters: secondary stale"),
+            (Error::Aborted, "counters: secondary read"),
+        ] {
+            assert_eq!(secondary_witness(&cut, current, || Err(error)), Err(why));
+        }
+        assert_eq!(
+            secondary_witness(&cut, current, || Ok(Vec::new())),
+            Err("counters: secondary invalid")
+        );
+        let changed = std::str::from_utf8(row)
+            .unwrap()
+            .replace("cs_act=33", "cs_act=3");
+        assert_eq!(
+            secondary_witness(&cut, current, || Ok(changed.into_bytes())),
+            Err("counters: secondary changed")
+        );
+        cut.ps_event += 1;
+        assert_eq!(
+            secondary_witness(&cut, current, || panic!("stale dual read")),
+            Err("counters: dual mismatch")
+        );
+    }
+
+    #[test]
     fn held_home_never_promotes_a_write_or_an_uncertain_pair() {
         let pair = profile::Pair {
             serial: 1,
@@ -1939,6 +2385,36 @@ mod tests {
             &Completion::Claimed(Outcome::Confirmed)
         )
         .is_none());
+    }
+
+    /// 24.12.: in flight mode SIM2 became a new line every three seconds, and
+    /// its tunnel to the operator never lived long enough to register.
+    #[cfg(feature = "service")]
+    #[test]
+    fn a_line_without_a_radio_is_renewed_only_after_flight_mode() {
+        const SEC: u64 = 1_000_000_000;
+        let line = |generation| Binding {
+            slot: Slot::Two,
+            generation,
+        };
+        let mut orphaned = None;
+        // Without flight mode as before.
+        for (at, due) in [(1, false), (2, false), (4, true)] {
+            let now = renewal(&mut orphaned, Some(line(2)), at * SEC, false);
+            assert_eq!(now, due, "{at}");
+        }
+        assert!(!renewal(&mut orphaned, None, 5 * SEC, false));
+        // The owner is retired with the radio.
+        for at in 6..600 {
+            assert!(!renewal(&mut orphaned, Some(line(3)), at * SEC, true));
+        }
+        // The radio is on again: the line gets its owner at once, and once.
+        assert!(renewal(&mut orphaned, Some(line(3)), 600 * SEC, false));
+        assert!(!renewal(&mut orphaned, None, 601 * SEC, false));
+        // Another card in flight mode waits as well.
+        assert!(!renewal(&mut orphaned, Some(line(4)), 700 * SEC, true));
+        assert!(!renewal(&mut orphaned, Some(line(5)), 702 * SEC, false));
+        assert!(renewal(&mut orphaned, Some(line(5)), 705 * SEC, false));
     }
 
     /// The restore returned a paired result just as the idle gate closed.

@@ -7,6 +7,13 @@ use a22x_voice_service::{AudioSnapshot, Service};
 pub(super) fn roster(b: &Backend, voice: &Service, selected: bool) -> Result<AudioSnapshot, Error> {
     let rows = voice.audio_roster(b)?;
     let calls = rows.calls();
+    if selected && voice.owns_ims() && voice.call_management(false) {
+        if let Some(owner) = rows.owner.filter(|&o| grouped(b, voice, o, &rows)) {
+            return (voice.dialog_lane() == Some(owner))
+                .then_some(rows)
+                .ok_or(Error::Stale);
+        }
+    }
     if calls.multi_pending.is_some() || calls.multi_closing || calls.multi_draining {
         return Err(Error::Unsupported);
     }
@@ -44,6 +51,23 @@ pub(super) fn roster(b: &Backend, voice: &Service, selected: bool) -> Result<Aud
     }
 }
 
+/// Two calls of one line share its one media path. The audio state follows
+/// the active leg of the complete batch and waits for a pending change. A
+/// number that is still being chosen has no part in it.
+fn grouped(b: &Backend, voice: &Service, owner: Binding, rows: &AudioSnapshot) -> bool {
+    let calls = rows.calls();
+    let legs = || calls.list.iter().filter(|c| c.bearer == Bearer::MultiIms);
+    (legs().next().is_some() || calls.multi_draining)
+        && calls.list.iter().all(|c| {
+            voice.voice_lane(b, c.id) == Ok(owner)
+                && (c.bearer == Bearer::MultiIms
+                    || c.phase == Phase::Draft && voice.is_added_draft(owner, c.id))
+        })
+        && calls
+            .volte_path
+            .is_none_or(|id| legs().any(|c| c.id == id) || calls.multi_draining)
+}
+
 /// Applied to both the immediate keypad write and delayed digits. The one
 /// stop already owed to a CS start must survive the loss of its active leg.
 pub(super) fn check_signal(
@@ -73,6 +97,12 @@ pub(super) fn check_signal(
         (Signal::Ims { event }, Bearer::Ims, Some(id))
             if selected && id == call && calls.list.len() == 1 =>
         {
+            Signal::ims_key(event).map(drop)
+        }
+        (Signal::Ims { event }, Bearer::MultiIms, Some(id)) if selected && id == call => {
+            if calls.multi_pending.is_some() || calls.multi_closing || calls.multi_draining {
+                return Err(Error::InProgress);
+            }
             Signal::ims_key(event).map(drop)
         }
         _ => Err(Error::Unsupported),

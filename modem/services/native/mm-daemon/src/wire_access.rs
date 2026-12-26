@@ -25,6 +25,9 @@ struct Wanted {
 pub(super) struct Access {
     wanted: [Option<Wanted>; 3],
     replies: [Option<(Binding, Sensitive)>; 3],
+    /// One read of a SIM file (0505) at a time, as for the other kinds.
+    file: Option<Wanted>,
+    file_reply: Option<(Binding, Sensitive)>,
     written_ns: u64,
 }
 
@@ -36,10 +39,23 @@ impl Access {
         for slot in &mut self.replies {
             slot.take_if(|r| r.0 == owner);
         }
+        self.file.take_if(|w| w.owner == owner);
+        self.file_reply.take_if(|r| r.0 == owner);
     }
 
     /// The first row after the query, on the port of its own SIM.
     fn row(&mut self, owner: Binding, sequence: u32, command: &[u8], data: &[u8]) {
+        if command == b"0505/2" {
+            if self
+                .file
+                .take_if(|w| w.owner == owner && sequence > w.floor)
+                .is_some()
+            {
+                let data = Sensitive::new(decode(data).unwrap_or_default());
+                self.file_reply = Some((owner, data));
+            }
+            return;
+        }
         let kind = match command {
             b"0a02/2" | b"0a02/3" => Reply::Identity,
             b"1618/2" => Reply::Cell,
@@ -107,6 +123,7 @@ impl Wire {
         &mut self,
         a: Attempt,
         query: &Query<'_>,
+        keep: bool,
         expires: u64,
     ) -> Result<Delivery> {
         let (command, reply) = match query {
@@ -128,7 +145,7 @@ impl Wire {
             .io
             .submit_on(a.owner, a.tag, now, expires, fd, command)?;
         self.access.written_ns = now;
-        if let Some(reply) = reply {
+        if let Some(reply) = reply.filter(|_| keep) {
             self.access.replies[reply as usize] = None;
             self.access.wanted[reply as usize] = Some(Wanted {
                 owner: a.owner,
@@ -149,6 +166,72 @@ impl Wire {
             }
         }
         self.access.take(owner, reply)
+    }
+
+    /// One read of a SIM file. Its answer comes from `file_reply` only.
+    pub(crate) fn file_query(
+        &mut self,
+        a: Attempt,
+        body: &[u8; a22x_n084_io::SIM_READ],
+        expires: u64,
+    ) -> Result<Delivery> {
+        let fd = self.nodes.open(Node::Command)?;
+        self.confirm_line(a.owner)?;
+        let floor = self.boundary(a.owner, true)?;
+        let now = clock()?.boot_ns;
+        let sent = self
+            .io
+            .submit_on(a.owner, a.tag, now, expires, fd, Command::SimRead(body))?;
+        self.access.written_ns = now;
+        self.access.file_reply = None;
+        self.access.file = Some(Wanted {
+            owner: a.owner,
+            floor,
+        });
+        Ok(sent)
+    }
+
+    /// One request of a supplementary service. Its answers are ordinary
+    /// events of the shared ring, after the rows which are there now.
+    pub(crate) fn line_service(
+        &mut self,
+        a: Attempt,
+        request: &a22x_line_services::wire::Request,
+        expires: u64,
+    ) -> Result<Delivery> {
+        let fd = self.nodes.open(Node::Command)?;
+        self.confirm_line(a.owner)?;
+        // Unread rows can hold a late answer to an earlier request.
+        if self.boundary(a.owner, true)? != self.sec || !self.events.is_empty() {
+            return Err(super::Error::InProgress);
+        }
+        let (sub, body) = (request.sub, request.body());
+        let command = if request.set {
+            Command::LineServiceSet { sub, body }
+        } else {
+            Command::LineServiceGet { sub, body }
+        };
+        let now = clock()?.boot_ns;
+        let sent = self
+            .io
+            .submit_on(a.owner, a.tag, now, expires, fd, command)?;
+        self.access.written_ns = now;
+        Ok(sent)
+    }
+
+    /// The answer to the last read of a SIM file, once it is there.
+    pub(crate) fn file_reply(&mut self, owner: Binding) -> Option<Sensitive> {
+        self.current(owner).ok()?;
+        if let Some(floor) = self.access.file.as_ref().map(|w| w.floor) {
+            let raw = self.nodes.read(Node::Sec);
+            if let Ok(Some(ring)) = Ring::passive(raw, Kind::Sec, floor) {
+                self.access.scan(owner, &ring);
+            }
+        }
+        self.access
+            .file_reply
+            .take_if(|r| r.0 == owner)
+            .map(|r| r.1)
     }
 
     pub(crate) fn equipment(&self) -> std::result::Result<Receipt, Fault> {
@@ -238,5 +321,31 @@ mod tests {
         assert!(a.wanted[0].is_some() && a.replies[1].is_some());
         a.forget(two);
         assert!(a.wanted[0].is_none() && a.replies[1].is_none());
+    }
+
+    #[test]
+    fn a_sim_file_answer_belongs_to_its_own_read() {
+        let owner = |slot, generation| Binding { slot, generation };
+        let (one, two) = (owner(Slot::One, 1), owner(Slot::Two, 1));
+        let mut a = Access::default();
+        a.row(one, 3, b"0505/2", b"900000");
+        assert!(a.file_reply.is_none());
+        a.file = Some(Wanted {
+            owner: two,
+            floor: 4,
+        });
+        // An older row, the other SIM, another command, or a notification.
+        a.row(two, 4, b"0505/2", b"900000");
+        a.row(one, 5, b"0505/2", b"900000");
+        a.row(two, 5, b"0509/2", b"9000");
+        a.row(two, 5, b"0505/3", b"900000");
+        assert!(a.file_reply.is_none() && a.file.is_some());
+        a.row(two, 6, b"0505/2", b"9000020102");
+        assert!(a.file.is_none());
+        assert_eq!(a.file_reply.as_ref().unwrap().1[..], [0x90, 0, 2, 1, 2]);
+        // The IMS kinds are untouched by a file read.
+        assert!(a.wanted.iter().all(Option::is_none));
+        a.forget(two);
+        assert!(a.file_reply.is_none());
     }
 }

@@ -28,8 +28,11 @@
 #![forbid(unsafe_code)]
 
 mod calls;
+mod headset;
 #[cfg(test)]
 mod hfp_recovery;
+pub mod policy;
+mod retry;
 mod route;
 mod tones;
 
@@ -39,12 +42,25 @@ pub use a22x_telephony::{
     Error,
 };
 pub use calls::{Bearer, Call, Calls, Phase};
+pub use headset::{is_watch, target, Address, Headset};
+pub use retry::HFP_ATTEMPTS;
 pub use route::{hands_free, Control, Properties, Route, HFP_HF, HFP_PROBE_MS, HFP_RESCAN_NS};
 pub use tones::{Signal, GAP_NS, MAX_TONES, ON_NS};
 
 use calls::View;
+use retry::Retry;
 use route::{Bluetooth, Mixer, Poll};
 use tones::Tones;
+
+/// A call may be without a voice helper for so long while one replaces the
+/// other. After that nothing else is going to start it. A helper which ends
+/// by itself starts again for as long as its call needs a voice: at once the
+/// first time, then after this pause, and then after twice as much.
+const VOICELESS_NS: u64 = 500_000_000;
+/// A helper which has worked for so long may start at once again.
+const VOICE_WORKED_NS: u64 = 10_000_000_000;
+/// Repeat a refused microphone change for a holding peer.
+const PEER_HOLD_RETRY_NS: u64 = 1_000_000_000;
 
 pub const VOICE_STOP_MS: u32 = 2_500;
 pub const HFP_STOP_MS: u32 = 7_500;
@@ -100,8 +116,21 @@ pub enum Command {
     Control(Option<Control>),
     Ringback(bool),
     Start(Session),
-    Stop { session: Session, grace_ms: u32 },
-    Dtmf { call: Id, signal: Signal },
+    /// A speech helper with no PCM route, streams or active microphone.
+    PrepareReceive {
+        session: Session,
+        call: Id,
+    },
+    /// Transfer the one activation byte to this exact helper.
+    ActivateReceive(Session),
+    Stop {
+        session: Session,
+        grace_ms: u32,
+    },
+    Dtmf {
+        call: Id,
+        signal: Signal,
+    },
 }
 
 #[must_use]
@@ -132,6 +161,8 @@ pub type Intent = Update;
 pub enum Event<'a> {
     /// A complete batch. Apply held/active changes together.
     Calls(Calls<'a>),
+    /// Local pickup has reached the modem. No active call is published yet.
+    PrepareReceive { calls: Calls<'a>, call: Id },
     /// Read immediately before a transfer that requires local audio, too.
     BluetoothPoll {
         session: Session,
@@ -142,6 +173,13 @@ pub enum Event<'a> {
         session: Session,
         call: Id,
         connected: bool,
+        monotonic_ns: u64,
+    },
+    /// The person moved this call to another headset. The previous one has
+    /// already given the voice back.
+    Move {
+        session: Session,
+        call: Id,
         monotonic_ns: u64,
     },
     /// Advance timers. Sample pending Bluetooth status before this event.
@@ -193,6 +231,8 @@ impl Lease {
 #[derive(Clone, Copy)]
 struct Write {
     next: Mixer,
+    /// Taken from the roster when the file is written.
+    peer_hold: bool,
     serial: Option<u64>,
 }
 
@@ -219,11 +259,22 @@ pub struct State {
     serial: u64,
     sequence: u64,
     last_token: u64,
-    auto_call: Option<Id>,
+    retry: Retry,
     auto_next: u64,
     mixer: Mixer,
+    /// The last confirmed control file silences the microphone for the peer.
+    peer_hold: bool,
+    peer_hold_retry: u64,
+    /// The headset for the next Bluetooth request, chosen by the person.
+    headset: Option<Address>,
     attempted: bool,
     voice: Lease,
+    prepared: Option<Id>,
+    /// Do not launch a second receive-only helper for a withdrawn pickup.
+    receive_attempt: Option<Id>,
+    revived: u8,
+    voiceless: Option<u64>,
+    voice_since: u64,
     inhibit: Lease,
     view: View,
     tones: Tones,
@@ -243,11 +294,19 @@ impl State {
             serial: 0,
             sequence: 0,
             last_token: 0,
-            auto_call: None,
+            retry: Retry::default(),
             auto_next: 0,
             mixer: Mixer::default(),
+            peer_hold: false,
+            peer_hold_retry: 0,
+            headset: None,
             attempted: false,
             voice: Lease::Free,
+            prepared: None,
+            receive_attempt: None,
+            revived: 0,
+            voiceless: None,
+            voice_since: 0,
             inhibit: Lease::Free,
             view: View::default(),
             tones: Tones::default(),
@@ -265,11 +324,66 @@ impl State {
     }
 
     pub fn control(&self) -> Option<Control> {
-        self.mixer.control()
+        self.named(self.mixer.control(self.peer_hold))
+    }
+
+    /// None leaves the choice between several headsets to their order of
+    /// connection. A running request is not changed by this.
+    pub fn set_headset(&mut self, chosen: Option<Address>) {
+        self.headset = chosen;
+    }
+
+    /// The person chose a headset for the active call. What went wrong with
+    /// it before, and an earlier choice of the phone, do not count any more.
+    pub fn headset_chosen(&mut self) {
+        if let Some(call) = self.voice_call() {
+            self.retry.chosen(call);
+            self.auto_next = 0;
+        }
+    }
+
+    /// No headset is connected any more.
+    pub fn headset_gone(&mut self) {
+        self.retry.gone();
+        self.auto_next = 0;
+    }
+
+    /// How often in a row the headset did not take or keep this call.
+    pub fn headset_failures(&self) -> u8 {
+        self.retry.failures()
+    }
+
+    fn named(&self, control: Option<Control>) -> Option<Control> {
+        control.map(|c| Control {
+            headset: self.headset.filter(|_| c.bt.is_some()),
+            ..c
+        })
+    }
+
+    pub fn active_call(&self) -> Option<Id> {
+        self.view.active.map(|c| c.id)
+    }
+
+    /// The one call which a headset can have, also before its answer.
+    pub fn voice_call(&self) -> Option<Id> {
+        self.view.lead
+    }
+
+    /// None while the control file agrees with the roster. Otherwise the
+    /// microphone state which the holding or returning peer still needs.
+    pub fn peer_hold_due(&self) -> Option<bool> {
+        (self.view.peer_hold != self.peer_hold).then_some(self.view.peer_hold)
     }
 
     pub fn session(&self, helper: Helper) -> Option<Session> {
         self.lease(helper).session()
+    }
+
+    /// The helper connects both directions of this active call.
+    pub fn talking(&self, call: Id) -> bool {
+        self.prepared.is_none()
+            && self.voice.running().is_some()
+            && self.view.active.is_some_and(|c| c.id == call)
     }
 
     pub fn uncertain(&self) -> bool {
@@ -281,6 +395,7 @@ impl State {
 
     pub fn local_audio_ready(&self) -> bool {
         !self.retired
+            && self.prepared.is_none()
             && self.pending.is_none()
             && self.mixer.bt == Bluetooth::Local
             && !self.uncertain()
@@ -315,6 +430,7 @@ impl State {
     pub fn quiescent(&self) -> bool {
         !self.view.awake
             && self.mixer == Mixer::default()
+            && !self.peer_hold
             && !self.tones.on()
             && self.tones.deadline().is_none()
             && !self.cleanup_due
@@ -340,22 +456,52 @@ impl State {
             .deadline()
             .into_iter()
             .chain(self.tones.deadline())
+            .chain(self.peer_hold_due().map(|_| self.peer_hold_retry))
+            .chain(self.voiceless.map(|since| since + self.voice_pause()))
             .min()
     }
 
     /// Pass enabled=false when auto-routing is disabled or no bus is available.
     pub fn should_probe(&self, now: u64, enabled: bool) -> Option<(Session, Id)> {
-        let call = self.view.active?.id;
+        let call = self.view.lead?;
         let session = self.voice.running()?;
         (enabled
             && self.local_audio_ready()
             && self.view.solo
             && !self.view.busy
             && !self.mixer.speaker
-            && self.auto_call != Some(call)
+            && self.retry.allows(call)
+            && (self.view.active.is_some() || !self.retry.tried(call))
             && now >= self.auto_next
             && now >= self.last_time)
             .then_some((session, call))
+    }
+
+    /// Why a connected headset cannot have the voice now. None: it can, or the
+    /// person has chosen otherwise, or a next attempt is due.
+    pub fn headset_refusal(&self) -> Option<&'static str> {
+        let call = self.view.active?.id;
+        let blocked = matches!(self.mixer.bt, Bluetooth::Blocked { .. });
+        if self.mixer.speaker || self.mixer.bt != Bluetooth::Local && !blocked {
+            return None;
+        }
+        let reasons = [
+            (blocked, "the route is blocked"),
+            (self.voice.running().is_none(), "no voice helper runs"),
+            (
+                self.prepared.is_some(),
+                "the voice helper waits for the call",
+            ),
+            (self.uncertain(), "an earlier step is not settled"),
+            (!self.view.solo, "there is another call"),
+            (self.view.busy, "an action of the call is pending"),
+            (
+                self.retry.failures() >= HFP_ATTEMPTS,
+                "every attempt has failed",
+            ),
+        ];
+        let known = self.retry.allows(call) || self.retry.failures() >= HFP_ATTEMPTS;
+        reasons.into_iter().find(|r| r.0 && known).map(|r| r.1)
     }
 
     fn lease(&self, helper: Helper) -> Lease {
@@ -412,6 +558,11 @@ impl State {
             }
             return Ok(self.reply(serial, true));
         }
+        if matches!(request, Request::SetBluetooth { on: true, .. })
+            && !self.properties().bluetooth_requested
+        {
+            self.headset_chosen();
+        }
         match self.route_request(now_ns, request)? {
             Some(accepted) => Ok(self.reply(serial, accepted)),
             None => {
@@ -445,23 +596,24 @@ impl State {
                 if !self.view.solo
                     || self.view.busy
                     || self.voice.running().is_none()
-                    || matches!(next.bt, Bluetooth::Blocked | Bluetooth::Releasing { .. })
+                    || matches!(
+                        next.bt,
+                        Bluetooth::Blocked { .. } | Bluetooth::Releasing { .. }
+                    )
                 {
                     return Ok(Some(false));
                 }
                 if matches!(next.bt, Bluetooth::Requested { .. }) {
                     return Ok(Some(true));
                 }
-                let call = self.view.active.ok_or(Error::WrongState)?.id;
+                let call = self.view.lead.ok_or(Error::WrongState)?;
                 if monotonic_ns <= self.last_token || monotonic_ns > now {
                     return Err(Error::Stale);
                 }
                 let token = monotonic_ns;
                 self.last_token = token;
-                // A manual selection is also an attempt for this call. Do
-                // not reconnect automatically after failure or explicit off.
                 // A stale probe or an in-progress switch never reaches here.
-                self.auto_call = Some(call);
+                self.retry.begin(call);
                 next.speaker = false;
                 next.bt = Bluetooth::Requested {
                     token,
@@ -470,10 +622,14 @@ impl State {
                     active: false,
                 };
             }
-            Request::SetBluetooth { on: false, .. } => next.release(now),
+            Request::SetBluetooth { on: false, .. } => {
+                self.retry.declined(self.voice_call());
+                next.release(now);
+            }
             Request::SetSpeaker(on) => {
                 next.speaker = on;
                 if on {
+                    self.retry.declined(self.voice_call());
                     next.release(now);
                 }
             }
@@ -485,16 +641,27 @@ impl State {
     }
 
     fn write(&mut self, next: Mixer) {
-        self.plan.write = Some(Write { next, serial: None });
+        self.plan.write = Some(Write {
+            next,
+            peer_hold: false,
+            serial: None,
+        });
     }
 
     fn poll(&mut self, now: u64, status: Option<&str>, exited: bool) {
-        match self.mixer.poll(now, status, exited) {
+        let poll = self.mixer.poll(now, status, exited);
+        if self.mixer.properties().bluetooth_active {
+            self.retry.active(now);
+        }
+        match poll {
             Poll::None => (),
             Poll::Clear => {
+                if self.mixer.bt == Bluetooth::Local {
+                    self.auto_next = self.retry.reverted(now).unwrap_or(self.auto_next);
+                }
                 self.write(self.mixer);
                 // A blocked graph is terminal for this helper.
-                if self.mixer.bt == Bluetooth::Blocked {
+                if matches!(self.mixer.bt, Bluetooth::Blocked { .. }) {
                     self.plan.talk = Some(false);
                 }
             }
@@ -503,16 +670,31 @@ impl State {
     }
 
     fn calls(&mut self, now: u64, view: View) {
+        let answered = view
+            .active
+            .map(|c| c.id)
+            .filter(|_| self.view.active.is_none());
+        if let Some(call) = answered.filter(|c| self.view.lead == Some(*c)) {
+            self.retry.answered(call);
+            self.auto_next = 0;
+        }
         self.view = view;
         self.tones.check(view.active, view.switching);
         if !view.awake {
+            self.revived = 0;
+            self.auto_next = 0;
             self.mixer = Mixer::default();
             self.write(self.mixer);
         } else if let Bluetooth::Requested { call, .. } = self.mixer.bt {
-            if !view.solo || view.active.map(|c| c.id) != Some(call) {
+            if view.lead != Some(call) {
+                // Held or another call. The headset may have it back later.
+                self.retry.released();
                 self.mixer.release(now);
                 self.write(self.mixer);
             }
+        }
+        if view.awake && self.plan.write.is_none() && self.peer_hold_due().is_some() {
+            self.write(self.mixer);
         }
         self.plan.ringback = Some(view.ringback);
         self.plan.talk = Some(view.talk);
@@ -573,6 +755,32 @@ impl State {
         }
         match event {
             Event::Calls(calls) => self.calls(now_ns, calls.view(self.voice.running().is_some())?),
+            Event::PrepareReceive { calls, call } => {
+                let [leg] = calls.list else {
+                    return Err(Error::WrongState);
+                };
+                if leg.id != call
+                    || leg.phase != Phase::RingingIn
+                    || leg.bearer != Bearer::Ims
+                    || calls.volte_path != Some(call)
+                    || leg.closing
+                    || !calls.cs_action
+                    || calls.cs_closing
+                    || calls.multi_pending.is_some()
+                    || calls.multi_closing
+                    || calls.multi_draining
+                    || self.mixer.bt != Bluetooth::Local
+                    || self.uncertain()
+                    || self.prepared.is_some_and(|id| id != call)
+                    || (self.voice.running().is_some() && self.prepared != Some(call))
+                {
+                    return Err(Error::WrongState);
+                }
+                let mut view = calls.view(false)?;
+                view.receiving = Some(call);
+                view.talk = true;
+                self.calls(now_ns, view);
+            }
             Event::BluetoothPoll { session, status } => {
                 if Some(session) != self.voice.running() {
                     return Err(Error::Stale);
@@ -599,11 +807,40 @@ impl State {
                 }
                 self.auto_next = now_ns.saturating_add(HFP_RESCAN_NS);
             }
+            Event::Move {
+                session,
+                call,
+                monotonic_ns,
+            } => {
+                if self.voice.running() != Some(session)
+                    || self.voice_call() != Some(call)
+                    || !self.local_audio_ready()
+                {
+                    return Err(Error::Stale);
+                }
+                // Leaving the first headset was a step of the choice.
+                self.headset_chosen();
+                let _ = self.route_request(
+                    now_ns,
+                    Request::SetBluetooth {
+                        on: true,
+                        monotonic_ns,
+                    },
+                )?;
+            }
             Event::Exited { session, status } => {
                 if self.session(session.helper) != Some(session) {
                     return Err(Error::Stale);
                 }
                 self.exited(session, status, now_ns);
+                if session.helper == Helper::Voice {
+                    if now_ns.saturating_sub(self.voice_since) >= VOICE_WORKED_NS {
+                        self.revived = 0;
+                    }
+                    if self.revived == 0 {
+                        self.revive();
+                    }
+                }
             }
             Event::CancelTones(id) => self.cancel_tones(id),
             Event::ToneIdle { ticket } => {
@@ -614,9 +851,20 @@ impl State {
                 self.tones = Tones::default();
             }
             Event::Tick => {
+                let absent = self.voiceless.map(|since| since + self.voice_pause());
+                if absent.is_some_and(|due| due <= now_ns) {
+                    self.revive();
+                }
                 if self.publication.is_none() && self.mixer.deadline().is_some_and(|t| t <= now_ns)
                 {
                     self.poll(now_ns, None, false);
+                }
+                if self.publication.is_none()
+                    && self.plan.write.is_none()
+                    && self.peer_hold_due().is_some()
+                    && self.peer_hold_retry <= now_ns
+                {
+                    self.write(self.mixer);
                 }
                 if let Some((id, signal, serial)) = self.tones.due(now_ns, self.view.active) {
                     self.plan.signal = Some((id, signal, serial, false));
@@ -631,9 +879,50 @@ impl State {
     fn exited(&mut self, session: Session, status: Option<&str>, now: u64) {
         self.set_lease(session.helper, Lease::Free);
         if session.helper == Helper::Voice {
+            self.prepared = None;
             self.poll(now, status, true);
             self.attempted = false;
         }
+    }
+
+    /// Whatever has taken the helper away, the call needs one, and the roster
+    /// which would ask for it stays the same. Also before the other side
+    /// answers: the media of a dialed call waits for it. A new helper brings
+    /// the audio back to the phone if the last one could not.
+    fn needs_voice(&self) -> bool {
+        !self.retired
+            && (self.view.talk || self.view.receiving.is_some())
+            && self.startable()
+            && matches!(self.voice, Lease::Free)
+    }
+
+    fn startable(&self) -> bool {
+        matches!(self.mixer.bt, Bluetooth::Local | Bluetooth::Blocked { .. })
+    }
+
+    fn voice_pause(&self) -> u64 {
+        VOICELESS_NS << u8::from(self.revived > 1)
+    }
+
+    fn revive(&mut self) {
+        if self.needs_voice() {
+            self.revived = self.revived.saturating_add(1);
+            // The same pickup still waits, so it is not a withdrawn one.
+            self.receive_attempt = None;
+            // The next pause begins when this attempt has ended.
+            self.voiceless = None;
+            self.plan.talk = Some(true);
+        }
+    }
+
+    fn watch_voice(&mut self) {
+        let waits = self.pending.is_none() && self.plan.talk.is_none() && self.needs_voice();
+        self.voiceless = waits.then(|| self.voiceless.unwrap_or(self.last_time));
+    }
+
+    /// How often the voice of this call had to start again.
+    pub fn revivals(&self) -> u8 {
+        self.revived
     }
 
     /// Stop accepting work. A result already in flight must still be consumed
@@ -652,8 +941,49 @@ impl State {
     }
 
     fn helper_command(&self, helper: Helper, wanted: bool, ticket: Ticket) -> Option<Command> {
+        let mut wanted = wanted;
+        if helper == Helper::Voice && wanted {
+            if let Some(call) = self.prepared {
+                if self.view.receiving == Some(call) {
+                    return None;
+                }
+                // With the ACK already there the first report of the active
+                // call can name it as the first leg of a group. It is the
+                // same call on the same media path.
+                let matches = self
+                    .view
+                    .active
+                    .is_some_and(|leg| leg.id == call && leg.bearer != Bearer::Cs && !leg.closing);
+                if matches
+                    && self.view.volte
+                    && self.view.solo
+                    && !self.view.busy
+                    && !self.retired
+                    && !self.uncertain()
+                    && self.mixer.bt == Bluetooth::Local
+                {
+                    return self.voice.running().map(Command::ActivateReceive);
+                }
+                // A different leg must never inherit a staged speech engine.
+                wanted = false;
+            } else if let Some(call) = self.view.receiving {
+                if self.receive_attempt != Some(call)
+                    && matches!(self.voice, Lease::Free)
+                    && self.mixer.bt == Bluetooth::Local
+                {
+                    return Some(Command::PrepareReceive {
+                        session: Session {
+                            helper,
+                            start: ticket,
+                        },
+                        call,
+                    });
+                }
+                return None;
+            }
+        }
         match (self.lease(helper), wanted) {
-            (Lease::Free, true) if helper != Helper::Voice || self.mixer.bt == Bluetooth::Local => {
+            (Lease::Free, true) if helper != Helper::Voice || self.startable() => {
                 Some(Command::Start(Session {
                     helper,
                     start: ticket,
@@ -700,7 +1030,7 @@ impl State {
             // Hold the write barrier. Independent termination of helpers
             // remains possible on retirement or a terminal Bluetooth route.
             let shutting_down = self.retired || !self.view.awake;
-            let stop = if shutting_down || self.mixer.bt == Bluetooth::Blocked {
+            let stop = if shutting_down || matches!(self.mixer.bt, Bluetooth::Blocked { .. }) {
                 self.helper_command(Helper::Voice, false, ticket)
             } else {
                 None
@@ -714,11 +1044,12 @@ impl State {
                 return Ok(Update::default());
             };
             command
-        } else if let Some(change) = self.plan.write.take() {
+        } else if let Some(mut change) = self.plan.write.take() {
+            change.peer_hold = self.view.peer_hold;
             write = Some(change);
             serial = change.serial;
             reply = serial.is_some();
-            Command::Control(change.next.control())
+            Command::Control(self.named(change.next.control(change.peer_hold)))
         } else if let Some(on) = self.plan.ringback.take() {
             Command::Ringback(on)
         } else if let Some(command) = self
@@ -735,6 +1066,7 @@ impl State {
         {
             command
         } else {
+            self.watch_voice();
             return Ok(Update::default());
         };
         self.sequence = ticket.sequence;
@@ -801,19 +1133,44 @@ impl State {
         }
         match pending.command {
             Command::Control(_) => {
-                let next = pending.write.ok_or(Error::Protocol)?.next;
+                let Write {
+                    next, peer_hold, ..
+                } = pending.write.ok_or(Error::Protocol)?;
+                self.peer_hold_retry = self.last_time.saturating_add(PEER_HOLD_RETRY_NS);
                 if accepted {
                     self.mixer = next;
+                    self.peer_hold = peer_hold;
                     self.attempted |= matches!(next.bt, Bluetooth::Requested { .. });
                 }
             }
-            Command::Start(session) => {
+            Command::Start(session) | Command::PrepareReceive { session, .. } => {
                 let lease = match outcome {
                     Outcome::Confirmed => Lease::Running(session),
                     Outcome::Rejected => Lease::Free,
                     Outcome::Unknown => Lease::Uncertain(session),
                 };
                 self.set_lease(session.helper, lease);
+                if accepted && session.helper == Helper::Voice {
+                    self.voice_since = self.last_time;
+                }
+                if let Command::PrepareReceive { call, .. } = pending.command {
+                    self.receive_attempt = Some(call);
+                    if accepted {
+                        self.prepared = Some(call);
+                    }
+                }
+            }
+            Command::ActivateReceive(session) => {
+                if self.voice.running() != Some(session) || self.prepared.is_none() {
+                    return Err(Error::Stale);
+                }
+                if accepted {
+                    self.prepared = None;
+                } else {
+                    // Retire via the normal bounded stop. Never retry an
+                    // activation write with an unknown outcome.
+                    self.plan.talk = Some(false);
+                }
             }
             Command::Stop { session, .. } => {
                 if accepted {

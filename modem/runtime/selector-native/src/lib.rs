@@ -27,8 +27,8 @@ use std::io::Write;
 
 pub type Result<T> = std::result::Result<T, &'static str>;
 
-const LOCK: &str = "a22x-selector.lock";
-const SELECTED: &str = "a22x-selected";
+pub const LOCK: &str = "a22x-selector.lock";
+pub const SELECTED: &str = "a22x-selected";
 const BOOT: &str = "run/a22x";
 const PACKAGE: &str = "usr/lib/a22x";
 const RECEIPT: &str = "selection.json";

@@ -326,7 +326,18 @@ pub struct Client {
 }
 impl Client {
     pub fn spawn(owner: Binding, now_ns: u64, cfg: Config) -> Result<Self, Error> {
-        let state = State::new(owner, now_ns)?;
+        Self::spawn_after(owner, now_ns, cfg, 0)
+    }
+
+    /// Keep the pipe reader's lower bound even if the new worker exits
+    /// without issuing a ticket. Never carry a registration or a socket.
+    pub fn spawn_after(
+        owner: Binding,
+        now_ns: u64,
+        cfg: Config,
+        floor: u64,
+    ) -> Result<Self, Error> {
+        let state = State::after_ticket(owner, now_ns, floor)?;
         validate(&cfg)?;
         let (stdin, commands) = io::pipe().map_err(io_error)?;
         let (stdout, worker_stdout) = io::pipe().map_err(io_error)?;
@@ -360,6 +371,9 @@ impl Client {
             .arg(format!("/proc/self/fd/{marker_fd}"));
         if cfg.wake {
             cmd.arg("--wake");
+        }
+        if floor != 0 {
+            cmd.arg("--after-ticket").arg(floor.to_string());
         }
         // SAFETY: after fork, only scalar raw syscalls, fcntl and errno are
         // used. All three live FDs are held by this scope until exec completes.
@@ -417,6 +431,10 @@ impl Client {
 
     pub fn owner(&self) -> Binding {
         self.state.owner()
+    }
+    /// Highest registration ticket seen for this exact binding.
+    pub fn last_ticket(&self) -> u64 {
+        self.state.last_ticket()
     }
     pub fn phase(&self) -> Phase {
         self.phase

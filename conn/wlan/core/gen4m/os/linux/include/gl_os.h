@@ -716,6 +716,8 @@ struct GLUE_INFO {
 
 	wait_queue_head_t waitq;
 	struct task_struct *main_thread;
+	/* it left a request untouched for 30 s and has not run since */
+	u_int8_t fgMainThreadSilent;
 
 #if CFG_SUPPORT_MULTITHREAD
 	wait_queue_head_t waitq_hif;

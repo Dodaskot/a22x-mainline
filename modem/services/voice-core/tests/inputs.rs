@@ -27,8 +27,16 @@ fn validate_types_and_duplicates_before_unpacking() {
     ] {
         assert_eq!(normalize(raw), Err(Error::InvalidArgs));
     }
-    assert!(emergency("112"));
-    assert!(!emergency("+112"));
+    for number in ["112", "110", "911"] {
+        assert!(emergency(number, true) && emergency(number, false));
+    }
+    // Ordinary numbers of an operator, such as an enquiry service.
+    for number in ["118", "119", "999", "000", "08"] {
+        assert!(!emergency(number, true) && emergency(number, false));
+    }
+    for number in ["+112", "1120", "11", "", "11833"] {
+        assert!(!emergency(number, true) && !emergency(number, false));
+    }
 }
 
 #[test]

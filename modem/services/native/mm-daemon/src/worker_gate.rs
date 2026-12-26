@@ -8,13 +8,17 @@ pub(super) struct Evidence {
     epoch: Option<u64>,
     registration: Option<u64>,
     uncertain: bool,
+    /// The recorded worker has ended and nothing of it is open any more.
+    ended: bool,
     state: ims_adapter::Readiness,
 }
 
 impl Evidence {
     pub(super) fn read(ims: &ims_adapter::Controller, owner: Binding) -> Self {
+        let worker = ims.binding(owner.slot);
         Self {
-            worker: ims.binding(owner.slot),
+            worker,
+            ended: worker.is_some_and(|b| ims.ended(b)),
             epoch: ims.worker_epoch(owner),
             registration: ims.registration_epoch(owner),
             uncertain: ims.uncertain(owner.slot).is_some(),
@@ -27,7 +31,12 @@ impl Evidence {
             return Err(Error::InProgress);
         }
         let unavailable = self.state == ims_adapter::Readiness::default();
-        match (self.worker, self.epoch) {
+        // The slot remembers its last worker until the next one starts. After
+        // a change of the card that is the client of the old card. Once it has
+        // ended it says nothing about this one: the line has no IMS, and a
+        // call takes the circuit path as before the first client.
+        let worker = self.worker.filter(|b| *b == owner || !self.ended);
+        match (worker, self.epoch) {
             (None, None) if self.registration.is_none() && unavailable => {
                 voice.registration(owner, cs, false, false)
             }
@@ -109,6 +118,7 @@ mod tests {
             epoch: Some(7),
             registration: Some(11),
             uncertain: false,
+            ended: false,
             state: ims_adapter::Readiness {
                 worker: true,
                 registered: true,
@@ -117,6 +127,31 @@ mod tests {
             },
         }
     }
+    /// A client that leaves, also to replace a doubted registration, never
+    /// stands in the way of a circuit call. 112 always is one.
+    #[test]
+    fn a_line_dials_over_the_circuit_path_while_its_client_withdraws() {
+        for slot in Slot::ALL {
+            let owner = lines().0.line(slot).owner;
+            let leaving = Evidence {
+                state: ims_adapter::Readiness::default(),
+                ..live(owner)
+            };
+            assert!(!leaving.voice_available());
+            for number in ["112", "110", "+12025550123"] {
+                let (mut b, mut v) = lines();
+                leaving.apply(&mut v, owner, true).unwrap();
+                let id = v
+                    .prepare(&mut b, owner, 1, 1, Request::Create(number))
+                    .unwrap()
+                    .created
+                    .unwrap();
+                let u = v.prepare(&mut b, owner, 2, 1, Request::Start(id)).unwrap();
+                assert!(matches!(u.intent, Some(Intent::Cs(_))));
+            }
+        }
+    }
+
     #[test]
     fn exact_owner_and_ready_notice_precede_registration() {
         for slot in Slot::ALL {
@@ -175,6 +210,56 @@ mod tests {
             assert_eq!(evidence.apply(&mut v, owner, true), Err(Error::Stale));
         }
     }
+    /// 23.12., 7154 s to 7463 s: a registered line loses its card, another
+    /// card comes, its IMS is not there yet, and the user dials.
+    #[test]
+    fn a_new_card_dials_over_the_circuit_path_until_its_own_client_is_there() {
+        for slot in Slot::ALL {
+            for number in ["00000001", "112"] {
+                let (mut b, mut v) = lines();
+                let old = b.line(slot).owner;
+                event(&mut b, &mut v, old, NoticeKind::Publish(EventKind::Ready));
+                event(
+                    &mut b,
+                    &mut v,
+                    old,
+                    NoticeKind::Publish(EventKind::Registered),
+                );
+                live(old).apply(&mut v, old, true).unwrap();
+                assert!(v.interrupt(old).is_none());
+                let new = Binding {
+                    generation: 2,
+                    ..old
+                };
+                b.update_line(Line {
+                    owner: new,
+                    state: LineState::Home,
+                })
+                .unwrap();
+                b.drain().for_each(drop);
+                v.seed(new, 0).unwrap();
+                let mut e = Evidence {
+                    worker: Some(old),
+                    ..Evidence::default()
+                };
+                // The old client still withdraws: no route is known.
+                assert_eq!(e.apply(&mut v, new, true), Err(Error::Stale));
+                e.ended = true;
+                // Nothing of it may be doubtful either.
+                e.uncertain = true;
+                assert_eq!(e.apply(&mut v, new, true), Err(Error::InProgress));
+                e.uncertain = false;
+                e.apply(&mut v, new, true).unwrap();
+                let id = v
+                    .prepare(&mut b, new, 1, 1, Request::Create(number))
+                    .unwrap()
+                    .created
+                    .unwrap();
+                let u = v.prepare(&mut b, new, 2, 1, Request::Start(id)).unwrap();
+                assert!(matches!(u.intent, Some(Intent::Cs(_))));
+            }
+        }
+    }
     #[test]
     fn private_and_public_registration_must_intersect() {
         for slot in Slot::ALL {
@@ -225,6 +310,21 @@ mod tests {
                     published && registered && !withdrawn
                 );
             }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "service"))]
+mod trial_tests {
+    use a22x_ims_access::InviteTerms;
+
+    /// The words are the ones the trial file has. Only a build for trials
+    /// understands them.
+    #[test]
+    fn an_ordinary_build_knows_no_trial_words() {
+        for words in ["no-timer", "precondition 199", "no-options"] {
+            let known = InviteTerms::parse(words) != InviteTerms::default();
+            assert_eq!(known, cfg!(feature = "trials"), "{words}");
         }
     }
 }

@@ -118,12 +118,28 @@ impl Flight {
     }
 }
 
+/// Only an independently confirmed activation, followed by an observed
+/// ready link, can be retired. A replay of READY cannot recreate that chain.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Session {
+    #[default]
+    Spent,
+    Activated,
+    Ready,
+    Retired,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     issued: Option<Sample>,
     flight: Option<Flight>,
     tag: u64,
     last_define: Option<Generation>,
+    session: Session,
+    losses: u32,
+    /// The module itself has counted the losses before the open session of
+    /// this card. Its next loss is then proof enough of the end.
+    counted: Option<(Generation, u32)>,
     // Retained only after the actual Define verdict and MM journal finish.
     defined: Option<(Binding, Sample, u32)>,
 }
@@ -137,6 +153,16 @@ impl State {
     }
 
     pub(super) fn observe(&mut self, now: u64, sample: Option<Sample>) {
+        if matches!(self.session, Session::Activated | Session::Ready) {
+            let ready = sample.is_some_and(|s| {
+                Some(s.generation) == self.last_define && s.eligible() && s.link == Link::Ready
+            });
+            if ready {
+                self.session = Session::Ready;
+            } else if self.session == Session::Ready {
+                self.session = Session::Spent;
+            }
+        }
         if let Some(active) = self.flight.as_mut() {
             if !active.current(now, sample) {
                 active.result = Some(Outcome::Unknown);
@@ -166,6 +192,9 @@ impl State {
             }
             self.defined = (intent.action == Action::Define && outcome == Outcome::Confirmed)
                 .then_some((intent.binding, active.sample, active.cursor));
+            if intent.action == Action::Activate && outcome == Outcome::Confirmed {
+                self.session = Session::Activated;
+            }
             self.flight = None;
         } else {
             // A plain complete() on a non-operational intent cannot supply
@@ -177,6 +206,7 @@ impl State {
     }
 
     pub(super) fn interrupt(&mut self) {
+        self.session = Session::Spent;
         self.issued = None;
         self.defined = None;
         if let Some(active) = self.flight.as_mut() {
@@ -190,6 +220,145 @@ impl State {
 }
 
 impl Interface {
+    /// The module names the session which is ready now, and how many of this
+    /// card it has seen closed before. That identifies it also for an owner
+    /// which did not open it itself: the service has started again meanwhile.
+    /// Without this the end of such a session was no known end, and SIM2 got
+    /// no other one until the phone was started anew (23.12., r7.8).
+    pub fn count_pdn(
+        &mut self,
+        owner: Binding,
+        now: u64,
+        sample: Sample,
+        losses: u32,
+    ) -> Result<(), Error> {
+        self.check(owner, now)?;
+        if self.pending.is_some() || self.pdn.unresolved() {
+            return Err(Error::InProgress);
+        }
+        if !sample.eligible()
+            || sample.link != Link::Ready
+            || losses >= u32::MAX - 1
+            || self
+                .pdn
+                .last_define
+                .is_some_and(|old| old > sample.generation)
+        {
+            return Err(Error::Stale);
+        }
+        self.pdn.last_define = Some(sample.generation);
+        self.pdn.session = Session::Ready;
+        self.pdn.losses = losses;
+        self.pdn.counted = Some((sample.generation, losses));
+        Ok(())
+    }
+
+    /// The MM owner supplies a coherent terminal CID6 event after stopping the
+    /// previous client. This spends the old READY once. It grants no receipt,
+    /// changes no deadline and never clears an outstanding reservation.
+    pub fn retire_pdn(
+        &mut self,
+        owner: Binding,
+        now: u64,
+        sample: Sample,
+        closed: u32,
+    ) -> Result<(), Error> {
+        self.check(owner, now)?;
+        if self.pending.is_some()
+            || self.pdn.unresolved()
+            || !(self.pdn.session == Session::Ready
+                || self.pdn.session == Session::Spent
+                    && self.pdn.counted == Some((sample.generation, self.pdn.losses)))
+            || self.pdn.last_define != Some(sample.generation)
+            || !sample.eligible()
+            || sample.link != Link::Missing
+            || closed == u32::MAX
+            || self.pdn.losses.checked_add(1) != Some(closed)
+        {
+            return Err(Error::Stale);
+        }
+        self.now = now;
+        // The pause between two set-ups is for one and the same session.
+        self.configured = None;
+        self.pdn.counted = None;
+        self.pdn.session = Session::Retired;
+        self.pdn.losses = closed;
+        Ok(())
+    }
+
+    /// The module has a closed session of this card, and this owner knows of
+    /// none: the service was started anew, or began this line again, after
+    /// the end. `configs == losses` in that record says that nothing is open.
+    /// The next one follows as after any other end. Without this there was
+    /// none until the phone was started again.
+    pub fn adopt_closed(
+        &mut self,
+        owner: Binding,
+        now: u64,
+        sample: Sample,
+        closed: u32,
+    ) -> Result<(), Error> {
+        self.check(owner, now)?;
+        if self.pending.is_some()
+            || self.pdn.unresolved()
+            || self.pdn.last_define.is_some()
+            || self.pdn.session != Session::Spent
+            || !sample.eligible()
+            || sample.link != Link::Missing
+            || matches!(closed, 0 | u32::MAX)
+        {
+            return Err(Error::Stale);
+        }
+        self.now = now;
+        self.pdn.last_define = Some(sample.generation);
+        self.pdn.session = Session::Retired;
+        self.pdn.losses = closed;
+        Ok(())
+    }
+
+    /// The owner itself had the session closed for a new one. Its first
+    /// request needs no pause, further ones have the usual ones again.
+    pub fn follow_at_once(&mut self) {
+        if let Some(p) = self.previous.as_mut() {
+            p.delay = 0;
+        }
+    }
+
+    /// The network had accepted the session which has just ended. The pauses
+    /// after a refusal begin anew, and the next request may follow `pause`
+    /// after the last one.
+    pub fn begin_anew(&mut self, pause: u64) {
+        if self.pdn.session == Session::Retired {
+            let last = self.previous.take();
+            self.resume = last.map(|p| p.at.saturating_add(pause)).or(self.resume);
+        }
+    }
+
+    /// `retire_pdn` for a session which was activated and never had an address.
+    /// It carried nothing, so there is no READY to spend. The first of them
+    /// may be followed at once; the pauses between further ones stay.
+    pub fn retire_dead_pdn(
+        &mut self,
+        owner: Binding,
+        now: u64,
+        sample: Sample,
+        closed: u32,
+    ) -> Result<(), Error> {
+        if self.pdn.session != Session::Activated {
+            return Err(Error::Stale);
+        }
+        self.pdn.session = Session::Ready;
+        let retired = self.retire_pdn(owner, now, sample, closed);
+        if retired.is_err() {
+            self.pdn.session = Session::Activated;
+            return retired;
+        }
+        if let Some(p) = self.previous.as_mut().filter(|p| p.tries <= 1) {
+            p.delay = 0;
+        }
+        Ok(())
+    }
+
     /// Call once after issue, using the current, independently admitted MM
     /// marker. No callback is entered if the fresh observation disagrees.
     /// After entering submit, any error is ambiguous. Retain the reservation
@@ -234,9 +403,13 @@ impl Interface {
         }
         let command = match intent.action {
             Action::Define => {
-                if self.pdn.last_define.is_some_and(|old| g <= old) {
-                    return Err(Error::Stale);
+                match self.pdn.last_define {
+                    Some(old) if g == old && self.pdn.session == Session::Retired => (),
+                    Some(old) if g <= old => return Err(Error::Stale),
+                    _ => self.pdn.losses = 0,
                 }
+                self.pdn.session = Session::Spent;
+                self.pdn.counted = None;
                 self.pdn.last_define = Some(g);
                 Command::Ims2Define
             }

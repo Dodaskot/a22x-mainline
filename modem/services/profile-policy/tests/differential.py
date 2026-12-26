@@ -232,18 +232,34 @@ def reads():
         yield read_case(base, base, fault=(i, key))
 
 
+def checked_keys(mbpi, android, index, legacy):
+    """Keep the original parser result and verify the exact intentional delta."""
+    expected = set(index)
+    malformed = set()
+    for raw, tag in ((mbpi, "network-id"), (android, "apn")):
+        for node in ET.fromstring(raw).iter(tag):
+            country, network = node.get("mcc", ""), node.get("mnc", "")
+            if re.fullmatch("[0-9]{3}", country) and re.fullmatch("[0-9]{2,3}", network):
+                expected.add(country + network)
+            elif re.fullmatch("[0-9]{5,6}", country + network):
+                malformed.add(country + network)
+    assert legacy == expected | malformed
+    return expected
+
+
 def catalogues():
     xml = ['<empty/>', '', '<bad>', '<a><!-- <!EntitY fake> --></a>', '<a/><a/>']
     for name in ['network-id', 'apn']:
         for mcc, mnc in [('001', '001'), ('001', '02'), ('01', '01'), ('001', '0123'),
-                         ('', '00103'), ('001', '0&#52;'), ('001', '０５')]:
+                         ('', '00103'), ('001', '0&#52;'), ('001', '０５'),
+                         ('00', '101'), ('0010', '01'), ('00106', ''), ('01', '0001')]:
             xml.append(f'<a><{name} mcc="{mcc}" mnc="{mnc}"/></a>')
         xml.append(f'<{name} xmlns="urn:fixture" mcc="001" mnc="01"/>')
     for mbpi, android, keys in product(xml, xml, [None, [], ["00101", "00106"]]):
         index = None if keys is None else dict.fromkeys(keys)
         try:
             entries = ref.networks(mbpi.encode(), android.encode(), "", lambda _: index)
-            result = ",".join(sorted(entries))
+            result = ",".join(sorted(checked_keys(mbpi, android, index, entries)))
         except (ValueError, ET.ParseError):
             result = "-"
         yield ["N", mbpi, android, "-" if keys is None else ",".join(keys)], result

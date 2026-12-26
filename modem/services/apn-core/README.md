@@ -60,3 +60,16 @@ The probe reports process CPU time and peak resident memory, which include
 the test harness and QEMU when applicable. Build only the library with
 `cargo build --offline --locked --release --lib -j1`. The package include
 list excludes the transcript generator, fixtures and comparator.
+
+## Common Internet directory
+
+`CommonInternet` is a separate opt-in policy for an unresolved home network.
+The caller supplies sealed public catalogues with the known MBPI external
+DTD declaration removed. Each GSM group contributes its anonymous Internet
+names to the intersection for each exact MCC and MNC. An empty group
+blocks selection. A unique name must also pass the anonymous dual-stack
+default and SUPL filter on every matching Android-format row. These views
+may be generated from the same package. Duplicate rows confer no priority.
+Plan names are descriptive and no plan is inferred from a subscriber.
+The key is the confirmed home code with the original MNC length.
+The original `apn_auto` and `Indexed::Blocked` behavior is unchanged.

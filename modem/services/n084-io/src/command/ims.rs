@@ -3,7 +3,7 @@
 //! caller owns line/worker admission and selects the local media profile.
 //! Frame owns the opcode, message type, slot prefix and structural checks.
 use super::{Command, Error, Frame, Slot, CAPACITY, INVALID};
-use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 const MAX_BODY: usize = (CAPACITY - b"raw1 160103".len()) / 2;
 const RTP: u16 = 1234;
@@ -28,12 +28,26 @@ fn call_list(body: &[u8]) -> bool {
     (1..=32).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit)
 }
 
+/// IP version, 1 or 2, and a field of 16 bytes, zero behind an IPv4 address.
 fn unicast(data: &[u8]) -> bool {
-    let Ok(bytes) = <[u8; 16]>::try_from(data) else {
+    let Some((&[version], bytes)) = data.split_first_chunk() else {
         return false;
     };
+    let Ok(bytes) = <[u8; 16]>::try_from(bytes) else {
+        return false;
+    };
+    if version == 1 {
+        let [a, b, c, d, rest @ ..] = bytes;
+        let addr = Ipv4Addr::new(a, b, c, d);
+        return rest == [0; 12]
+            && a != 0
+            && !addr.is_loopback()
+            && !addr.is_multicast()
+            && !addr.is_broadcast();
+    }
     let addr = Ipv6Addr::from(bytes);
-    !addr.is_unspecified()
+    version == 2
+        && !addr.is_unspecified()
         && !addr.is_loopback()
         && !addr.is_multicast()
         && addr.to_ipv4_mapped().is_none()
@@ -45,19 +59,19 @@ fn channel(body: &[u8; 47], sid: u8) -> bool {
     }
     let word = |i: usize| u16::from_le_bytes([body[i], body[i + 1]]);
     let local = word(2) == RTP + 1 && word(6) == RTP;
-    let v6 = body[10] == 2 && body[27] == 2;
+    let version = matches!(body[10], 1 | 2) && body[27] == body[10];
     if body[1] != 3 {
         // Reset and deletion are fixed-width, address-free profile records.
         // Never reinterpret a relabelled endpoint as a profile record.
-        return !(local && v6);
+        return !(local && version);
     }
     let remote = word(8);
     local
-        && v6
+        && version
         && (1..=65534).contains(&remote)
         && remote + 1 == word(4)
-        && unicast(&body[11..27])
-        && unicast(&body[28..44])
+        && unicast(&body[10..27])
+        && unicast(&body[27..44])
     // Byte 44 and the little-endian carrier code are owned by the profile.
 }
 
@@ -79,7 +93,7 @@ impl Frame {
             ImsDtmf(b) if b.first() == Some(&sid) => (b"160403", b),
             ImsRtcp(b) if b.len() >= 8 && b[0] == sid => (b"160503", b),
             // No session substitution in CallInfo. Position of the single
-            // IPv6 address is set by the selected template's <local> field.
+            // address is set by the selected template's <local> field.
             ImsCallInfo(b) if b.len() >= 16 => (b"160603", b),
             ImsRegistration(b) if matches!(b, [0, 0, 0, 0, 6, 0x20 | 2] | [1, 3, 0, 0, 6, 0]) => {
                 (b"160803", b)

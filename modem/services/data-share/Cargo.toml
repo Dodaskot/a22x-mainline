@@ -1,0 +1,18 @@
+[package]
+name = "a22x-data-share"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "GPL-2.0-or-later"
+description = "When mobile data may leave the chosen SIM for the other one, and its way back, without any I/O"
+
+[dependencies]
+a22x-telephony = { path = "../native", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

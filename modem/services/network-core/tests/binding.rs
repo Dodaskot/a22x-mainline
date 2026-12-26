@@ -487,6 +487,17 @@ fn home_only_version_pinning_and_mm_evidence_gates() {
             ..base
         },
         Evidence {
+            sim_slots: &["/", "/org/freedesktop/ModemManager1/SIM/0"],
+            ..base
+        },
+        Evidence {
+            sim_slots: &[
+                "/org/freedesktop/ModemManager1/SIM/0",
+                "/org/freedesktop/ModemManager1/SIM/1",
+            ],
+            ..base
+        },
+        Evidence {
             bearers: &[],
             ..base
         },
@@ -533,6 +544,14 @@ fn two_matching_walks_and_final_local_observation_required() {
     let mut r = Recovery::default();
     let f = active();
     let ev = f.evidence(Mode::Watch, 10);
+    // Both holders listed, the second one empty, is the same evidence.
+    let both = Evidence {
+        sim_slots: &["/org/freedesktop/ModemManager1/SIM/0", "/"],
+        ..ev
+    };
+    assert!(Recovery::default()
+        .prepare(ONE, 1, 0, Mode::Watch, both)
+        .is_ok());
     let op = r.prepare(ONE, 1, 0, Mode::Watch, ev).unwrap();
     f.read(|first| {
         Fixture { version: 9, ..f }.read(|second| {

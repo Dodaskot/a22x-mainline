@@ -63,6 +63,7 @@ dependencies = [
  "a22x-ims-group-driver",
  "a22x-ims-mo-driver",
  "a22x-ims-mt-driver",
+ "a22x-ims-sms",
 ]
 
 [[package]]
@@ -70,6 +71,7 @@ name = "a22x-ims-group-driver"
 version = "0.1.0"
 dependencies = [
  "a22x-ims-adapters",
+ "a22x-ims-mo-driver",
 ]
 
 [[package]]
@@ -132,6 +134,13 @@ name = "a22x-ims-service"
 version = "0.1.0"
 dependencies = [
  "a22x-ims-dispatch",
+]
+
+[[package]]
+name = "a22x-ims-sms"
+version = "0.1.0"
+dependencies = [
+ "a22x-ims-core",
 ]
 
 [[package]]

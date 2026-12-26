@@ -636,5 +636,17 @@ fn receipt_rejects_case_aliases_and_cross_source_fields() {
             role.encode(b"#!", &"a".repeat(64), &"c".repeat(40))
                 .is_err()
         );
+        // The launcher and the packer of BOOT refuse the same sizes.
+        let mut long = good;
+        long.resize(6 << 20, 0);
+        assert!(
+            role.encode(&long, &"a".repeat(64), &"c".repeat(40))
+                .is_ok()
+        );
+        long.push(0);
+        assert!(
+            role.encode(&long, &"a".repeat(64), &"c".repeat(40))
+                .is_err()
+        );
     }
 }

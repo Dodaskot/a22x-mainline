@@ -40,7 +40,7 @@ fn key(operation: Operation) -> Key {
 }
 
 impl Record {
-    fn slot(&self) -> Slot {
+    pub(crate) fn slot(&self) -> Slot {
         match self {
             Self::Notice(e) => e.notice.binding.slot,
             Self::Rejected(stamp, _) => stamp.binding.slot,
@@ -133,6 +133,24 @@ enum State {
 struct Pending {
     action: Action,
     state: State,
+    /// The first turn which found it queued.
+    seen: Option<u64>,
+}
+
+/// A control step has no deadline of its own here, but its driver gives the
+/// owner five seconds (SEND_TIMEOUT_NS) to answer. One still in this queue
+/// after this long is refused, so that the driver hears a known "not sent"
+/// in time instead of taking the silence for an unknown write.
+pub(crate) const CONTROL_HOLD_NS: u64 = 3_000_000_000;
+/// A transmission still in this queue this close to its own deadline is
+/// refused, before the dispatcher's timer makes its absence a doubt.
+pub(crate) const SEND_MARGIN_NS: u64 = 1_000_000_000;
+
+/// One action refused by `expire`, for the journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Expired {
+    pub(crate) control: bool,
+    pub(crate) waited_ns: u64,
 }
 
 impl Pending {
@@ -233,6 +251,8 @@ pub(crate) struct Queue {
     turn: u64,
     now_ns: u64,
     fault: bool,
+    /// See `take_checked`.
+    occupied: [bool; 2],
 }
 
 impl Queue {
@@ -250,6 +270,19 @@ impl Queue {
                 .iter()
                 .any(|entry| matches!(entry.state, State::Unknown))
     }
+    /// The doubt of one line alone.
+    pub(crate) fn doubtful(&self, slot: Slot) -> bool {
+        !self.fault && self.frozen(slot)
+    }
+
+    /// The worker of this line has ended. None of its actions can be answered
+    /// or repeated any more.
+    pub(crate) fn release(&mut self, slot: Slot) {
+        self.entries.retain(|e| e.slot() != slot);
+        self.doubts[slot as usize] = false;
+        self.pipe_unknown[slot as usize] = false;
+    }
+
     pub(crate) fn idle(&self) -> bool {
         !self.fault
             && self.entries.is_empty()
@@ -324,6 +357,7 @@ impl Queue {
         self.entries.push_back(Pending {
             action: a,
             state: State::Reserved,
+            seen: None,
         });
         Ok(())
     }
@@ -353,6 +387,11 @@ impl Queue {
                 self.reject(action.stamp, Error::Protocol);
             }
         }
+    }
+
+    /// The lines which can take no packet in this turn.
+    pub(crate) fn occupy(&mut self, lines: [bool; 2]) {
+        self.occupied = lines;
     }
 
     /// The caller increments turn once per scheduler iteration, independently
@@ -402,17 +441,31 @@ impl Queue {
             return Ok(None);
         }
         self.turn = turn;
-        let Some(at) = self
-            .entries
-            .iter()
-            .position(|e| matches!(e.state, State::Queued(..)))
-        else {
+        // A packet waits here while its line still hands over a request of its
+        // registration, and what is behind it on this line waits with it.
+        // Its deadline stays. Refused for that, an INVITE was the end of a
+        // call and of the registration.
+        let mut waits = [false; 2];
+        let Some(at) = self.entries.iter().position(|e| {
+            let State::Queued(kind, _) = &e.state else {
+                return false;
+            };
+            let i = e.slot() as usize;
+            let in_time = e.action.deadline_ns.is_none_or(|n| now_ns < n);
+            waits[i] |= self.occupied[i] && in_time && *kind == Kind::Send;
+            !waits[i]
+        }) else {
             return Ok(None);
         };
         let a = self.entries[at].action;
-        let gate = if self.frozen(a.stamp.binding.slot) {
-            Err(Error::InProgress)
-        } else if a.deadline_ns.is_some_and(|n| now_ns >= n) {
+        if self.frozen(a.stamp.binding.slot) {
+            // The line itself is on its way out. That is no error of the
+            // turn, which may be the one of the other line.
+            self.entries.remove(at);
+            self.reject(a.stamp, Error::InProgress);
+            return Ok(None);
+        }
+        let gate = if a.deadline_ns.is_some_and(|n| now_ns >= n) {
             Err(Error::Timeout)
         } else {
             check(a.stamp)
@@ -438,6 +491,45 @@ impl Queue {
 }
 
 impl Queue {
+    /// Refuse what no turn could hand over in time. Such an action never
+    /// left this queue, so its refusal is a known "not sent". Run at the
+    /// start of every scheduler turn, also when the rest of the turn ends
+    /// early: a held turn (or a phone that slept) must not turn the
+    /// dispatcher's deadline into an unknown write and end the service.
+    pub(crate) fn expire(&mut self, now_ns: u64) -> Vec<Expired> {
+        let mut expired = Vec::new();
+        let mut at = 0;
+        while at < self.entries.len() {
+            let entry = &mut self.entries[at];
+            let State::Queued(kind, _) = &entry.state else {
+                at += 1;
+                continue;
+            };
+            let seen = *entry.seen.get_or_insert(now_ns);
+            let control = matches!(kind, Kind::Control(_));
+            let late = if control {
+                now_ns.saturating_sub(seen) >= CONTROL_HOLD_NS
+            } else {
+                entry
+                    .action
+                    .deadline_ns
+                    .is_some_and(|d| now_ns.saturating_add(SEND_MARGIN_NS) >= d)
+            };
+            if !late {
+                at += 1;
+                continue;
+            }
+            let stamp = entry.action.stamp;
+            self.entries.remove(at);
+            self.record(Record::Rejected(stamp, Error::Timeout));
+            expired.push(Expired {
+                control,
+                waited_ns: now_ns.saturating_sub(seen),
+            });
+        }
+        expired
+    }
+
     /// Mark loss of an authoritative disposition without replaying an
     /// operation. An empty Runtime snapshot is not independent proof.
     pub(crate) fn unknown(&mut self, action: Action) -> Result<()> {
@@ -669,6 +761,9 @@ mod tests {
             (
                 Operation::Cp { key, step },
                 Output::Cp(cp::Intent {
+                    outgoing_start: None,
+                    closes: false,
+                    sound: None,
                     binding,
                     command: cp::Command::Status,
                     token: cp::Token { serial, step },
@@ -914,10 +1009,13 @@ mod tests {
             assert!(q.uncertain());
             assert!(matches!(q.pop(), Some(Record::Complete(_))));
             assert!(q.holds(binding(one)));
+            // Refused, on record, and no error for the turn of the other line.
+            assert!(matches!(q.take_checked(2, 100, |_| panic!()), Ok(None)));
             assert!(matches!(
-                q.take_checked(2, 100, |_| panic!()),
-                Err(Error::InProgress)
+                q.pop(),
+                Some(Record::Rejected(_, Error::InProgress))
             ));
+            assert!(q.uncertain() && q.holds(binding(one)));
             assert_eq!(issued(&mut q, 3), b);
             assert_eq!(
                 q.reserve(request(one, 5, 13, None).0),
@@ -1206,10 +1304,7 @@ mod tests {
                 Err(Error::InProgress)
             );
             assert!(o.journal.cancel_unissued(a.serial, marker).is_err());
-            assert!(matches!(
-                q.take_checked(1, 100, |_| panic!()),
-                Err(Error::InProgress)
-            ));
+            assert!(matches!(q.take_checked(1, 100, |_| panic!()), Ok(None)));
             assert!(
                 matches!(q.pop(), Some(Record::Rejected(s, Error::InProgress)) if s == queued.0.stamp)
             );

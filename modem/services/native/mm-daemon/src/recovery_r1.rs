@@ -326,7 +326,7 @@ impl Controller {
         attempt: Attempt,
     ) -> Result<()> {
         let Some(claim) = self.r1.claim.take().filter(|c| c.attempt == attempt) else {
-            work.io()?.unknown();
+            work.io()?.data_unknown();
             return Err(Error::Aborted);
         };
         work.io()?.settle_home(claim)?;
@@ -554,6 +554,16 @@ impl Controller {
     }
 }
 
+/// Both cards by their own records, or SIM1 with a slot next to it that is
+/// known to have no usable card.
+fn cards_known(ctx: &Context<'_>, pair: bool) -> bool {
+    if pair {
+        ctx.source.mode_witnesses(ctx.lines).is_some()
+    } else {
+        ctx.source.only_witness(Slot::One, ctx.lines).is_some()
+    }
+}
+
 impl Data {
     pub(in crate::data) fn own_release_callback(
         &mut self,
@@ -622,17 +632,17 @@ impl Data {
                     && r.status == a22x_telephony::subscription::LineState::Home
             })
             || self.bindings != views.map(|v| v.map(|v| v.owner))
-            || views[1].is_none_or(|v| v.config.connected())
+            || views[1].is_some_and(|v| v.config.connected())
             || views
                 != Slot::ALL
                     .map(|s| self.view(ctx.core.line(s).owner, ctx.lines[s as usize]?.state()))
-            || ctx.source.mode_witnesses(ctx.lines).is_none()
+            || !cards_known(ctx, views[1].is_some())
         {
             return Err(Error::Stale);
         }
         let io = work.io()?;
-        for b in self.bindings {
-            io.confirm_line(b.ok_or(Error::Stale)?)?;
+        for b in self.bindings.into_iter().flatten() {
+            io.confirm_line(b)?;
         }
         match self.recovery.r1.claim {
             Some(claim) => io.journal_home(claim)?,

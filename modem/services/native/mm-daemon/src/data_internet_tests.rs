@@ -97,6 +97,29 @@ fn choice_missing_is_distinct_from_invalid_and_cannot_replace_an_explicit_choice
 }
 
 #[test]
+fn the_first_link_change_needs_a_current_pdn_cut_inside_the_original_budget() {
+    use super::{can_begin_link_change, SAMPLE};
+    for slot in Slot::ALL {
+        let (_, first) = setup(slot);
+        let mut fresh = files::Snapshot {
+            now_ns: first.now_ns + 17_000_000,
+            ..first
+        };
+        let now = fresh.now_ns;
+        let until = now + SAMPLE + 2;
+        assert!(can_begin_link_change(slot, first, fresh, now, until));
+        for (t, limit) in [(now - 1, until), (now + SAMPLE + 1, until), (now, now)] {
+            assert!(!can_begin_link_change(slot, first, fresh, t, limit));
+        }
+        fresh.status.pdn = Some(0);
+        assert!(!can_begin_link_change(slot, first, fresh, now, until));
+        fresh.status.pdn = first.status.pdn;
+        fresh.status.stamps_ms[4] = Some(101);
+        assert!(!can_begin_link_change(slot, first, fresh, now, until));
+    }
+}
+
+#[test]
 fn reused_alias_is_insufficient_after_a_context_or_policy_change() {
     for slot in Slot::ALL {
         let (setup, first) = setup(slot);
@@ -128,9 +151,28 @@ fn reused_alias_is_insufficient_after_a_context_or_policy_change() {
                 }
             }
             assert!(!current_setup(&setup, first, last), "{slot:?} {change}");
+            let reason = match change {
+                0 => "pdn-epoch",
+                1 => "pdn",
+                2 => "fault",
+                3..=5 => "lane",
+                6..=7 => "policy",
+                8 => "dns",
+                9..=10 => "selection",
+                11 | 14 => "session",
+                _ => "clock-or-incomplete",
+            };
+            assert_eq!(super::link_change_reason(slot, first, Some(last)), reason);
         }
         let mut changed_primary = fresh;
         changed_primary.status.state = Some(6);
+        assert_eq!(super::link_change_reason(slot, first, None), "no-cut");
+        if slot == Slot::One {
+            assert_eq!(
+                super::link_change_reason(slot, first, Some(changed_primary)),
+                "registration"
+            );
+        }
         assert_eq!(
             current_setup(&setup, first, changed_primary),
             slot == Slot::Two

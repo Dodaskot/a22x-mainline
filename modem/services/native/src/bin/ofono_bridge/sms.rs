@@ -114,6 +114,12 @@ fn state_props(state: &str) -> Props {
     Props::from([("State".into(), value(state.to_owned()))])
 }
 impl Messages {
+    pub(super) fn quiet(&self) -> bool {
+        self.pending.is_none()
+            && self.terminal.is_empty()
+            && self.incoming.values().all(|entry| entry.consumed)
+    }
+
     // Reserve room for the eventual terminal child before issuing Create.
     // A submitted message must always be able to publish its real verdict.
     fn can_create(&self) -> bool {

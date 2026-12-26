@@ -56,6 +56,8 @@ impl Fixture {
                     Controller::tone(t, owner, effect.serial.ok_or(Error::Protocol)?, signal)?
                 }
                 Command::Start(_)
+                | Command::PrepareReceive { .. }
+                | Command::ActivateReceive(_)
                 | Command::Stop { .. }
                 | Command::Control(_)
                 | Command::Ringback(_) => Outcome::Confirmed,
@@ -73,8 +75,9 @@ impl Fixture {
     }
 
     pub fn sync(&mut self, t: &mut Transport, b: &Backend, voice: &voice::Service) -> Result<()> {
-        // The private datagram transport only models circuit calls.
-        let rows = media::roster(b, voice, false)?;
+        // The private datagram transport models circuit calls, and the calls
+        // of a worker where the fixture has several of them on one SIM.
+        let rows = media::roster(b, voice, voice.call_management(false))?;
         let desired = rows.owner;
         if let Some((owner, state)) = &mut self.state {
             if desired != Some(*owner) {

@@ -67,6 +67,15 @@ pub(crate) fn checked(body: &str) -> bool {
 /// Choose the first supported AMR payload in offer order. The last matching
 /// rtpmap and fmtp win. Mode validation is deferred to media negotiation.
 pub fn audio_codec(body: &str) -> Result<AudioCodec<'_>, Error> {
+    audio_codec_near(body, None)
+}
+
+/// The same choice for an offer inside a running call: the codec in use wins
+/// over the order of the offer, so an unchanged session keeps its channel.
+pub fn audio_codec_near<'a>(
+    body: &'a str,
+    current: Option<&AudioCodec<'_>>,
+) -> Result<AudioCodec<'a>, Error> {
     if !checked(body) {
         return Err(Error::InvalidSdp);
     }
@@ -83,9 +92,29 @@ pub fn audio_codec(body: &str) -> Result<AudioCodec<'_>, Error> {
     let mut listed = pts
         .split_ascii_whitespace()
         .filter_map(|pt| Some((pt, maps[index(pt)?]?)));
+    let format = |pt: &str| {
+        body.lines().rev().find_map(|line| {
+            let (id, value) = line.strip_prefix("a=fmtp:")?.split_once(' ')?;
+            let value = value.split('\r').next()?;
+            (id == pt && !value.is_empty()).then_some(value)
+        })
+    };
     let (pt, mapping, rate) = listed
         .clone()
-        .find_map(|(pt, name)| Some((pt, name, clock(name)?)))
+        .filter_map(|(pt, name)| Some((pt, name, clock(name)?)))
+        // The first of equally near payloads wins.
+        .min_by_key(|(pt, _, rate)| {
+            current.map_or(0, |now| {
+                let modes = |fmtp| crate::profile::mode_mask(fmtp, *rate == 16000).ok();
+                if *rate != now.rate {
+                    3
+                } else if modes(format(pt)) != modes(now.fmtp) {
+                    2
+                } else {
+                    u8::from(*pt != now.pt)
+                }
+            })
+        })
         .ok_or(Error::UnsupportedCodec)?;
     let event = if rate == 16000 {
         "telephone-event/16000"
@@ -93,11 +122,7 @@ pub fn audio_codec(body: &str) -> Result<AudioCodec<'_>, Error> {
         "telephone-event/8000"
     };
     let dtmf = listed.find_map(|(id, name)| name.eq_ignore_ascii_case(event).then_some(id));
-    let fmtp = body.lines().rev().find_map(|line| {
-        let (id, value) = line.strip_prefix("a=fmtp:")?.split_once(' ')?;
-        let value = value.split('\r').next()?;
-        (id == pt && !value.is_empty()).then_some(value)
-    });
+    let fmtp = format(pt);
     Ok(AudioCodec {
         pt,
         mapping,
@@ -113,27 +138,37 @@ fn endpoint_port(line: &str) -> Option<&str> {
     (n > 0).then_some(&value[..n])
 }
 
-/// Extract the IPv6 RTP peer from an SDP body. Policy such as rejecting
+/// Extract the RTP peer from an SDP body. The address of the audio stream
+/// itself counts before the one of the session (RFC 4566 section 5.7). Policy such as rejecting
 /// multicast or multiple streams is owned by the SIP dialog controller.
 pub fn sdp_endpoint(body: &str) -> Option<(Ipv6Addr, u16)> {
     if !checked(body) {
         return None;
     }
-    let address = body.lines().find_map(|line| {
-        let token = line
-            .strip_prefix("c=IN IP6 ")?
-            .split(char::is_whitespace)
-            .next()?;
-        (!token.is_empty()).then_some(token)
-    })?;
+    let (mut session, mut audio, mut section) = (None, None, 0);
+    for line in body.lines() {
+        if line.starts_with("m=") {
+            // 1 for the first audio stream, 2 for every other one.
+            section = if section == 0 && endpoint_port(line).is_some() {
+                1
+            } else {
+                2
+            };
+        } else if let Some(address) = line.strip_prefix("c=IN ") {
+            match section {
+                0 => session = session.or(Some(address)),
+                1 => audio = audio.or(Some(address)),
+                _ => {}
+            }
+        }
+    }
+    let address = crate::address::from_sdp(audio.or(session)?)?;
     let token = body.lines().find_map(endpoint_port)?;
     if token.len() > 5 {
         return None;
     }
     let port = token.parse::<u16>().ok()?;
-    (1..=65534)
-        .contains(&port)
-        .then_some((address.parse().ok()?, port))
+    (1..=65534).contains(&port).then_some((address, port))
 }
 
 /// As in call_out.sdp_remote, skip SIP headers up to the first CRLF CRLF.

@@ -1,4 +1,6 @@
-use crate::{negotiated, profile::session, Binding, Error, Profile, Selection};
+use crate::{
+    negotiated, profile::session, sound::Sound, state::Verdict, Binding, Error, Profile, Selection,
+};
 use std::net::Ipv6Addr;
 
 /// Only the control operations used by the IMS call path are representable.
@@ -51,11 +53,14 @@ impl Wait {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Step {
     pub command: Command,
     pub data: Vec<u8>,
     pub wait: Wait,
     pub required: bool,
+    /// Ends a channel in front of its new start.
+    pub closes: bool,
 }
 
 impl Step {
@@ -69,6 +74,7 @@ impl Step {
             data: data.into(),
             wait,
             required: false,
+            closes: false,
         }
     }
 
@@ -76,11 +82,26 @@ impl Step {
         self.required = required;
         self
     }
+
+    fn closing(mut self) -> Self {
+        self.closes = true;
+        self
+    }
 }
 
+#[derive(Clone)]
 pub(crate) enum Effect {
     None,
+    Configure {
+        end: [u8; 47],
+        pair: std::sync::Arc<()>,
+    },
+    Receive {
+        codec: Option<Selection>,
+        pair: std::sync::Arc<()>,
+    },
     Start {
+        incoming: bool,
         end: [u8; 47],
         codec: Option<Selection>,
     },
@@ -95,14 +116,144 @@ pub struct Plan {
     pub(crate) binding: Option<Binding>,
     pub(crate) steps: std::vec::IntoIter<Step>,
     pub(crate) effect: Effect,
+    /// Answers to the steps in front of a plan which goes on after a step
+    /// that was not sent. Only the executor writes them.
+    pub(crate) done: Vec<(Command, Verdict)>,
+    /// What the last step of a start means, for an executor on this side.
+    pub(crate) sound: Option<Box<Sound>>,
 }
 
 impl Plan {
+    /// Commands which only describe a state to the modem. The conversation
+    /// itself does not depend on any of them.
+    pub fn describes_state(&self) -> bool {
+        matches!(self.effect, Effect::None)
+            && self.steps.as_slice().iter().all(|s| {
+                matches!(
+                    s.command,
+                    Command::CallList | Command::Activity | Command::Status
+                )
+            })
+    }
+
+    /// The call list of a call which is there: ringing, dialling or active,
+    /// not its end.
+    pub fn shows_call(&self) -> bool {
+        matches!(
+            self.steps.as_slice(),
+            [Step { command: Command::CallList, data, .. }] if data.first() == Some(&1)
+        )
+    }
+
+    /// Split the initial incoming answer, never a reconfiguration or a stop.
+    /// All six prerequisites remain mandatory. A confirmed answer allows
+    /// the peer to send RTP. The last step belongs to this exact setup.
+    pub fn stage_answer(mut self) -> Result<(Self, Self), Error> {
+        let Effect::Start {
+            end,
+            codec,
+            incoming: true,
+        } = self.effect
+        else {
+            return Err(Error::InvalidEvent);
+        };
+        let binding = self.binding.ok_or(Error::Stale)?;
+        if self.steps.len() != 7 || !self.steps.as_slice().iter().all(|s| s.required) {
+            return Err(Error::InvalidEvent);
+        }
+        let start = self.steps.next_back().ok_or(Error::InvalidEvent)?;
+        if start.command != Command::Media || start.data != [1, session(binding.slot), 3, 1] {
+            return Err(Error::InvalidEvent);
+        }
+        let pair = std::sync::Arc::new(());
+        let sound = self.sound.take();
+        self.effect = Effect::Configure {
+            end,
+            pair: pair.clone(),
+        };
+        Ok((
+            self,
+            Self {
+                binding: Some(binding),
+                effect: Effect::Receive { codec, pair },
+                steps: vec![start].into_iter(),
+                done: vec![],
+                sound,
+            },
+        ))
+    }
+
+    /// Put the end of the running channel in front of this start, once.
+    pub(crate) fn stop_first(&mut self, binding: Binding, end: Option<[u8; 47]>) {
+        let (Effect::Start { end: own, .. } | Effect::Configure { end: own, .. }) = self.effect
+        else {
+            return;
+        };
+        let end = end.unwrap_or(own);
+        let Some(info) = self.steps.as_slice().first().cloned() else {
+            return;
+        };
+        if info.command != Command::CallInfo {
+            return;
+        }
+        let mut steps = vec![
+            Step::new(Command::Media, [2, session(binding.slot), 3, 1])
+                .require(true)
+                .closing(),
+            Step::new(Command::Channel, end).require(true).closing(),
+            // The same way from one conversation to the next as on a change
+            // between two calls: the voice activity ends and begins anew.
+            Step::new(Command::Activity, [0]).require(true).closing(),
+            info,
+            Step::new(Command::Activity, [1]).require(true),
+        ];
+        steps.extend(self.steps.as_slice().iter().cloned());
+        self.steps = steps.into_iter();
+    }
+
+    /// This plan takes sound away from the modem. It is owed to the modem and
+    /// not to a call, so it is not given up with one.
+    pub fn closes(&self) -> bool {
+        matches!(self.effect, Effect::Stop { .. })
+    }
+
+    /// This plan prepares or starts the sound of a call.
+    pub fn opens(&self) -> bool {
+        !self.closes()
+            && self
+                .steps
+                .as_slice()
+                .iter()
+                .any(|s| s.command == Command::CallInfo || s.command == Command::Media)
+    }
+
+    /// The rest of a channel whose client is gone. A session which has
+    /// already stopped is not stopped twice.
+    pub(crate) fn settle(binding: Binding, running: bool, end: Option<[u8; 47]>) -> Self {
+        let mut steps = vec![];
+        if running {
+            steps.push(Step::new(Command::Media, [2, session(binding.slot), 3, 1]));
+        }
+        if let Some(end) = end {
+            steps.push(Step::new(Command::Channel, end));
+        }
+        steps.push(Step::new(Command::Activity, [0]));
+        Self {
+            binding: Some(binding),
+            steps: steps.into_iter(),
+            effect: Effect::Stop { strict: true },
+            done: vec![],
+            sound: None,
+        }
+    }
+
     fn new(steps: Vec<Step>) -> Self {
         Self {
             binding: None,
             steps: steps.into_iter(),
             effect: Effect::None,
+            done: vec![],
+            sound: None,
         }
     }
 
@@ -111,6 +262,8 @@ impl Plan {
             binding: Some(profile.binding),
             steps: steps.into_iter(),
             effect,
+            done: vec![],
+            sound: None,
         }
     }
 }
@@ -254,14 +407,18 @@ pub fn media_start(
     for step in &mut steps {
         step.required = incoming || strict;
     }
-    Ok(Plan::line(
+    let sound = Sound::new(local, remote, params.selection, body, incoming);
+    let mut plan = Plan::line(
         profile,
         steps,
         Effect::Start {
+            incoming,
             end: profile.channel.end,
             codec: params.selection,
         },
-    ))
+    );
+    plan.sound = Some(Box::new(sound));
+    Ok(plan)
 }
 
 /// The retained channel deletion data is substituted by State at dispatch,

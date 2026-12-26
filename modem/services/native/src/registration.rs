@@ -3,6 +3,9 @@
 use std::str;
 
 pub const MAX_RECORD: usize = 512;
+/// Network registration ACT decoded as NR by the device RIL. This value
+/// belongs to the access field, not to the user-selected network mode.
+pub const ACT_NR: u8 = 36;
 /// How long a circuit registration has to last before the LTE profile may be
 /// sent without a packet one. D18 waited 20 s. In roaming the packet domain
 /// searches for minutes on 2G, and only that profile takes the card to LTE.
@@ -119,6 +122,15 @@ impl Snapshot {
     }
     pub fn ps(self) -> Option<Domain> {
         self.ps
+    }
+
+    /// SIPC registration RAT 36 maps to RIL NR. Only the packet domain
+    /// newer than this card can establish standalone access.
+    pub fn standalone_nr(self) -> bool {
+        self.status == Status::Ready
+            && self.ps.is_some_and(|ps| {
+                ps.act == ACT_NR && ps.registered() && ps.event > self.key.card_event
+            })
     }
 
     /// Parse one complete ASCII v2 line, including its single terminating LF.

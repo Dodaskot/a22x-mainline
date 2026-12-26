@@ -109,8 +109,8 @@ impl Controller {
         }
         if self.recovery.needs_files() {
             let checked = self
-                .mode_evidence(true)
-                .ok_or(Error::Stale)
+                .mode_snapshot(true)
+                .map_err(|_| Error::Stale)
                 .and_then(|files| self.recovery.refresh_files(files, w.views));
             if checked.is_err() {
                 self.recovery.foreground();
@@ -174,7 +174,7 @@ impl Controller {
         {
             return Err(Error::WrongState);
         }
-        let f = self.mode_evidence(true).ok_or(Error::Stale)?;
+        let f = self.mode_snapshot(true).map_err(|_| Error::Stale)?;
         if f.status.state != Some(2) || f.owner != Some(Slot::One) {
             return Err(Error::WrongState);
         }

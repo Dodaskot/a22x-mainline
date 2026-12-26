@@ -201,3 +201,32 @@ fn variable_profile_fields_have_explicit_bounds_before_hex_expansion() {
         }
     }
 }
+
+#[test]
+fn a_channel_has_one_ip_version_for_both_ends() {
+    for (slot, sid) in [(Slot::One, 0), (Slot::Two, 8)] {
+        let ok = |b: &[u8; 47]| Frame::encode(slot, ImsChannel(b)).is_ok();
+        let six = endpoint(sid, 4800);
+        let mut four = six;
+        for (at, octets) in [(10, [192, 0, 2, 2]), (27, [10, 20, 30, 40])] {
+            four[at] = 1;
+            four[at + 1..at + 5].copy_from_slice(&octets);
+            four[at + 5..at + 17].fill(0);
+        }
+        assert!(ok(&six) && ok(&four));
+        for (at, value) in [
+            (10, 2),
+            (27, 2),
+            (10, 3),
+            (11, 0),
+            (11, 127),
+            (28, 224),
+            (15, 1),
+            (43, 1),
+        ] {
+            let mut bad = four;
+            bad[at] = value;
+            assert!(!ok(&bad), "{at} {value}");
+        }
+    }
+}

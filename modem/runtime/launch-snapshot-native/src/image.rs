@@ -19,10 +19,10 @@ fn specs() -> Vec<Spec> {
     let mut list = Vec::with_capacity(FILES);
     let mut add = |path, mode, max| list.push(Spec { path, mode, max });
     for path in HELPERS {
-        add(path, 0o755, MAX_FILE);
+        add(path, 0o755, MAX_ELF);
     }
     for (descriptor, executable) in COMPONENTS {
-        add(executable, 0o755, MAX_FILE);
+        add(executable, 0o755, MAX_ELF);
         add(descriptor, 0o644, MAX_DESCRIPTOR);
     }
     for path in MEDIA {

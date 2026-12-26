@@ -130,6 +130,7 @@ fn a_new_owner_real_domain_or_bearer_always_takes_precedence() {
         },
         Radio {
             packet_code: Some(6),
+            packet_act: None,
             ..source
         },
         Radio {

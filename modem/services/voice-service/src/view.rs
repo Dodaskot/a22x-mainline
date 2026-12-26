@@ -43,7 +43,9 @@ impl Service {
                 if let Some(end) = lane.ending.filter(|e| e.dial.is_none()) {
                     return Ok(end.id);
                 }
-                if lane.busy_due && matches!(n.kind, ims::NoticeKind::Voice(EventKind::Ended(_))) {
+                if (lane.busy_due || self.unrefused(owner))
+                    && matches!(n.kind, ims::NoticeKind::Voice(EventKind::Ended(_)))
+                {
                     return Ok(None);
                 }
                 self.dialog
@@ -118,6 +120,20 @@ impl Service {
         })
     }
 
+    /// Nothing of this line waits for a worker any more. A call of the other
+    /// line has a worker of its own and is no reason to refuse one here.
+    fn worker_idle(&self, b: &Backend, owner: Binding) -> bool {
+        self.dialog.as_ref().is_none_or(|d| d.owner != owner)
+            && self.flight.is_none_or(|p| p.token.binding != owner)
+            && self.candidate.is_none_or(|c| c.binding != owner)
+            && self.fallback_live.is_none_or(|(line, _)| line != owner)
+            && b.unresolved().is_none_or(|t| t.owner() != owner)
+            && !b.objects().any(|o| {
+                o.owner == owner
+                    && matches!(o.state, Object::Call(state, _) if state != Phase::Ended)
+            })
+    }
+
     /// Use for every notice of one worker, starting at Publish(Ready).
     /// Capture target at attribution time, never by looking up the current
     /// call after dequeue. A terminal notice needs the exact original Id.
@@ -133,15 +149,28 @@ impl Service {
         n: &ims::Notice,
     ) -> Result<Update<'static>, Error> {
         let lane = self.lane(owner)?;
-        if n.binding != owner || worker_epoch == 0 || lane.stopped {
+        if n.binding != owner || worker_epoch == 0 {
             return Err(Error::Stale);
         }
         let ready = matches!(n.kind, ims::NoticeKind::Publish(EventKind::Ready));
+        let unkeyed = target.is_none() && n.serial.is_none() && n.operation.is_none();
         match lane.worker_epoch {
-            None if ready && !lane.ready && target.is_none() => (),
-            Some(epoch) if epoch == worker_epoch && !ready => (),
+            None if !lane.stopped && ready && !lane.ready && target.is_none() => (),
+            Some(epoch) if !lane.stopped && epoch == worker_epoch && !ready => (),
+            Some(epoch)
+                // Its process is gone, however it went and whatever call it
+                // had. Refused here, a line stayed without IMS for good on
+                // 25.12.2026, and each turn of both lines failed with it.
+                if lane.reaped
+                    && lane.stopped
+                    && ready
+                    && unkeyed
+                    && worker_epoch > epoch
+                    && self.worker_idle(b, owner) => {}
             _ => return Err(Error::Stale),
         }
+        let reaped =
+            unkeyed && matches!(n.kind, ims::NoticeKind::Withdraw(EventKind::Exited { .. }));
         let mut key = None;
         let mut correlated = None;
         if let ims::NoticeKind::Voice(e) = &n.kind {
@@ -154,7 +183,9 @@ impl Service {
                         return Err(Error::Stale);
                     }
                 }
-                EventKind::Leg { .. } | EventKind::MultiDone if target.is_some() => {
+                EventKind::Leg { .. } | EventKind::MultiRefused(_) | EventKind::MultiDone
+                    if target.is_some() =>
+                {
                     if self.group_target(owner, worker_epoch, n)? != target {
                         return Err(Error::Stale);
                     }
@@ -178,12 +209,15 @@ impl Service {
                         state: LegState::Ended,
                         ..
                     }
-            ) {
+            ) && !matches!(e, EventKind::Leg { key, .. } if key.position == group::FOCUS)
+            {
                 if let Some(end) = lane.ending {
                     if end.id != target {
                         return Err(Error::Stale);
                     }
-                } else if lane.busy_due && matches!(e, EventKind::Ended(_)) {
+                } else if (lane.busy_due || self.unrefused(owner))
+                    && matches!(e, EventKind::Ended(_))
+                {
                     if target.is_some() {
                         return Err(Error::Stale);
                     }
@@ -196,7 +230,17 @@ impl Service {
         }
         self.check(b, owner, now_ns)?;
         if ready {
-            self.lanes[owner.slot as usize].worker_epoch = Some(worker_epoch);
+            let current = &mut self.lanes[owner.slot as usize];
+            if current.stopped {
+                // A new worker has its own leg and group command sequences.
+                // Keep the line's CS floor, incoming sequence and old objects.
+                current.stopped = false;
+                current.reaped = false;
+                current.enable_issued = false;
+                current.enable_serial = None;
+                current.last_leg = 0;
+            }
+            current.worker_epoch = Some(worker_epoch);
         }
         let confirmed = self.flight.is_none_or(|p| {
             !p.affected.contains(&correlated)
@@ -206,10 +250,13 @@ impl Service {
                 || (key.is_some()
                     && !p.taken
                     && !p.uncertain
-                    && matches!(p.token.operation, Operation::Multi { .. } | Operation::DropAll))
+                    && matches!(p.token.operation, Operation::Multi { .. } | Operation::Join { .. } | Operation::DropAll))
                 || (p.answering && !p.uncertain && now_ns < p.token.deadline_ns)
         });
         let mut update = self.notice(b, n)?;
+        if reaped {
+            self.lanes[owner.slot as usize].reaped = true;
+        }
         if let Some((id, finish)) = update.remote_finish {
             if confirmed
                 && correlated == Some(id)
@@ -281,7 +328,10 @@ impl Service {
             .ok_or(Error::Stale)?;
         let (key, expected) = match event {
             EventKind::Leg { key, .. }
-                if matches!(state, Phase::Active | Phase::Held | Phase::Waiting) =>
+                if matches!(
+                    state,
+                    Phase::Active | Phase::Held | Phase::Waiting | Phase::Dialing | Phase::Alerting
+                ) =>
             {
                 let leg = d.key(*key).filter(|l| l.id == id).ok_or(Error::Stale)?;
                 (Some(*key), leg.control)

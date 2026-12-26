@@ -584,3 +584,455 @@ fn release_preflight_is_not_a_write_but_post_dispatch_loss_stays_unknown() {
         assert_eq!(c.uncertain(), dispatched.then_some(OP));
     }
 }
+
+// Fully disconnected after the daemon released the previous data SIM.
+// The device latch and the connection's own autoconnect policy differ.
+fn disconnected(op: Operation, fault: &str) -> Result<Snapshot, Error> {
+    let k = op.binding.slot as usize;
+    let epoch = Arc::new(());
+    let query = crate::Query::Reconnect(crate::policy::Target {
+        interface: PORTS[k],
+        path: Some(if fault == "new-path" { OTHER } else { PATH }),
+    });
+    let mut work = Work::new(query.goal(op, &epoch)?);
+    let mut next = work.start();
+    while let Some(step) = next {
+        let request = work.message(OWNER, &step)?;
+        assert!(!request.get_auto_start());
+        assert_eq!(request.destination().as_deref(), Some(OWNER));
+        let reply = match &step {
+            Step::Root => packet().append1(PropMap::from([
+                ("Devices".into(), arg(vec![path(DEV), path(PEER)])),
+                ("ActiveConnections".into(), arg(Vec::<Path<'static>>::new())),
+                ("NetworkingEnabled".into(), arg(true)),
+                ("WwanEnabled".into(), arg(fault != "disabled")),
+                ("WwanHardwareEnabled".into(), arg(true)),
+            ])),
+            Step::Device(_) | Step::FinalDevice => {
+                let last = matches!(step, Step::FinalDevice);
+                let i = match step {
+                    Step::Device(i) => i,
+                    _ => k,
+                };
+                let mut device = PropMap::from([
+                    ("Interface".into(), text(PORTS[i])),
+                    ("Udi".into(), text(MODEMS[i])),
+                    ("DeviceType".into(), arg(8u32)),
+                    ("Managed".into(), arg(fault != "unmanaged")),
+                    (
+                        "Autoconnect".into(),
+                        arg(fault == "auto" || last && fault == "auto-late"),
+                    ),
+                    ("State".into(), arg(30u32)),
+                    ("ActiveConnection".into(), arg(path("/"))),
+                    (
+                        "AvailableConnections".into(),
+                        arg(vec![path(PATH), path(OTHER)]),
+                    ),
+                    (
+                        "IpInterface".into(),
+                        text(if fault == "foreign" { "other" } else { "" }),
+                    ),
+                ]);
+                if fault != "no-reason" {
+                    let reason = match fault {
+                        "manual" => 39u32,
+                        "late" if last => 39,
+                        "lost" => 25,
+                        _ => 0,
+                    };
+                    device.insert("StateReason".into(), arg((30u32, reason)));
+                }
+                packet().append1(device)
+            }
+            Step::Radio(_) | Step::FinalRadio => {
+                let i = match step {
+                    Step::Radio(i) => i,
+                    _ if fault == "replaced" => 1 - k,
+                    _ => k,
+                };
+                packet().append1(PropMap::from([("DeviceId".into(), text(DEVICE_IDS[i]))]))
+            }
+            Step::Settings(_, _) => {
+                let connection = PropMap::from([
+                    ("type".into(), text("gsm")),
+                    ("uuid".into(), text(UUID)),
+                    ("autoconnect".into(), arg(fault != "profile-off")),
+                    ("interface-name".into(), text(PORTS[k])),
+                ]);
+                let gsm = PropMap::from([
+                    ("device-id".into(), text(DEVICE_IDS[k])),
+                    ("home-only".into(), arg(matches!(fault, "home" | "at-home"))),
+                    (
+                        "sim-operator-id".into(),
+                        text(if fault == "operator" { "other" } else { "" }),
+                    ),
+                    (
+                        "network-id".into(),
+                        text(if fault == "restricted" { "other" } else { "" }),
+                    ),
+                ]);
+                packet().append1(HashMap::from([("connection", connection), ("gsm", gsm)]))
+            }
+            Step::Version(_) | Step::RecheckVersion => {
+                let changed = fault == "new-version"
+                    || fault == "drift" && matches!(step, Step::RecheckVersion);
+                packet().append1(PropMap::from([(
+                    "VersionId".into(),
+                    arg(if changed { 10u64 } else { 9 }),
+                )]))
+            }
+            _ => panic!("unexpected target read"),
+        };
+        next = work.accept(step, &reply)?;
+    }
+    Ok(Snapshot {
+        work: Box::new(work),
+        scope: Scope {
+            mm: BUS.into(),
+            op,
+            owner: OWNER.into(),
+            epoch,
+            recovery: None,
+            sequence: 2,
+            deadline: 100,
+        },
+    })
+}
+
+fn local_modem(slot: Slot) -> crate::policy::nm::Modem<'static> {
+    crate::policy::nm::Modem {
+        device_id: DEVICE_IDS[slot as usize],
+        sim_id: "",
+        sim_operator: "",
+        network: "",
+    }
+}
+
+#[test]
+fn disconnected_device_latch_blocks_ordinary_reconnect_in_both_directions() {
+    for slot in Slot::ALL {
+        let mut op = OP;
+        op.binding.slot = slot;
+        let attempt = |fault| disconnected(op, fault)?.target(local_modem(slot), true);
+        assert!(attempt("auto").is_ok());
+        assert!(attempt("").is_err());
+    }
+}
+
+#[test]
+fn an_early_read_needs_the_same_neutral_device_latch_at_both_ends() {
+    for slot in Slot::ALL {
+        let mut op = OP;
+        op.binding.slot = slot;
+        for fault in [
+            "",
+            "auto",
+            "auto-late",
+            "manual",
+            "late",
+            "lost",
+            "foreign",
+            "no-reason",
+        ] {
+            let early = disconnected(op, fault).is_ok_and(|s| s.latched_idle());
+            assert_eq!(early, fault.is_empty(), "{slot:?} {fault}");
+        }
+    }
+}
+
+// Keep the actual watched edit, Store, lane and directed read in one test.
+// No bus, wall clock, APN credentials or hardware are involved.
+fn selected_activation(slot: Slot, fault: &str) -> Result<crate::Intent, Error> {
+    activation_at(slot, fault, false)
+}
+
+fn activation_at(slot: Slot, fault: &str, inspect: bool) -> Result<crate::Intent, Error> {
+    use crate::policy::{
+        self, Apn, Event, Lane, ProfileWork, Request, Secondary, Setting, Settings, State, View,
+    };
+    const S: u64 = 1_000_000_000;
+    let target = Binding {
+        slot,
+        generation: 3,
+    };
+    let from = Binding {
+        slot: Slot::ALL[1 - slot as usize],
+        generation: 7,
+    };
+    let file = Setting::Text(if from.slot == Slot::One { "1" } else { "2" });
+    let mut settings = Settings::watched(file);
+    if fault != "periodic" {
+        settings.changed(0);
+    }
+    let choice = settings.poll(from, 1, 2 * S, true)?.unwrap();
+    let mut scan = Work::new(Goal::Choice);
+    let mut next = scan.start();
+    while let Some(step) = next {
+        let reply = match step {
+            Step::List => packet().append1(vec![path(PATH), path(OTHER)]),
+            Step::ChoiceVersion(_) | Step::ChoiceAgain(_) => {
+                packet().append1(PropMap::from([("VersionId".into(), arg(9u64))]))
+            }
+            Step::ChoiceSettings(i, _) => {
+                let index = if i == 0 || fault == "ambiguous" {
+                    slot
+                } else {
+                    from.slot
+                } as usize;
+                let metric = if index == slot as usize {
+                    1040i64
+                } else {
+                    1050
+                };
+                packet().append1(HashMap::from([
+                    (
+                        "connection",
+                        PropMap::from([
+                            ("type".into(), text("gsm")),
+                            ("interface-name".into(), text(PORTS[index])),
+                            ("autoconnect".into(), arg(true)),
+                        ]),
+                    ),
+                    (
+                        "gsm",
+                        PropMap::from([("device-id".into(), text(DEVICE_IDS[index]))]),
+                    ),
+                    (
+                        "ipv4",
+                        PropMap::from([
+                            ("method".into(), arg("auto".to_string())),
+                            ("route-metric".into(), arg(metric)),
+                        ]),
+                    ),
+                ]))
+            }
+            _ => panic!("unexpected choice read"),
+        };
+        next = scan.accept(step, &reply)?;
+    }
+    let store = scan
+        .with_choice(OWNER, |c| settings.complete(choice, 2 * S, Ok(c), file))?
+        .unwrap();
+    assert_eq!(store.selected, slot);
+    settings.stored(
+        choice,
+        match fault {
+            "rejected" => Outcome::Rejected,
+            "unknown" => Outcome::Unknown,
+            _ => Outcome::Confirmed,
+        },
+    )?;
+    let old = Lane {
+        slot: from.slot,
+        phase: 5,
+        step: 0,
+        want: 0,
+        fail: 0,
+        switches: 4,
+    };
+    let lane = Lane {
+        slot,
+        switches: if fault == "count" { 6 } else { 5 },
+        ..old
+    };
+    let request = |lane| {
+        let current = View {
+            lane: Some(lane),
+            selected: Some(slot),
+            present: true,
+            blocked: false,
+            secondary: Some(Secondary {
+                card: target,
+                ready: true,
+                packet_state: 6,
+                rat: policy::PacketRat::Lte,
+                profile: ProfileWork::Submitted(target),
+            }),
+        };
+        Request {
+            current,
+            confirmed: Some(current),
+            settings: Some(&settings),
+            session: true,
+            apn: Some(Apn::new(6, "example", "", "").unwrap()),
+            ..Request::default()
+        }
+    };
+    let mut state = State::default();
+    if slot == Slot::Two {
+        assert!(matches!(
+            state.prepare(target, 2, 2 * S, request(old))?,
+            policy::Intent::Idle
+        ));
+    }
+    let policy::Intent::Switch { op, .. } = state.prepare(target, 3, 3 * S, request(old))? else {
+        panic!("expected switch")
+    };
+    state.observe(
+        target,
+        3 * S,
+        Event {
+            serial: op.serial,
+            outcome: Outcome::Confirmed,
+        },
+    )?;
+    if fault == "cancelled" {
+        state.cancel_reconnect();
+        state.schedule_reconnect(target, 3 * S, 3 * S)?;
+    }
+    let now = if fault == "expired" {
+        32 * S
+    } else if inspect {
+        5 * S
+    } else {
+        6 * S
+    };
+    let attempt =
+        state.prepare_with_inspection(target, 4, now, request(lane), inspect.then_some(from))?;
+    let policy::Intent::Connect { mut op, .. } = attempt else {
+        assert!(inspect);
+        return Err(Error::Stale);
+    };
+    assert_eq!(inspect, state.inspecting(op));
+    if fault == "retry" {
+        state.observe(
+            target,
+            now,
+            Event {
+                serial: op.serial,
+                outcome: Outcome::Rejected,
+            },
+        )?;
+        let policy::Intent::Connect { op: again, .. } =
+            state.prepare(target, 5, now + 20 * S, request(lane))?
+        else {
+            panic!("expected generic retry")
+        };
+        op = again;
+    }
+    let now = if fault == "retry" { now + 20 * S } else { now };
+    let mut old_card = from;
+    match fault {
+        "source" => old_card.generation += 1,
+        "edit" => settings.changed(now),
+        "owner" => settings.owner_changed(),
+        "hotplug" => settings.interrupt(target),
+        _ => {}
+    }
+    let mut actual = op;
+    if fault == "target" {
+        actual.binding.generation += 1;
+    }
+    let read = disconnected(actual, fault)?;
+    if inspect && !read.latched_idle() {
+        assert!(state.defer_inspection(op));
+        return Err(Error::WrongState);
+    }
+    let selected = state.take_selection(&mut settings, old_card, op, lane, now);
+    if inspect && selected.is_none() {
+        return Err(Error::Stale);
+    }
+    let result =
+        read.target_after_selection(local_modem(slot), fault != "at-home", selected, false);
+    assert!(state
+        .take_selection(&mut settings, old_card, op, lane, now)
+        .is_none());
+    result
+}
+
+#[test]
+fn explicit_move_can_activate_its_own_neutral_profile_only_once() {
+    for slot in Slot::ALL {
+        assert!(selected_activation(slot, "at-home").is_ok());
+        assert!(selected_activation(slot, "auto").is_ok());
+        let intent = selected_activation(slot, "").unwrap();
+        let m = intent.action.message(OWNER).unwrap();
+        assert_eq!(m.member().as_deref(), Some("ActivateConnection"));
+        assert_eq!(m.destination().as_deref(), Some(OWNER));
+        let Action::Activate { path, device } = intent.action else {
+            panic!("expected activation")
+        };
+        assert_eq!(path.as_ref(), PATH);
+        assert_eq!(device.as_ref(), [DEV, PEER][slot as usize]);
+        for fault in [
+            "ambiguous",
+            "periodic",
+            "rejected",
+            "unknown",
+            "edit",
+            "owner",
+            "source",
+            "target",
+            "hotplug",
+            "expired",
+            "cancelled",
+            "retry",
+            "count",
+            "new-path",
+            "new-version",
+            "drift",
+            "profile-off",
+            "home",
+            "restricted",
+            "operator",
+            "disabled",
+            "unmanaged",
+            "manual",
+            "late",
+            "lost",
+            "no-reason",
+            "replaced",
+            "auto-late",
+            "foreign",
+        ] {
+            assert!(
+                selected_activation(slot, fault).is_err(),
+                "{slot:?} {fault}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_early_directed_read_keeps_all_version_owner_and_profile_checks() {
+    for slot in Slot::ALL {
+        let intent = activation_at(slot, "at-home", true).unwrap();
+        assert!(matches!(intent.action, Action::Activate { .. }));
+        for fault in [
+            "auto",
+            "ambiguous",
+            "periodic",
+            "rejected",
+            "unknown",
+            "edit",
+            "owner",
+            "source",
+            "target",
+            "hotplug",
+            "cancelled",
+            "count",
+            "new-path",
+            "new-version",
+            "drift",
+            "profile-off",
+            "home",
+            "restricted",
+            "operator",
+            "disabled",
+            "unmanaged",
+            "manual",
+            "late",
+            "lost",
+            "no-reason",
+            "replaced",
+            "auto-late",
+            "foreign",
+        ] {
+            assert!(
+                activation_at(slot, fault, true).is_err(),
+                "{slot:?} {fault}"
+            );
+        }
+    }
+}

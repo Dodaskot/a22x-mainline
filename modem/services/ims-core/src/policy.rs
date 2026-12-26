@@ -58,6 +58,24 @@ pub fn voice_policy(home: &str, profile: Option<[i64; 5]>) -> VoicePolicy {
 }
 
 impl VoicePolicy {
+    /// The same policy with another pair of client ports. The network keeps a
+    /// connection of an earlier registration for a while under the ports it
+    /// had, and does not answer a new one from there: its reply still uses
+    /// the keys which are gone. The address of the phone stays the same when
+    /// only the service starts again. TS 33.203 lets the phone choose them.
+    pub fn moved(self, step: u64) -> Self {
+        const PAIRS: u64 = 400;
+        let shift = (step % PAIRS) as u16 * 20;
+        let Some(client) = self.client.checked_add(shift).filter(|c| *c <= 65_525) else {
+            return self;
+        };
+        let next = Self { client, ..self };
+        match next.next_client(client) {
+            Ok(_) => next,
+            Err(_) => self,
+        }
+    }
+
     pub fn next_client(self, current: u16) -> Result<u16, Error> {
         let alternate = self.client.checked_add(10).ok_or(Error::InvalidPolicy)?;
         if self.client < 1024
@@ -132,11 +150,7 @@ pub fn advertised_proxies(alias: &str) -> Vec<Ipv6Addr> {
         let Ok(peer) = field.parse::<Ipv6Addr>() else {
             continue;
         };
-        if !peer.is_unspecified()
-            && !peer.is_loopback()
-            && !peer.is_multicast()
-            && peer.to_ipv4_mapped().is_none()
-            && !peers.contains(&peer)
+        if crate::address::usable(peer) && peer.to_ipv4_mapped().is_none() && !peers.contains(&peer)
         {
             peers.push(peer);
         }
@@ -213,5 +227,37 @@ impl AccessObservation {
 
     pub fn deadline_ns(&self) -> Option<u64> {
         self.pending.map(|(_, end)| end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restarted_line_leaves_the_ports_of_its_last_registration() {
+        let base = VoicePolicy::default();
+        assert_eq!(base.moved(0), base);
+        let mut seen = std::collections::BTreeSet::new();
+        for step in 0..400 {
+            let moved = base.moved(step);
+            assert_eq!((moved.server, moved.ringing), (base.server, base.ringing));
+            // Both ports of the pair are new, and neither is a server port.
+            let other = moved.next_client(moved.client).unwrap();
+            assert_eq!(moved.next_client(other), Ok(moved.client));
+            assert!(seen.insert(moved.client) && seen.insert(other));
+        }
+        // A profile whose ports leave no room, or meet its server port, stays.
+        for (client, server) in [(65_525, 6000), (5061, 5081), (5040, 6000)] {
+            let tight = VoicePolicy {
+                client,
+                server,
+                ..base
+            };
+            for step in 0..400 {
+                let moved = tight.moved(step);
+                assert!(moved.next_client(moved.client).is_ok());
+            }
+        }
     }
 }

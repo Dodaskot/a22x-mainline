@@ -149,7 +149,8 @@ pub struct Graph {
     stopping: Stop,
 }
 impl Graph {
-    pub fn start() -> Result<Self> {
+    /// Without a chosen headset the selector takes the one connected last.
+    pub fn start(headset: Option<&str>) -> Result<Self> {
         let bus = Bus::system()?;
         let desktop = Desktop::discover(&bus)?;
         let uid = desktop.uid;
@@ -175,10 +176,16 @@ impl Graph {
             .env("PIPEWIRE_REMOTE", "pipewire-0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
+        if let Some(address) = headset {
+            c.env("A22X_HEADSET", address);
+        }
         // SAFETY: only syscall wrappers between fork and exec. Set all
         // real/effective/saved credentials after clearing inherited groups.
         unsafe {
             c.pre_exec(move || {
+                // The bridge moves sound every few milliseconds and shares
+                // its processors with the screen. It works without this, too.
+                let _ = libc::setpriority(libc::PRIO_PROCESS, 0, -15);
                 if libc::setgroups(0, std::ptr::null()) != 0
                     || libc::setresgid(gid, gid, gid) != 0
                     || libc::setresuid(uid, uid, uid) != 0

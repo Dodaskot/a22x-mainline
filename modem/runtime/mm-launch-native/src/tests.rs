@@ -67,6 +67,16 @@ impl Dataset {
         Self::build(false, "0.1.10", "0.1.7", false)
     }
     fn build(package: bool, mm_version: &str, owner_version: &str, revoked: bool) -> Self {
+        Self::sized(package, mm_version, owner_version, revoked, 0)
+    }
+    /// The manager padded to at least `size` bytes.
+    fn sized(
+        package: bool,
+        mm_version: &str,
+        owner_version: &str,
+        revoked: bool,
+        size: usize,
+    ) -> Self {
         let mut payload = Vec::new();
         let mut records = Vec::new();
         for path in HELPERS {
@@ -82,7 +92,8 @@ impl Dataset {
         let runtime=format!("{{\"files\":{{{}}},\"requires\":{REQUIRES},\"schema\":\"a22x-userspace-r1\",\"version\":\"{version}\"}}\n",records.join(","));
         let h = sum(runtime.as_bytes());
         payload.push(("runtime.json", 0o644, runtime.into_bytes()));
-        let mm = tag("synthetic mm");
+        let mut mm = tag("synthetic mm");
+        mm.resize(size.max(mm.len()), 0);
         let ofono = tag("synthetic ofono");
         let me = sum(&mm);
         let oe = sum(&ofono);
@@ -290,6 +301,21 @@ fn only_the_reviewed_pair_and_full_decimal_generation_reach_the_sink() {
         assert_eq!(calls, 1);
         assert_eq!(result, Err("unknown"));
     }
+}
+
+#[test]
+fn the_manager_may_have_exactly_the_size_limit() {
+    use crate::layout::MAX_ELF;
+    let raw = state(RUN);
+    let data = Dataset::sized(false, "0.1.10", "0.1.7", false, MAX_ELF);
+    let entries = data.entries();
+    let approved = plan(&data, &entries);
+    assert!(approved.check(&data.boundary(&entries, 4)).is_ok());
+    let data = Dataset::sized(false, "0.1.10", "0.1.7", false, MAX_ELF + 1);
+    let entries = data.entries();
+    let refused = prepare(data.auth(), &data.boundary(&entries, 1))
+        .and_then(|p| p.measure(pair(&raw, &raw)).map(|_| ()));
+    assert!(refused.is_err());
 }
 
 #[test]

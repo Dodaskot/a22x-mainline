@@ -73,6 +73,7 @@ impl Inbox {
                 files: files.to_vec(),
                 timestamp: message.timestamp,
                 payload: Payload::Mms(data),
+                binary: None,
             },
         );
         Ok(id)

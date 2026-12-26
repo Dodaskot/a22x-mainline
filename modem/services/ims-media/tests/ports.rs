@@ -101,7 +101,8 @@ fn invalid_owner_profile_or_path_never_reserves() {
             1 => cfg.contact.clear(),
             2 => cfg.server.push_str("\r\nUnexpected"),
             3 => cfg.me = "::1".parse().unwrap(),
-            _ => cfg.me = "::ffff:192.0.2.1".parse().unwrap(),
+            // IPv4 has its mapped form here, and the same limits.
+            _ => cfg.me = "::ffff:127.0.0.1".parse().unwrap(),
         }
         assert!(matches!(
             Group::new(b, EPOCH, DIALOG, cfg, &profile, &mut port),
@@ -327,6 +328,7 @@ fn dispatcher_transfers_primary_without_restarting_it_then_closes_once() {
         };
         let mut active = false;
         let mut transferred = false;
+        let mut sound = Vec::new();
         for _ in 0..96 {
             let Some(output) = work.pop_front() else {
                 t.now = t.d.deadline_ns().unwrap();
@@ -424,11 +426,27 @@ fn dispatcher_transfers_primary_without_restarting_it_then_closes_once() {
                     transferred = true;
                     break;
                 }
+                // The transfer to the group keeps the running channel.
+                Output::Publish(client::Event {
+                    kind: EventKind::Media(flow),
+                    binding,
+                    serial: None,
+                }) => {
+                    assert_eq!(binding, b);
+                    sound.push(flow);
+                }
                 Output::Declined(failure) => panic!("handoff failed {failure:?}"),
                 _ => panic!("unexpected handoff output"),
             }
         }
         assert!(transferred);
+        assert!(matches!(
+            sound[..],
+            [
+                client::MediaFlow::Changing,
+                client::MediaFlow::Running(Some(8000 | 16000))
+            ]
+        ));
         // The triggering CP receipt follows the dialog events in this batch.
         assert_eq!(work.len(), 1);
         assert!(

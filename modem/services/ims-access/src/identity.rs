@@ -17,6 +17,8 @@ pub(crate) fn imsi(reply: &[u8]) -> Result<Sensitive> {
 
 pub(crate) struct Keys {
     pub(crate) res: Sensitive,
+    /// For encrypted ESP where the network chooses it, and for EAP-AKA.
+    pub(crate) ck: Secret<16>,
     pub(crate) ik: Secret<16>,
 }
 
@@ -26,8 +28,7 @@ pub(crate) enum Answer {
     Auts(Secret<14>),
 }
 
-/// IPC_SEC_IMS_AUTH (0509): 02 00, len RES, 10 CK, 10 IK, zero padding. CK is
-/// not kept, because no encryption is ever negotiated.
+/// IPC_SEC_IMS_AUTH (0509): 02 00, len RES, 10 CK, 10 IK, zero padding.
 ///
 /// A nonzero status is a refusal. No sequence failure was ever recorded on
 /// this phone. An AUTS is accepted only in the shape of the other fields, a
@@ -56,6 +57,7 @@ pub(crate) fn aka(reply: &[u8]) -> Result<Answer> {
     }
     Ok(Answer::Keys(Keys {
         res: Sensitive::new(res.to_vec()),
+        ck: Secret::new(keys[1..].first_chunk().ok_or(Error::Sim)?),
         ik: Secret::new(keys[18..].first_chunk().ok_or(Error::Sim)?),
     }))
 }
@@ -146,6 +148,8 @@ mod tests {
             };
             assert_eq!(k.res.len(), usize::from(size));
             assert_eq!(*k.ik, [1; 16]);
+            #[cfg(feature = "swu")]
+            assert_eq!(*k.ck, [0xc; 16]);
         }
         for size in [0, 3, 17, 255] {
             assert!(aka(&reply(size)).is_err());

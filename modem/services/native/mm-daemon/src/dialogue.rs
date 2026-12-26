@@ -320,7 +320,10 @@ impl Work {
         let kind = match frame {
             SecFrame::Indication => ussd::Sec::Indication(&event.data),
             SecFrame::Verdict => ussd::Sec::Verdict(&event.data),
-            SecFrame::Other | SecFrame::Management(_) => ussd::Sec::Other,
+            SecFrame::Other
+            | SecFrame::Management(_)
+            | SecFrame::LineService
+            | SecFrame::Silence => ussd::Sec::Other,
         };
         let now = clocks()?;
         self.ims_ussd_sec(event.owner, now)?;

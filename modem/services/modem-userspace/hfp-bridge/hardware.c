@@ -1,12 +1,14 @@
-/* Device I/O runs on the main loop, never inside the PipeWire RT callback.
+/* SPDX-License-Identifier: GPL-2.0-or-later */ /* Device I/O runs on the main loop, never inside the PipeWire RT callback.
  * Only the two A22x voice front ends. No default, plug or public capture PCM. */
 #include "pcm.h"
+#include "sound.h"
 #include <alsa/asoundlib.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <syslog.h>
 
 struct pcm {
+    struct sound *sound;                 /* in place of both streams */
     snd_pcm_t *tx, *rx;
     snd_pcm_uframes_t capacity, target;
 };
@@ -53,6 +55,7 @@ static int exact(snd_pcm_t **stream, const char *name, snd_pcm_stream_t dir,
 
 void pcm_close_pair(struct pcm *p) {
     if (!p) return;
+    sound_close(p->sound);
     if (p->tx) { snd_pcm_drop(p->tx); snd_pcm_close(p->tx); }
     if (p->rx) { snd_pcm_drop(p->rx); snd_pcm_close(p->rx); }
     free(p);
@@ -61,6 +64,13 @@ void pcm_close_pair(struct pcm *p) {
 struct pcm *pcm_open_pair(void) {
     struct pcm *p = calloc(1,sizeof *p);
     if (!p) return NULL;
+    const char *sound=getenv("A22X_HFP_SOUND");
+    if (sound) {
+        p->sound=sound_open(sound);
+        if (p->sound) return p;
+        free(p);
+        return NULL;
+    }
     if (exact(&p->tx, "hw:mt6833mt6359,1", SND_PCM_STREAM_PLAYBACK,
               &p->capacity,&p->target)<0 ||
         exact(&p->rx, "hw:mt6833mt6359,4", SND_PCM_STREAM_CAPTURE,
@@ -74,6 +84,7 @@ fail:
 }
 
 int pcm_read(struct pcm *p, int16_t *stereo, unsigned max) {
+    if (p->sound) return sound_read(p->sound,stereo,max);
     snd_pcm_sframes_t n = snd_pcm_readi(p->rx,stereo,max);
     if (n==-EAGAIN) return 0;
     if (n==-EPIPE) {
@@ -85,13 +96,22 @@ int pcm_read(struct pcm *p, int16_t *stereo, unsigned max) {
 }
 
 int pcm_needed(struct pcm *p) {
+    if (p->sound) return sound_needed(p->sound);
     snd_pcm_sframes_t space = snd_pcm_avail_update(p->tx);
+    if (space==-EPIPE) {
+        /* A late tick has emptied the uplink. This call notices it before
+         * the next write does. Start over with a full target. */
+        syslog(LOG_NOTICE,"a22x-hfp: voice playback underrun");
+        if (snd_pcm_prepare(p->tx)<0) return -1;
+        space = snd_pcm_avail_update(p->tx);
+    }
     if (space<0 || (snd_pcm_uframes_t)space>p->capacity) return -1;
     snd_pcm_uframes_t queued = p->capacity-space;
     return queued>=p->target ? 0 : (int)(p->target-queued);
 }
 
 int pcm_write(struct pcm *p, const int16_t *stereo, unsigned frames) {
+    if (p->sound) return sound_write(p->sound,stereo,frames);
     snd_pcm_sframes_t n=snd_pcm_writei(p->tx,stereo,frames);
     if (n==-EPIPE) {
         /* Uplink underrun after a late tick: re-prime with silence up to the start threshold. */

@@ -149,6 +149,7 @@ fn serve(bus: &Connection, request: &Message, fault: Fault) -> Message {
             match key.as_str() {
                 "Type" if name == BUS_UNIT => reply.append1(Variant("notify")),
                 "Type" => reply.append1(Variant(if name == MODEM { "dbus" } else { "exec" })),
+                "Restart" if name == MODEM => reply.append1(Variant("on-failure")),
                 "Restart" => reply.append1(Variant("no")),
                 "BusName" => reply.append1(Variant(if name == MODEM { MM } else { "" })),
                 "User" | "Group" => reply.append1(Variant("root")),

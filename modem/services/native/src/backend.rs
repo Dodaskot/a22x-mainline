@@ -8,7 +8,19 @@ use crate::{
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64};
 
+mod emergency;
+mod emergency_table;
+pub mod screening;
+pub mod screening_match;
+
 pub const MAX_OBJECTS: usize = 256;
+/// Places which only calls can take. Messages that no client deletes would
+/// otherwise keep the user from dialling, also an emergency number.
+pub const CALL_ROOM: usize = 64;
+/// Uncollected calls which ended without being presented.
+pub const MAX_MISSED: usize = 32;
+
+mod second;
 pub const MAX_TEXT_BYTES: usize = 4 * sms_submit::MAX_CHARACTERS;
 // Keep the pre-codec upper bound on text held across all retained objects.
 pub const MAX_RETAINED_TEXT_BYTES: usize = MAX_OBJECTS * 16 * 1024;
@@ -158,6 +170,17 @@ pub struct Object {
     pub text: Option<String>,
     pub sms_options: SmsOptions,
     pub sms_reference: Option<u8>,
+    /// Aggregate TP-ST of matched status reports. None means no report:
+    /// MM DeliveryState stays unknown (0x100), never "delivered".
+    pub delivery_status: Option<u8>,
+    /// TS 23.038 message class of a received SMS. None: not stated (MM -1).
+    pub sms_class: Option<u8>,
+    /// Replace type 1..=7 (PID 0x41..=0x47) of a received SMS: it replaces
+    /// the earlier one of the same sender, type and card in the client.
+    pub sms_replace: Option<u8>,
+    /// A delivery status report published as its own received SMS, the way
+    /// ModemManager does: clients may have deleted the submitted object.
+    pub sms_report: bool,
     pub state: State,
 }
 
@@ -222,6 +245,8 @@ pub struct Ticket {
     issued_ns: u64,
     deadline_ns: u64,
     cs_answer_until: Option<NonZeroU64>,
+    /// A call for help: its line needs no network.
+    ahead: bool,
 }
 
 impl Ticket {
@@ -274,6 +299,19 @@ pub struct SmsPart<'a> {
     pub bytes: &'a [u8],
 }
 
+/// One verified SMS-SUBMIT acknowledgement, never a proof of delivery.
+/// The clock is the local monotonic clock of the dispatch owner. A modem
+/// reference may be zero and may repeat within a single submission.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct SmsAcceptance {
+    pub attempt: u64,
+    pub number: u8,
+    pub total: u8,
+    pub reference: u8,
+    pub issued_ns: u64,
+    pub accepted_ns: u64,
+}
+
 struct SmsQueue {
     units: Option<Submission>,
     number: u8,
@@ -292,6 +330,16 @@ pub struct Backend {
     serial: u32,
     sms_reference: u8,
     sms: Option<SmsQueue>,
+    // At most one bounded list of part acknowledgements per live SMS.
+    // It holds no recipient, message body or service-centre data.
+    acceptances: BTreeMap<Id, Vec<SmsAcceptance>>,
+    /// Ids of published reports, kept after deletion to label the removal.
+    reports: std::collections::BTreeSet<Id>,
+    screening: screening::Screening,
+    emergency: emergency::Emergency,
+    // Incoming calls that ended without ever being presented to a client.
+    // The value is false if the receiving line's rules refuse the caller.
+    missed: BTreeMap<Id, bool>,
     objects: BTreeMap<Id, Object>,
     changes: Vec<Change>,
     flight: Option<Flight>,
@@ -313,6 +361,11 @@ impl Backend {
             serial: 0,
             sms_reference: 0,
             sms: None,
+            acceptances: BTreeMap::new(),
+            reports: Default::default(),
+            screening: screening::Screening::default(),
+            emergency: emergency::Emergency::default(),
+            missed: BTreeMap::new(),
             objects: BTreeMap::new(),
             changes: Vec::new(),
             flight: None,
@@ -347,6 +400,33 @@ impl Backend {
         })
     }
 
+    /// The registration of this line goes over Wi-Fi alone. See
+    /// [`crate::subscription::Lines::serve_over_wifi`].
+    pub fn serve_over_wifi(&mut self, slot: Slot, on: bool) {
+        self.lines.serve_over_wifi(slot, on);
+    }
+
+    /// Calls and messages of this line have a way, mobile or over Wi-Fi.
+    /// See `Lines::open_help`.
+    pub fn open_help(&mut self, owner: Binding) -> Result<(), Error> {
+        self.lines.open_help(owner)
+    }
+
+    pub fn helps(&self, owner: Binding) -> bool {
+        self.lines.helps(owner)
+    }
+
+    /// Whether a call can live on this line: its card is unlocked, or it is
+    /// open for a call for help.
+    pub fn speaks(&self, owner: Binding) -> bool {
+        let line = self.line(owner.slot);
+        line.owner == owner && (line.state.unlocked() || self.helps(owner))
+    }
+
+    pub fn in_service(&self, owner: Binding) -> bool {
+        self.lines.require(owner).is_ok()
+    }
+
     /// Preflight a bounded batch before changing the roster. The owner
     /// keeps exclusive access through the batch and drains it afterwards.
     pub fn reserve(&self, count: usize) -> Result<(), Error> {
@@ -365,6 +445,7 @@ impl Backend {
         self.reserve(1 + if replaced { self.objects.len() } else { 0 })?;
         self.lines.update(line)?;
         if replaced {
+            self.screening.retire(old.owner);
             self.inbound[line.owner.slot as usize] = [0; 2];
             if let Some(ticket) = self.unresolved().filter(|t| t.owner == old.owner) {
                 self.flight = Some(Flight::Uncertain(ticket));
@@ -378,6 +459,9 @@ impl Backend {
                 if object.owner != old.owner {
                     return true;
                 }
+                self.acceptances.remove(id);
+                self.screening.forget(*id);
+                self.missed.remove(id);
                 self.changes.push(Change::Removed {
                     id: *id,
                     owner: old.owner,
@@ -421,10 +505,15 @@ impl Backend {
         waiting: bool,
     ) -> Result<Id, Error> {
         self.reserve(1)?;
-        if self.objects.len() >= MAX_OBJECTS {
+        let sms = text.is_some();
+        let room = if sms {
+            MAX_OBJECTS - CALL_ROOM
+        } else {
+            MAX_OBJECTS
+        };
+        if self.objects.len() >= room {
             return Err(Error::TooMany);
         }
-        let sms = text.is_some();
         if direction == Direction::Outgoing {
             let digits = number.strip_prefix('+').unwrap_or(number.as_str());
             if digits.is_empty()
@@ -482,6 +571,10 @@ impl Backend {
         }
         self.next = self.next.checked_add(1).ok_or(Error::TooMany)?;
         let id = Id((u64::from(self.incarnation.get()) << 32) | u64::from(self.next));
+        if sms && direction == Direction::Incoming {
+            self.screening
+                .received_sms(id, owner, number, text.as_deref().map(String::as_str));
+        }
         self.objects.insert(
             id,
             Object {
@@ -492,6 +585,10 @@ impl Backend {
                 text: text.map(std::mem::take),
                 sms_options,
                 sms_reference: None,
+                delivery_status: None,
+                sms_class: None,
+                sms_replace: None,
+                sms_report: false,
                 state,
             },
         );
@@ -506,6 +603,20 @@ impl Backend {
 
     pub fn create_call(&mut self, selection: Selection, number: String) -> Result<Id, Error> {
         let owner = self.choose(Service::Voice, selection)?.owner;
+        self.add(
+            owner,
+            Direction::Outgoing,
+            number,
+            None,
+            SmsOptions::default(),
+            false,
+        )
+    }
+
+    /// The draft of a call on an unlocked card which has no network at this
+    /// moment. Only for an owner which has the network before the Start.
+    pub fn create_ahead(&mut self, owner: Binding, number: String) -> Result<Id, Error> {
+        self.require_speaker(owner)?;
         self.add(
             owner,
             Direction::Outgoing,
@@ -536,9 +647,9 @@ impl Backend {
         self.draft_sms(owner, number, text, options)
     }
 
-    // Local SMS objects belong to an unlocked card, including while its
+    // Local objects and settings belong to an unlocked card, including while its
     // radio is searching. This never grants permission to use a transport.
-    fn require_sms_owner(&self, owner: Binding) -> Result<(), Error> {
+    fn require_unlocked_owner(&self, owner: Binding) -> Result<(), Error> {
         let line = self.line(owner.slot);
         if owner.generation == 0 || line.owner != owner {
             return Err(Error::Stale);
@@ -547,6 +658,13 @@ impl Backend {
             return Err(Error::WrongState);
         }
         Ok(())
+    }
+
+    fn require_speaker(&self, owner: Binding) -> Result<(), Error> {
+        if self.helps(owner) {
+            return Ok(());
+        }
+        self.require_unlocked_owner(owner)
     }
 
     /// MM has already resolved and witnessed this exact SIM generation.
@@ -558,7 +676,7 @@ impl Backend {
         text: String,
         options: SmsOptions,
     ) -> Result<Id, Error> {
-        self.require_sms_owner(owner)?;
+        self.require_unlocked_owner(owner)?;
         let number = sms_submit::normalize(&number)?;
         if text.is_empty()
             || text.len() > MAX_TEXT_BYTES
@@ -574,6 +692,22 @@ impl Backend {
             options,
             false,
         )
+    }
+
+    /// Before retiring an unissued call, check that the replacement can
+    /// be published on the same inbound CS/IMS stream. The caller retains
+    /// exclusive access and separately validates its bearer and line state.
+    pub fn reserve_call_replacement(&self, owner: Binding, sequence: u64) -> Result<(), Error> {
+        if owner.generation == 0
+            || self.line(owner.slot).owner != owner
+            || sequence <= self.inbound[owner.slot as usize][0]
+        {
+            return Err(Error::Stale);
+        }
+        if self.objects.len() >= MAX_OBJECTS || self.next == u32::MAX {
+            return Err(Error::TooMany);
+        }
+        self.reserve(2)
     }
 
     /// The transport assigns a monotonically increasing sequence in each
@@ -600,7 +734,7 @@ impl Backend {
         sender: &mut String,
         text: &mut String,
     ) -> Result<Id, Error> {
-        self.require_sms_owner(owner)?;
+        self.require_unlocked_owner(owner)?;
         self.insert_incoming(owner, sequence, sender, Some(text))
     }
 
@@ -651,6 +785,77 @@ impl Backend {
         )?;
         self.inbound[lane][0] = sequence;
         Ok(id)
+    }
+
+    /// Record a caller whom this line could not present and who has already
+    /// left. The object starts terminated. It never owns the voice resource,
+    /// so the conversation on either line and any pending command stay as
+    /// they are. The caller of this method supplies each attempt only once.
+    pub fn missed_incoming(&mut self, owner: Binding, number: String) -> Result<Id, Error> {
+        if owner.generation == 0 || self.line(owner.slot).owner != owner {
+            return Err(Error::Stale);
+        }
+        if number.len() > 256 || number.chars().any(char::is_control) {
+            return Err(Error::InvalidArgs);
+        }
+        self.reserve(1)?;
+        // Without a client to collect them these records must not take the
+        // room which a ringing call or a message will need.
+        if self.missed.len() >= MAX_MISSED || self.objects.len() >= MAX_OBJECTS {
+            return Err(Error::TooMany);
+        }
+        self.next = self.next.checked_add(1).ok_or(Error::TooMany)?;
+        let id = Id((u64::from(self.incarnation.get()) << 32) | u64::from(self.next));
+        let notify = self.call_rules_paused() || !self.screening.refuses(owner, &number);
+        let state = State::Call(CallState::Ended, Reason::Ended);
+        self.objects.insert(
+            id,
+            Object {
+                id,
+                owner,
+                direction: Direction::Incoming,
+                number,
+                text: None,
+                sms_options: SmsOptions::default(),
+                sms_reference: None,
+                delivery_status: None,
+                sms_class: None,
+                sms_replace: None,
+                sms_report: false,
+                state,
+            },
+        );
+        self.missed.insert(id, notify);
+        self.changes.push(Change::Added {
+            id,
+            owner,
+            direction: Direction::Incoming,
+            state,
+        });
+        Ok(id)
+    }
+
+    /// An ordinary call can end before its first announcement. The publisher
+    /// has checked that no client saw it and that nobody answered or refused.
+    pub fn end_unseen(&mut self, id: Id) -> bool {
+        let Some(o) = self.objects.get(&id) else {
+            return false;
+        };
+        if o.direction != Direction::Incoming
+            || o.state != State::Call(CallState::Ended, Reason::Ended)
+            || self.missed.len() >= MAX_MISSED
+        {
+            return false;
+        }
+        let notify = self.call_rules_paused() || !self.screening.refuses(o.owner, &o.number);
+        self.missed.entry(id).or_insert(notify);
+        true
+    }
+
+    /// None for every call that has been presented. Some(false) belongs in
+    /// the history without an alert.
+    pub fn missed(&self, id: Id) -> Option<bool> {
+        self.missed.get(&id).copied()
     }
 
     /// SIM2 can switch from LTE to GSM through a short Searching state.
@@ -707,6 +912,7 @@ impl Backend {
         }
         self.reserve(1)?;
         self.objects.get_mut(&id).ok_or(Error::NotFound)?.number = number;
+        self.screening.clear_presentation(id);
         self.changes.push(Change::Number { id, owner });
         Ok(())
     }
@@ -838,6 +1044,7 @@ impl Backend {
         self.call_observed(owner, id, state, reason)?;
         if let Some(n) = number {
             self.objects.get_mut(&id).ok_or(Error::NotFound)?.number = n;
+            self.screening.clear_presentation(id);
             self.changes.push(Change::Number { id, owner });
         }
         Ok(())
@@ -897,6 +1104,9 @@ impl Backend {
         self.reserve(1)?;
         let state = object.state;
         self.objects.remove(&id);
+        self.acceptances.remove(&id);
+        self.screening.forget(id);
+        self.missed.remove(&id);
         self.changes.push(Change::Removed { id, owner, state });
         Ok(())
     }
@@ -919,14 +1129,71 @@ impl Backend {
         self.change(id, State::Call(CallState::Ended, Reason::Failed))
     }
 
+    /// Take back a Start ticket which its owner has provably not used: no
+    /// byte was handed over. The draft is then what it was before begin. A
+    /// ticket with an unknown result, or of a started call, stays a fence.
+    pub fn withdraw_start(&mut self, ticket: Ticket) -> Result<(), Error> {
+        let object = self.object(ticket.id)?;
+        if self.flight != Some(Flight::Pending(ticket))
+            || ticket.action != Action::Start
+            || object.owner != ticket.owner
+            || self.line(ticket.owner.slot).owner != ticket.owner
+            || !matches!(object.state, State::Call(CallState::Draft, Reason::None))
+        {
+            return Err(Error::Stale);
+        }
+        self.flight = None;
+        Ok(())
+    }
+
+    /// The network has never heard of this dial, so far as this phone knows:
+    /// it is a draft again, for one Start on another way. Nobody is told,
+    /// because the call goes on for the user.
+    pub fn take_back(&mut self, owner: Binding, id: Id) -> Result<(), Error> {
+        self.lines.require(owner)?;
+        if self.flight.is_some() {
+            return Err(Error::InProgress);
+        }
+        let object = self.objects.get_mut(&id).ok_or(Error::NotFound)?;
+        if object.owner != owner {
+            return Err(Error::Stale);
+        }
+        if object.direction != Direction::Outgoing
+            || !matches!(object.state, State::Call(CallState::Dialing, _))
+        {
+            return Err(Error::WrongState);
+        }
+        object.state = State::Call(CallState::Draft, Reason::None);
+        Ok(())
+    }
+
     /// False means the current outgoing call already started. This method
     /// makes no reservation. The owner rechecks before obtaining the ticket.
     pub fn needs_submission(&self, id: Id, action: Action) -> Result<bool, Error> {
+        if action != Action::Hangup {
+            self.lines.require(self.object(id)?.owner)?;
+        }
+        self.unsubmitted(id, action)
+    }
+
+    /// The Start of a call for help on a line without a network. Its owner
+    /// has checked the number and that no card has one.
+    pub fn begin_ahead(&mut self, id: Id, now_ns: u64) -> Result<Start, Error> {
+        self.require_speaker(self.object(id)?.owner)?;
+        if !self.unsubmitted(id, Action::Start)? {
+            return Ok(Start::AlreadyStarted);
+        }
+        let ticket = Ticket {
+            ahead: true,
+            ..self.issue(id, Action::Start, now_ns, None)?
+        };
+        self.flight = Some(Flight::Pending(ticket));
+        Ok(Start::Submit(ticket))
+    }
+
+    fn unsubmitted(&self, id: Id, action: Action) -> Result<bool, Error> {
         let object = self.object(id)?;
         let owner = object.owner;
-        if action != Action::Hangup {
-            self.lines.require(owner)?;
-        }
         if self.flight.is_some() {
             return Err(Error::InProgress);
         }
@@ -990,6 +1257,8 @@ impl Backend {
         }
         if ticket.cs_answer_until.is_some() {
             self.require_cs_incoming(ticket.owner, ticket.id)?;
+        } else if ticket.ahead {
+            self.require_speaker(ticket.owner)?;
         } else if ticket.action != Action::Hangup {
             self.lines.require(ticket.owner)?;
         }
@@ -1102,6 +1371,7 @@ impl Backend {
             issued_ns: now_ns,
             deadline_ns,
             cs_answer_until,
+            ahead: false,
         };
         if action == Action::Send {
             let object = self.object(id)?;
@@ -1151,16 +1421,180 @@ impl Backend {
         }
     }
 
-    pub(crate) fn set_sms_reference(&mut self, ticket: Ticket, reference: u8) -> Result<(), Error> {
-        let object = self.objects.get_mut(&ticket.id).ok_or(Error::Stale)?;
-        if object.owner != ticket.owner
-            || object.state != State::Sms(SmsState::Sent)
-            || object.sms_reference.is_some()
+    /// Publish the class of a received SMS before it is exported.
+    pub fn set_sms_class(&mut self, owner: Binding, id: Id, class: u8) -> Result<(), Error> {
+        let object = self.objects.get_mut(&id).ok_or(Error::NotFound)?;
+        if object.owner != owner
+            || object.direction != Direction::Incoming
+            || !matches!(object.state, State::Sms(_))
+            || class > 3
         {
+            return Err(Error::Stale);
+        }
+        object.sms_class = Some(class);
+        Ok(())
+    }
+
+    /// Mark a received SMS as replacing an earlier one, before it is exported.
+    pub fn set_sms_replace(&mut self, owner: Binding, id: Id, pid: u8) -> Result<(), Error> {
+        let object = self.objects.get_mut(&id).ok_or(Error::NotFound)?;
+        if object.owner != owner
+            || object.direction != Direction::Incoming
+            || !matches!(object.state, State::Sms(_))
+            || !(0x41..=0x47).contains(&pid)
+        {
+            return Err(Error::Stale);
+        }
+        object.sms_replace = Some(pid - 0x40);
+        Ok(())
+    }
+
+    /// Publish a matched delivery report as a received status-report SMS.
+    /// Never screened, counted as an arrival or stored; at most
+    /// `MAX_REPORTS` live ones, the oldest goes first.
+    pub fn publish_status_report(
+        &mut self,
+        owner: Binding,
+        number: &str,
+        reference: u8,
+        status: u8,
+    ) -> Result<Id, Error> {
+        const MAX_REPORTS: usize = 16;
+        let line = self.line(owner.slot);
+        if line.owner != owner || !line.state.unlocked() {
+            return Err(Error::Stale);
+        }
+        let live: Vec<(Id, Binding)> = self
+            .objects
+            .values()
+            .filter(|o| o.sms_report)
+            .map(|o| (o.id, o.owner))
+            .collect();
+        if live.len() >= MAX_REPORTS {
+            let (oldest, holder) = live[0];
+            self.delete(holder, oldest)?;
+        }
+        if self.objects.len() >= MAX_OBJECTS {
+            return Err(Error::TooMany);
+        }
+        self.next = self.next.checked_add(1).ok_or(Error::TooMany)?;
+        let id = Id((u64::from(self.incarnation.get()) << 32) | u64::from(self.next));
+        let state = State::Sms(SmsState::Received);
+        self.objects.insert(
+            id,
+            Object {
+                id,
+                owner,
+                direction: Direction::Incoming,
+                number: number.to_owned(),
+                text: None,
+                sms_options: SmsOptions::default(),
+                sms_reference: Some(reference),
+                delivery_status: Some(status),
+                sms_class: None,
+                sms_replace: None,
+                sms_report: true,
+                state,
+            },
+        );
+        while self.reports.len() >= 64 {
+            self.reports.pop_first();
+        }
+        self.reports.insert(id);
+        self.changes.push(Change::Added {
+            id,
+            owner,
+            direction: Direction::Incoming,
+            state,
+        });
+        Ok(id)
+    }
+
+    /// Also true for a report which was already deleted.
+    pub fn is_status_report(&self, id: Id) -> bool {
+        self.reports.contains(&id)
+    }
+
+    /// Record the matched report result on a message the modem already
+    /// accepted. Never changes the SMS State and never creates an object.
+    /// Announces the change as a same-state transition for the publisher.
+    pub fn set_sms_delivery(&mut self, owner: Binding, id: Id, status: u8) -> Result<(), Error> {
+        let object = self.objects.get_mut(&id).ok_or(Error::NotFound)?;
+        if object.owner != owner || object.direction != Direction::Outgoing {
+            return Err(Error::Stale);
+        }
+        if object.state != State::Sms(SmsState::Sent) {
+            return Err(Error::WrongState);
+        }
+        if object.delivery_status == Some(status) {
+            return Ok(());
+        }
+        object.delivery_status = Some(status);
+        let state = object.state;
+        self.changes.push(Change::State {
+            id,
+            owner,
+            old: state,
+            new: state,
+        });
+        Ok(())
+    }
+
+    /// Return the confirmed parts of a request on the current card. A
+    /// failed multipart submission can have a confirmed prefix. Even a
+    /// complete list only proves submission, never delivery to the handset.
+    pub fn sms_acceptances(&self, owner: Binding, id: Id) -> Result<&[SmsAcceptance], Error> {
+        let object = self.object(id)?;
+        if object.owner != owner || self.line(owner.slot).owner != owner {
+            return Err(Error::Stale);
+        }
+        if object.direction != Direction::Outgoing || !matches!(object.state, State::Sms(_)) {
+            return Err(Error::InvalidArgs);
+        }
+        Ok(self.acceptances.get(&id).map_or(&[], Vec::as_slice))
+    }
+
+    /// Capture the reference at the same transition that advances the
+    /// multipart cursor. Keep the existing last-part property for clients.
+    pub(crate) fn accept_sms_part(
+        &mut self,
+        ticket: Ticket,
+        number: u8,
+        reference: u8,
+        issued_ns: u64,
+        now_ns: u64,
+    ) -> Result<bool, Error> {
+        let (_, total) = self.sms_progress(ticket).ok_or(Error::Stale)?;
+        if issued_ns < ticket.issued_ns || issued_ns > now_ns {
             return Err(Error::Protocol);
         }
-        object.sms_reference = Some(reference);
-        Ok(())
+        let object = self.object(ticket.id)?;
+        if object.owner != ticket.owner || object.sms_reference.is_some() {
+            return Err(Error::Stale);
+        }
+        let track = object.sms_options.delivery_report_request;
+        let last = self.finish_sms_part(ticket, number, Outcome::Confirmed, now_ns)?;
+        if last {
+            let object = self.objects.get_mut(&ticket.id).ok_or(Error::Stale)?;
+            if object.state != State::Sms(SmsState::Sent) {
+                return Err(Error::Protocol);
+            }
+            object.sms_reference = Some(reference);
+        }
+        if track {
+            self.acceptances
+                .entry(ticket.id)
+                .or_default()
+                .push(SmsAcceptance {
+                    attempt: ticket.serial(),
+                    number,
+                    total,
+                    reference,
+                    issued_ns,
+                    accepted_ns: now_ns,
+                });
+        }
+        Ok(last)
     }
 
     pub fn sms_progress(&self, ticket: Ticket) -> Option<(u8, u8)> {
@@ -1245,6 +1679,19 @@ impl Backend {
             return Err(Error::Timeout);
         }
         self.resolve(ticket, outcome)
+    }
+
+    /// Give up waiting for the outcome of an uncertain Send. The object stays
+    /// Uncertain and can never be sent again; only the writer is freed, so
+    /// calls and the other line go on. The caller keeps its own fence against
+    /// the late reply on the same lane.
+    pub fn abandon_sms(&mut self, ticket: Ticket) -> Result<(), Error> {
+        if ticket.action != Action::Send || self.flight != Some(Flight::Uncertain(ticket)) {
+            return Err(Error::Stale);
+        }
+        self.flight = None;
+        self.sms = None;
+        Ok(())
     }
 
     pub fn reconcile(&mut self, ticket: Ticket, outcome: Outcome) -> Result<(), Error> {

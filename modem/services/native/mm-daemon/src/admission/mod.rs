@@ -16,7 +16,6 @@ use std::time::Duration;
 #[allow(dead_code, unused_imports)]
 #[path = "../../../src/bin/ofono_owner/activation.rs"]
 mod activation;
-#[allow(dead_code)]
 #[path = "../../../src/bin/shared/drop_in.rs"]
 mod drop_in;
 mod paired;
@@ -221,6 +220,26 @@ pub struct Admission {
 }
 
 impl Admission {
+    /// Real files below a synthetic root, without systemd and an adapter.
+    #[cfg(all(test, feature = "service", not(feature = "guest")))]
+    pub(crate) fn bench() -> Self {
+        Self {
+            profile: service::bench_profile(),
+            manager: String::new(),
+            pid: std::process::id(),
+            seal: None,
+            pair: None,
+        }
+    }
+
+    /// The same, and the data interface has not appeared yet.
+    #[cfg(all(test, feature = "service", not(feature = "guest")))]
+    pub(crate) fn bench_without_link() -> Self {
+        let mut this = Self::bench();
+        this.profile.wait_for_link();
+        this
+    }
+
     pub fn open(bus: &Connection, root: &Path, socket: &str, uid: u32) -> Result<Self> {
         let mut profile = service::Profile::load(root, uid)?;
         crate::stage("bus");
@@ -313,6 +332,18 @@ impl Admission {
     }
     pub fn waiting_for_pair(&self) -> bool {
         self.pair.as_ref().is_some_and(paired::Pair::waiting)
+    }
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub fn adapter_missed(&self) {
+        if let Some(pair) = &self.pair {
+            pair.missed();
+        }
+    }
+    /// One card is in the phone and the other slot is empty. The adapter
+    /// binds itself to two lines only, so there is nothing to wait for.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub fn one_card(&self) -> bool {
+        self.pair.as_ref().is_some_and(paired::Pair::one_card)
     }
     /// MM may act on the modem: the startup window is over.
     #[cfg(not(feature = "guest"))]

@@ -1,0 +1,23 @@
+# A unit of the user's session. The modem service owns the socket.
+[Unit]
+Description=Sound of calls over Wi-Fi
+After=pipewire-pulse.service
+# Not for the session of a greeter.
+ConditionUser=!@system
+StartLimitIntervalSec=0
+
+[Service]
+Environment=LD_LIBRARY_PATH=/usr/lib/a22x-wifi-voice
+ExecStart=/usr/lib/a22x-wifi-voice/a22x-wifi-voice /run/a22x-wifi-voice
+# It waits for the socket itself, and ends with the modem service.
+Restart=always
+# At once the first time: a call may be waiting for its sound.
+RestartSec=100ms
+RestartSteps=6
+RestartMaxDelaySec=5
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=default.target

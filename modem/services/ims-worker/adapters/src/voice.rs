@@ -26,7 +26,8 @@ pub fn outgoing(
         mode,
         now_ns,
         true,
-        normalized.filter(|n| ims_dialplan::is_e164(n)),
+        // A line with several calls also calls the server of a conference.
+        normalized.filter(|n| ims_dialplan::is_e164(n) || multi && worker::wire::address(n)),
     )
 }
 
@@ -144,6 +145,22 @@ pub fn answer_sdp(me: Ipv6Addr, sdp_id: u64, offer: &str) -> Result<String, Erro
         offer,
         true,
     )
+}
+
+/// The answer to an offer inside a conversation. `origin` is the number and
+/// the version of our session.
+pub fn answer_update(
+    me: Ipv6Addr,
+    (sdp_id, sdp_ver): (u64, u64),
+    offer: &str,
+    current: &str,
+) -> Result<String, Error> {
+    let mut session = incoming_sdp::Session {
+        me,
+        sdp_id,
+        sdp_ver,
+    };
+    incoming_sdp::answer_update(&mut session, offer, current)
 }
 
 /// Move media and transaction state without cloning SIP/SDP strings. Return

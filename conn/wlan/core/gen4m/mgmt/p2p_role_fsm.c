@@ -145,7 +145,7 @@ uint8_t p2pRoleFsmInit(IN struct ADAPTER *prAdapter,
 
 		cnmTimerInitTimer(prAdapter,
 			&(prP2pRoleFsmInfo->rP2pCsaDoneTimer),
-			(PFN_MGMT_TIMEOUT_FUNC) p2pFsmRunEventCsaDoneTimeOut,
+			p2pFsmRunEventCsaDoneTimeOut,
 			(uintptr_t)prP2pRoleFsmInfo);
 
 #if CFG_ENABLE_PER_STA_STATISTICS_LOG

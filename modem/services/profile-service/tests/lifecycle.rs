@@ -1286,6 +1286,38 @@ fn device_presence_and_exact_marker_are_rechecked_without_an_intermediate_observ
     }
 }
 
+/// The card is pulled while the modem looks its home network up. The request
+/// only reads, so the owner gives it up. The next card starts afresh.
+#[test]
+fn a_lookup_of_a_pulled_card_can_be_given_up_and_the_next_card_starts() {
+    let mut service = Service::new(true);
+    let _ = service.bind(OWNER).unwrap();
+    let (now, s) = (clock(NOW), snapshot());
+    let inspect = service.observe(OWNER, now, s).unwrap().ticket.unwrap();
+    let mut cut = reply();
+    cut.head = 8;
+    cut.receipts[1] = cut.receipts[0];
+    let lookup = Lookup::Absent;
+    let mut step = |ticket, done| service.complete(ticket, now, done, s).unwrap().ticket;
+    let claim = step(inspect, Completion::Inspected { cut, lookup }).unwrap();
+    let begin = step(claim, Completion::Claimed(Outcome::Confirmed)).unwrap();
+    assert!(step(begin, Completion::Begun(Outcome::Confirmed)).is_none());
+
+    let out = service.interrupt(OWNER).unwrap();
+    assert!(out.ticket.is_none());
+    let left = service.unresolved().unwrap();
+    assert!(left == begin && left.effect() == Effect::Begin);
+    let out = service.reconcile(left, Outcome::Rejected).unwrap();
+    assert!(out.ticket.is_none() && !service.uncertain());
+    let next = Binding {
+        generation: 2,
+        ..OWNER
+    };
+    let _ = service.bind(next).unwrap();
+    let first = service.observe(next, now, s).unwrap().ticket.unwrap();
+    assert!(matches!(first.effect(), Effect::Inspect));
+}
+
 #[test]
 fn rejected_registration_reason_belongs_only_to_the_live_line() {
     let mut service = Service::new(true);
@@ -1303,4 +1335,333 @@ fn rejected_registration_reason_belongs_only_to_the_live_line() {
     let clear = service.interrupt(OWNER).unwrap();
     assert!(clear.home == HomeChange::Clear && clear.profile_note().is_none());
     assert!(service.diagnosis().is_none());
+}
+
+fn packet_access(cs: u8, ps: u8, act: u8, event: u64) -> Snapshot {
+    let mut s = snapshot();
+    let row = format!("version=2 run_ns=1000000000 channel=195 boundary=1 card_event=3 cs_event=6 ps_event={event} epoch=1 events={event} status=READY cs={cs} ps={ps} cs_act=33 ps_act={act}\n");
+    s.current = Observation::parse(row.as_bytes()).unwrap();
+    s.evidence.crosscheck = Some(s.current);
+    s
+}
+
+#[test]
+fn retained_nr_only_reuses_an_existing_selection_without_a_profile_ticket() {
+    for enabled in [false, true] {
+        for code in [2, 6] {
+            let mut service = Service::new(enabled);
+            restore(&mut service, INPUTS);
+            let home = service.home().unwrap();
+            let s = packet_access(code, code, 36, 7);
+            let at = clock(NOW + SEC);
+            let update = service.observe(OWNER, at, s).unwrap();
+            assert!(update.ticket.is_none() && update.cancel.is_none());
+            assert!(update.home == HomeChange::None && service.home() == Some(home));
+            assert_eq!(service.registration(), Registration::Wait);
+            assert_eq!(service.gate(), Gate::Registration);
+            assert!(service.apn(OWNER).is_none());
+            assert!(
+                service.retained_nr_apn(OWNER, s.current).is_some(),
+                "data on the same PS 36"
+            );
+            assert!(service.pending().is_none());
+        }
+    }
+}
+
+#[test]
+fn retained_nr_is_exactly_live_ps_nr_without_a_circuit_conflict() {
+    for act in [1, 2, 3, 33, 34, 35, 36, 37, 255] {
+        for cs in [1, 2, 6] {
+            for ps in [1, 2, 6] {
+                let mut service = Service::new(false);
+                restore(&mut service, INPUTS);
+                let s = packet_access(cs, ps, act, 7);
+                let update = service.observe(OWNER, clock(NOW + SEC), s).unwrap();
+                assert!(update.ticket.is_none() && update.cancel.is_none());
+                let consistent = matches!(ps, 2 | 6) && (cs == 1 || cs == ps);
+                assert_eq!(
+                    service.retained_nr_apn(OWNER, s.current).is_some(),
+                    act == 36 && consistent,
+                    "cs {cs} ps {ps} act {act}"
+                );
+                assert_eq!(
+                    service.apn(OWNER).is_some(),
+                    matches!(act, 1..=3 | 33) && consistent
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn retained_nr_does_not_restore_stale_evidence_or_open_a_cold_profile() {
+    let now = clock(NOW + SEC);
+    let s = packet_access(2, 2, 36, 7);
+    let mut cold = Service::new(true);
+    let bound = cold.bind(OWNER).unwrap();
+    assert!(bound.ticket.is_none());
+    let observed = cold.observe(OWNER, now, s).unwrap();
+    assert!(observed.ticket.is_none() && observed.cancel.is_none());
+    assert!(cold.home().is_none() && cold.retained_nr_apn(OWNER, s.current).is_none());
+    for case in 0..15 {
+        let mut service = Service::new(false);
+        restore(&mut service, INPUTS);
+        let mut cut = s;
+        match case {
+            0 => cut.evidence.crosscheck = None,
+            1 => cut.evidence.same_bus_owned = false,
+            2 => cut.evidence.wake_offset_ns = Some(100_000_000),
+            3 => cut.evidence.legacy.data_enabled = false,
+            4 => cut.evidence.legacy.no_apn_override = false,
+            5 => cut.evidence.registration_count = Some(0),
+            6 => cut.evidence.objects = false,
+            7 => cut.evidence.lost = Some(1),
+            8 => cut.evidence.current_line = false,
+            9 => cut.evidence.port_ready = false,
+            10 => cut.evidence.no_flight = false,
+            11 => cut.evidence.awake = false,
+            12 => cut.evidence.observed_generation = Some(2),
+            13 => cut.evidence.crosscheck = Some(packet_access(2, 2, 36, 8).current),
+            _ => {
+                cut.evidence.line_generation = Some(2);
+                cut.evidence.observed_generation = Some(2);
+            }
+        }
+        let update = service.observe(OWNER, now, cut).unwrap();
+        assert!(update.ticket.is_none());
+        assert!(
+            service.retained_nr_apn(OWNER, s.current).is_none(),
+            "case {case}"
+        );
+    }
+}
+
+#[test]
+fn retained_nr_is_revoked_on_policy_change_or_interruption() {
+    let mut service = Service::new(false);
+    restore(&mut service, INPUTS);
+    let now = clock(NOW + SEC);
+    let s = packet_access(2, 2, 36, 7);
+    assert!(service.observe(OWNER, now, s).unwrap().ticket.is_none());
+    assert!(service.retained_nr_apn(OWNER, s.current).is_some());
+    let replacement = Binding {
+        generation: OWNER.generation + 1,
+        ..OWNER
+    };
+    assert!(service.retained_nr_apn(replacement, s.current).is_none());
+    for other in [packet_access(2, 2, 36, 8), packet_access(2, 2, 33, 7)] {
+        assert!(service.retained_nr_apn(OWNER, other.current).is_none());
+    }
+    assert!(service.policy_changed(now).unwrap().ticket.is_none());
+    assert!(service.retained_nr_apn(OWNER, s.current).is_none());
+    assert!(service.observe(OWNER, now, s).unwrap().ticket.is_none());
+    assert!(service.retained_nr_apn(OWNER, s.current).is_some());
+    service.interrupt_registration(OWNER).unwrap();
+    assert!(service.retained_nr_apn(OWNER, s.current).is_none());
+    let changed = packet_access(2, 2, 33, 8);
+    assert!(service
+        .observe(OWNER, now, changed)
+        .unwrap()
+        .ticket
+        .is_none());
+    assert!(service.retained_nr_apn(OWNER, s.current).is_none());
+    assert!(service.apn(OWNER).is_some());
+}
+
+#[test]
+fn retained_nr_preserves_the_secondary_dwell_and_final_lane_checks() {
+    use a22x_network_core as net;
+    for code in [2, 6] {
+        let s = packet_access(code, code, 36, 7);
+        let mut service = Service::new(false);
+        restore(&mut service, INPUTS);
+        let lane = net::Lane {
+            slot: Slot::One,
+            phase: 5,
+            want: 0,
+            step: 0,
+            fail: 0,
+            switches: 1,
+        };
+        let current = net::View {
+            lane: Some(lane),
+            selected: Some(Slot::Two),
+            present: true,
+            blocked: false,
+            secondary: Some(net::Secondary {
+                card: OWNER,
+                ready: true,
+                packet_state: code.into(),
+                rat: net::PacketRat::Standalone,
+                profile: net::ProfileWork::Resolved(OWNER),
+            }),
+        };
+        assert_eq!(current.secondary.unwrap().dwell_ms(), 500);
+        for case in 0..7 {
+            let start = (100 + 20 * case) * SEC;
+            let mut network = net::State::default();
+            for (serial, now) in [(1, start), (2, start + SEC / 2 - 1), (3, start + SEC / 2)] {
+                let update = service.observe(OWNER, clock(now), s).unwrap();
+                assert!(update.ticket.is_none() && service.apn(OWNER).is_none());
+                let mut next = current;
+                let mut apn = service.retained_nr_apn(OWNER, s.current);
+                assert!(apn.is_some());
+                if serial == 3 {
+                    match case {
+                        0 => {}
+                        1 => next.selected = Some(Slot::One),
+                        2 => next.blocked = true,
+                        3 => next.secondary.as_mut().unwrap().card.generation += 1,
+                        4 => next.secondary.as_mut().unwrap().packet_state = 1,
+                        5 => next.lane.as_mut().unwrap().switches += 1,
+                        _ => apn = service.apn(OWNER),
+                    }
+                }
+                let request = net::Request {
+                    current,
+                    confirmed: Some(next),
+                    apn,
+                    session: true,
+                    ..Default::default()
+                };
+                let result = network.prepare(OWNER, serial, now, request).unwrap();
+                if case == 0 && serial == 3 {
+                    let net::Intent::Switch {
+                        op,
+                        from,
+                        apn: Some(_),
+                    } = result
+                    else {
+                        panic!("expected one selection for the confirmed packet lane");
+                    };
+                    assert_eq!((op.binding, from), (OWNER, lane));
+                } else {
+                    assert!(matches!(result, net::Intent::Idle));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cold_secondary_sa_does_not_infer_a_home_from_serving_packet_registration() {
+    use a22x_network_core as net;
+    for enabled in [true, false] {
+        for code in [2, 6] {
+            for cs in [1, 2, 6] {
+                let mut s = Service::new(enabled);
+                let mut network = net::State::default();
+                let _ = s.bind(OWNER).unwrap();
+                let obs = packet_access(cs, code, 36, 7);
+                for delay in [0, 1, 20, 60, 120] {
+                    let update = s.observe(OWNER, clock(NOW + delay * SEC), obs).unwrap();
+                    assert!(update.ticket.is_none() && update.cancel.is_none());
+                    assert!(update.home == HomeChange::None && s.home().is_none());
+                    assert_eq!(s.registration(), Registration::Wait);
+                    assert_eq!(s.gate(), Gate::Registration);
+                    assert!(s.pending().is_none() && s.apn(OWNER).is_none());
+                    assert!(s.retained_nr_apn(OWNER, obs.current).is_none());
+                    let current = net::View {
+                        selected: Some(Slot::Two),
+                        present: true,
+                        blocked: false,
+                        lane: Some(net::Lane {
+                            slot: Slot::One,
+                            phase: 5,
+                            want: 0,
+                            step: 0,
+                            fail: 0,
+                            switches: 0,
+                        }),
+                        secondary: Some(net::Secondary {
+                            card: OWNER,
+                            ready: true,
+                            packet_state: code.into(),
+                            rat: net::PacketRat::Standalone,
+                            profile: net::ProfileWork::Pending,
+                        }),
+                    };
+                    let request = net::Request {
+                        current,
+                        confirmed: Some(current),
+                        apn: s.retained_nr_apn(OWNER, obs.current),
+                        ..Default::default()
+                    };
+                    assert!(matches!(
+                        network.prepare(OWNER, delay + 1, NOW + delay * SEC, request),
+                        Ok(net::Intent::Idle)
+                    ));
+                    assert_eq!(network.deadline_ns(), None);
+                }
+                // A new CS code also requires its own new event.
+                let mut allowed = snapshot();
+                let updated=format!("version=2 run_ns=1000000000 channel=195 boundary=1 card_event=3 cs_event=8 ps_event=9 epoch=1 events=9 status=READY cs={code} ps={code} cs_act=33 ps_act=33\n");
+                allowed.current = Observation::parse(updated.as_bytes()).unwrap();
+                allowed.evidence.crosscheck = Some(allowed.current);
+                let new = s.observe(OWNER, clock(NOW + 121 * SEC), allowed).unwrap();
+                assert!(matches!(
+                    new.ticket.map(|t| t.effect()),
+                    Some(Effect::Inspect)
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn cold_diagnostic_rejects_stale_or_partial_sa_and_changes_no_timer() {
+    const UNKNOWN: &str = "home network unknown";
+    for code in [2, 6] {
+        for case in [
+            "fresh", "missing", "newer", "owner", "witness", "manual", "blocked", "busy",
+            "conflict", "stopped", "changed", "legacy", "lte", "weak",
+        ] {
+            let mut s = Service::new(false);
+            let _ = s.bind(OWNER).unwrap();
+            let mut binding = OWNER;
+            let mut sample = packet_access(code, code, 36, 7);
+            let mut current = Some(sample.current);
+            match case {
+                "fresh" | "stopped" | "changed" => {}
+                "missing" => current = None,
+                "newer" => current = Some(packet_access(code, code, 36, 8).current),
+                "owner" => binding.generation += 1,
+                "witness" => sample.evidence.crosscheck = None,
+                "manual" => sample.evidence.legacy.no_apn_override = false,
+                "blocked" => sample.evidence.legacy.data_enabled = false,
+                "busy" => sample.evidence.idle = false,
+                "conflict" => sample = packet_access(8 - code, code, 36, 7),
+                "legacy" => sample = packet_access(code, code, 2, 7),
+                "lte" => sample = packet_access(code, code, 33, 7),
+                "weak" => sample = packet_access(code, code, 37, 7),
+                _ => unreachable!(),
+            }
+            if matches!(case, "conflict" | "legacy" | "lte" | "weak") {
+                current = Some(sample.current);
+            }
+            let _ = s.observe(OWNER, clock(NOW), sample).unwrap();
+            if case == "stopped" {
+                s.interrupt_registration(OWNER).unwrap();
+            }
+            if case == "changed" {
+                let _ = s.policy_changed(clock(NOW)).unwrap();
+            }
+            let prior = (s.pending(), s.deadline_ns(), s.gate(), s.registration());
+            for _ in 0..3 {
+                assert_eq!(
+                    s.pending_home_reason(binding, current),
+                    if case == "fresh" {
+                        "packet SA without confirmed home"
+                    } else {
+                        UNKNOWN
+                    },
+                    "{case}"
+                );
+                assert!(prior == (s.pending(), s.deadline_ns(), s.gate(), s.registration()));
+                assert!(s.home().is_none() && s.apn(OWNER).is_none());
+                assert!(s.retained_nr_apn(OWNER, sample.current).is_none());
+            }
+        }
+    }
 }

@@ -206,6 +206,8 @@ fn preserve(dir: &Files, live: &Value, history: &mut Value, kind: &str) -> io::R
 pub(crate) struct Tick {
     pub delay: Duration,
     pub wrote: bool,
+    /// The driver's state differs from the previous tick.
+    pub changed: bool,
 }
 
 impl Collector {
@@ -254,8 +256,10 @@ impl Collector {
             return Ok(Tick {
                 delay,
                 wrote: false,
+                changed: false,
             });
         }
+        let changed = self.live != state;
         let live = self.layout.sample(clock, &state);
         if let Some(instance) = state.text("instance") {
             if state.get("presence").text("identifier") == Some("READ")
@@ -274,6 +278,10 @@ impl Collector {
         self.stamp = self.runtime.stamp(CURRENT)?;
         self.written = clock.ns;
         self.live = state;
-        Ok(Tick { delay, wrote: true })
+        Ok(Tick {
+            delay,
+            wrote: true,
+            changed,
+        })
     }
 }

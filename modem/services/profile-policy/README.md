@@ -102,6 +102,12 @@ and `apn` elements in Android contribute MCC and MNC digits. Missing index
 data or an invalid key rejects the complete operation. A verified empty
 index is valid. Cache the resulting set only for the same input generation.
 
+Check the components separately before combining them. MCC has three ASCII
+digits and MNC has two or three. Keep leading zeroes. A malformed row is
+ignored even when concatenation alone would have produced a plausible key.
+The differential suite checks this intentional correction separately from the
+legacy result and keeps the original parser checks for every input.
+
 The shared parser accepts UTF-8 and rejects DTDs. This is stricter than
 ElementTree on some inputs. A case-insensitive entity declaration marker
 also invalidates a document, including inside comments. Parsing a malformed

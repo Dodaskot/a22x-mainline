@@ -1,16 +1,21 @@
 use super::*;
 use worker::service::Intent;
 
-struct Bridge<'a, P> {
-    ledger: &'a mut Ledger,
-    epoch: u64,
-    now: u64,
-    online: bool,
-    port: &'a mut P,
-    out: &'a mut Vec<Output>,
+pub(super) struct Bridge<'a, P> {
+    pub ledger: &'a mut Ledger,
+    pub epoch: u64,
+    pub now: u64,
+    pub online: bool,
+    pub port: &'a mut P,
+    pub out: &'a mut Vec<Output>,
 }
 impl<P: Ports> Bridge<'_, P> {
-    fn attempt(&mut self, source: Source, answer: bool, packet: &str) -> Result<(), Error> {
+    pub(super) fn attempt(
+        &mut self,
+        source: Source,
+        answer: bool,
+        packet: &str,
+    ) -> Result<(), Error> {
         if !self.ledger.unknown.is_empty() {
             return Err(Error::Aborted);
         }
@@ -138,6 +143,10 @@ impl Dispatcher {
                 }
                 self.ready = true;
                 out.push(Output::Publish(event));
+                // In front of the registration and of every call.
+                if let Some(plan) = self.cp.settle() {
+                    self.enqueue(ControlJob::Settle, plan, out, ports)?
+                }
             }
             EventKind::Registration(action) => self.registration(action, ports, out)?,
             EventKind::Voice { dialog, action } => self.voice(dialog, action, ports, out)?,
@@ -190,6 +199,7 @@ impl Dispatcher {
             }
             EventKind::Exited { .. } => {
                 self.exited = true;
+                self.forget(|job| !matches!(job, ControlJob::Voice { .. }));
                 self.online = false;
                 self.ready = false;
                 out.push(Output::Publish(event));
@@ -259,12 +269,13 @@ impl Dispatcher {
                 });
             }
             Action::Unregistered { epoch, reason } => {
-                if self.epoch != *epoch {
+                if self.cleanup_epoch() != *epoch {
                     return Err(Error::Stale);
                 }
                 if self.engine_open {
                     self.engines.retire_subscription(*epoch)?;
                 }
+                self.sms_close(out);
                 self.online = false;
                 self.granted = false;
                 self.confirmed = false;
@@ -275,18 +286,22 @@ impl Dispatcher {
                 return Ok(());
             }
             Action::Close { epoch, stopped } => {
-                if self.epoch != *epoch {
+                if self.cleanup_epoch() != *epoch {
                     return Err(Error::Stale);
                 }
                 if let Some(exchange) = self.exchange.as_ref() {
                     self.cancel(exchange.ticket, out)?
                 }
+                self.sms_close(out);
                 self.online = false;
                 self.subscription = false;
                 if *epoch != 0 && self.engine_open {
                     self.with_bridge(ports, out, |eng, b| eng.close(b.epoch, b))?;
                 }
                 self.epoch = 0;
+                self.forget(|job| {
+                    matches!(job, ControlJob::Opening { .. } | ControlJob::Confirm { .. })
+                });
                 self.engine_open = false;
                 self.setup_failed = false;
                 self.granted = false;
@@ -320,7 +335,10 @@ impl Dispatcher {
                 ticket,
                 deadline_ns,
             },
-            _ => ControlJob::Lifecycle,
+            Action::ApplicationStart | Action::ClearRegistered => {
+                ControlJob::Opening { issued: false }
+            }
+            _ => ControlJob::Closing,
         };
         match adapters::control_plan(&action, self.wall) {
             Ok(Some(plan)) => self.enqueue(job, plan, out, ports),
@@ -410,6 +428,9 @@ impl Dispatcher {
                 return Ok(());
             }
         }
+        if self.sms_packet(text, ports, out) || self.uncertain().is_some() {
+            return Ok(());
+        }
         if self.with_bridge(ports, out, |eng, b| eng.ussi_packet(epoch, b.now, text, b))
             || self.uncertain().is_some()
         {
@@ -426,6 +447,7 @@ impl Dispatcher {
         if self.uncertain().is_some() {
             return Ok(());
         }
+        self.run_again(ports, out)?;
         if self.cp.deadline_ns().is_some_and(|t| t <= self.now) {
             self.control(None, ports, out)?;
         }
@@ -447,6 +469,9 @@ impl Dispatcher {
             .is_some_and(|t| t <= self.now)
         {
             self.with_bridge(ports, out, |eng, b| eng.expire(b.now, b));
+        }
+        if self.uncertain().is_none() && self.engine_open {
+            self.sms_tick(ports, out);
         }
         if self.uncertain().is_none() {
             self.voice_tick(ports, out)?;

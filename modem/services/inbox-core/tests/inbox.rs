@@ -74,6 +74,81 @@ fn hex(raw: &[u8]) -> String {
     out
 }
 
+#[test]
+fn voicemail_dcs_only_honours_the_six_complete_voice_encodings() {
+    for dcs in 0..=u8::MAX {
+        let mut raw = frame("", &[]);
+        raw[13] = dcs;
+        let got = decode(&raw).unwrap().unwrap().indication;
+        let expected = match dcs {
+            0xc0 | 0xd0 | 0xe0 => Some(Indication {
+                voicemail: Voicemail::Count(0),
+                store: dcs != 0xc0,
+            }),
+            0xc8 | 0xd8 | 0xe8 => Some(Indication {
+                voicemail: Voicemail::Waiting,
+                store: dcs != 0xc8,
+            }),
+            _ => None,
+        };
+        assert_eq!(got, expected);
+    }
+}
+
+#[test]
+fn voicemail_udh_counts_override_the_coding_scheme_and_preserve_store_requests() {
+    for count in 0..=u8::MAX {
+        for kind in [0, 0x80] {
+            for dcs in [8, 0xc0, 0xc8, 0xd0, 0xd8, 0xe0, 0xe8] {
+                let mut raw = frame("", &[1, 2, kind, count]);
+                raw[13] = dcs;
+                if matches!(dcs, 0xc0 | 0xc8 | 0xd0 | 0xd8) {
+                    // Five UDH octets occupy six septets including two fill bits.
+                    raw.push(0);
+                    raw[5] += 1;
+                    raw[21] = 6;
+                }
+                assert_eq!(
+                    decode(&raw).unwrap().unwrap().indication,
+                    Some(Indication {
+                        voicemail: Voicemail::Count(count),
+                        store: kind == 0x80 || matches!(dcs, 0xd0 | 0xd8 | 0xe0 | 0xe8)
+                    })
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn voicemail_ignores_ambiguous_multipart_port_and_non_voice_indications() {
+    for ies in [
+        &[1, 2, 0x20, 1][..],
+        &[1, 2, 1, 1],
+        &[1, 2, 7, 1],
+        &[1, 1, 0],
+        &[1, 3, 0, 1, 2],
+        &[1, 2, 0, 3, 1, 2, 0, 1],
+        &[1, 2, 0, 5, 0x23, 1, 0],
+        &[1, 2, 0, 5, 4, 2, 0, 1],
+        &[1, 2, 0, 5, 0, 3, 1, 2, 1],
+        &[0x23, 1, 0],
+    ] {
+        let mut raw = frame("test", ies);
+        raw[13] = 0xe8;
+        let decoded = decode(&raw).unwrap().unwrap();
+        assert_eq!(decoded.indication, None);
+        assert_eq!(decoded.text, "test");
+    }
+    let mut raw = frame("test", &[]);
+    raw[13] = 0xe8;
+    raw[12] = 0x40;
+    assert_eq!(decode(&raw).unwrap().unwrap().indication, None);
+    raw[12] = 0;
+    raw[21] -= 2;
+    assert_eq!(decode(&raw).unwrap().unwrap().indication, None);
+}
+
 fn entry<'a>(name: &'a str, text: &str, ies: &[u8]) -> Entry<'a> {
     Entry::from_pdu(name, NOW.realtime_ns, &frame(text, ies))
         .unwrap()

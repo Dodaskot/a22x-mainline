@@ -20,6 +20,7 @@ RestartSec=1
 RestartSteps=5
 RestartMaxDelaySec=60
 RestartPreventExitStatus=78
+TimeoutStopSec=100
 
 [Install]
 WantedBy=multi-user.target

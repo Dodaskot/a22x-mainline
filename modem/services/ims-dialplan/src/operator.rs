@@ -5,13 +5,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 #[derive(Default)]
-pub(super) struct Names(BTreeMap<[u8; 6], (usize, Option<Arc<str>>)>);
+pub(super) struct Names(
+    BTreeMap<[u8; 6], (usize, Option<Arc<str>>)>,
+    // None: the providers of this network name different numbers.
+    BTreeMap<[u8; 6], Option<Arc<str>>>,
+);
 
 impl Names {
-    pub(super) fn lookup(&self, code: &str) -> Option<&str> {
+    fn key(code: &str) -> [u8; 6] {
         let mut key = [0; 6];
         key[..code.len()].copy_from_slice(code.as_bytes());
-        self.0.get(&key)?.1.as_deref()
+        key
+    }
+
+    pub(super) fn lookup(&self, code: &str) -> Option<&str> {
+        self.0.get(&Self::key(code))?.1.as_deref()
+    }
+
+    pub(super) fn voicemail(&self, code: &str) -> Option<&str> {
+        self.1.get(&Self::key(code))?.as_deref()
     }
 }
 
@@ -22,6 +34,8 @@ struct Provider {
     malformed_at: Option<usize>,
     name: Option<String>,
     capturing: bool,
+    mailboxes: Vec<String>,
+    mailbox_open: bool,
 }
 
 #[derive(Default)]
@@ -42,6 +56,8 @@ impl Builder {
                     malformed_at: None,
                     name: None,
                     capturing: false,
+                    mailboxes: Vec::new(),
+                    mailbox_open: false,
                 });
                 return;
             }
@@ -54,12 +70,17 @@ impl Builder {
                 // ElementTree findtext takes only the first direct name's
                 // initial text, including any consecutive CDATA fragments.
                 p.capturing = false;
+                p.mailbox_open = false;
                 if node.namespace.is_some() {
                     return;
                 }
                 if node.name == "name" && node.depth == p.depth + 1 && p.name.is_none() {
                     p.name = Some(String::new());
                     p.capturing = true;
+                }
+                if node.name == "voicemail" {
+                    p.mailboxes.push(String::new());
+                    p.mailbox_open = true;
                 }
                 // Count occurrences, not distinct codes. A nested provider
                 // is always outranked by its earlier, inclusive parent.
@@ -78,11 +99,19 @@ impl Builder {
                     }
                 }
             }
+            Event::Text(text) if p.mailbox_open => {
+                if let Some(number) = p.mailboxes.last_mut().filter(|n| n.len() <= 32) {
+                    number.push_str(text);
+                }
+            }
             Event::End { depth } if *depth == p.depth => {
                 let provider = self.provider.take().unwrap();
                 self.insert(provider, rows);
             }
-            Event::End { .. } => p.capturing = false,
+            Event::End { .. } => {
+                p.capturing = false;
+                p.mailbox_open = false;
+            }
             _ => {}
         }
     }
@@ -99,6 +128,19 @@ impl Builder {
                 keys.retain(|key| valid.contains(key));
             } else {
                 self.eligible = Some(valid);
+            }
+        }
+        for number in p.mailboxes.iter().map(|n| n.trim()) {
+            if number.is_empty() || number.len() > 32 {
+                continue;
+            }
+            for row in &rows[p.first..] {
+                let known = self
+                    .names
+                    .1
+                    .entry(row.plmn)
+                    .or_insert_with(|| Some(number.into()));
+                known.take_if(|n| **n != *number);
             }
         }
         let name = p
@@ -118,6 +160,7 @@ impl Builder {
     pub(super) fn finish(mut self) -> Names {
         if let Some(keys) = self.eligible {
             self.names.0.retain(|key, _| keys.contains(key));
+            self.names.1.retain(|key, _| keys.contains(key));
         }
         self.names
     }
@@ -156,6 +199,30 @@ mod tests {
         );
         assert_eq!(ambiguous.home_plmn("001010"), None);
         assert_eq!(ambiguous.operator("001010"), "001010");
+    }
+
+    #[test]
+    fn a_voicemail_number_needs_one_answer_for_the_exact_network() {
+        let xml = br#"<serviceproviders><country code="de">
+            <provider><name>A</name><gsm><network-id mcc="001" mnc="01"/>
+            <network-id mcc="001" mnc="02"/><voicemail> 4321 </voicemail></gsm></provider>
+            <provider><name>B</name><gsm><network-id mcc="001" mnc="01"/></gsm></provider>
+            <provider><name>C</name><gsm><network-id mcc="001" mnc="02"/>
+            <voicemail>8765</voicemail></gsm></provider>
+            <provider><name>D</name><gsm><network-id mcc="001" mnc="02"/>
+            <voicemail>4321</voicemail></gsm></provider>
+            <provider><name>E</name><gsm><network-id mcc="001" mnc="03"/>
+            <voicemail/><visual-voicemail><destination-number>99</destination-number>
+            </visual-voicemail></gsm></provider></country></serviceproviders>"#;
+        let plan = DialPlan::from_xml(Some(xml), None);
+        // A provider without a number does not contradict the other one.
+        assert_eq!(plan.voicemail("00101"), Some("4321"));
+        assert_eq!(plan.voicemail("00102"), None);
+        for none in ["00103", "00104", "0010", "001010", "", "00101x"] {
+            assert_eq!(plan.voicemail(none), None, "{none}");
+        }
+        assert_eq!(plan.operator("00101"), "A");
+        assert_eq!(DialPlan::from_xml(None, None).voicemail("00101"), None);
     }
 
     #[test]

@@ -32,6 +32,8 @@ pub(crate) enum Step {
     /// Ask SIM2 for its identity, then report with `asked`.
     Ask,
     Give(Box<[u8; BODY]>),
+    /// No profile is kept for this card. Its network by five and six digits.
+    Fresh([u8; 6]),
     Store,
 }
 
@@ -99,10 +101,7 @@ impl Early {
                 if !std::mem::replace(&mut self.loaded, true) {
                     self.record = load(root, uid);
                 }
-                if self.record.is_some() {
-                    return Step::Ask;
-                }
-                self.phase = Phase::Done;
+                return Step::Ask;
             }
             Phase::Asked { floor, since } => match identity(sec, floor) {
                 Some(id) => {
@@ -110,6 +109,9 @@ impl Early {
                     let key = fingerprint(root, id);
                     if let Some((_, body)) = self.record.take().filter(|(k, _)| *k == key) {
                         return Step::Give(body);
+                    }
+                    if let Some(digits) = network(id) {
+                        return Step::Fresh(digits);
                     }
                 }
                 None if v.now_ns.saturating_sub(since) >= ANSWER_NS => self.phase = Phase::Done,
@@ -142,6 +144,11 @@ impl Early {
         Step::Keep
     }
 
+    /// Another card is in the slot. What led to LTE is learned anew.
+    pub(crate) fn changed(&mut self) {
+        self.store = Phase::New;
+    }
+
     pub(crate) fn asked(&mut self, sec: &str, now_ns: u64) {
         let next = Phase::Asked {
             floor: head(sec),
@@ -169,10 +176,37 @@ pub(crate) fn head(sec: &str) -> u32 {
 
 /// A newer answer of SIM2 to the identity request, as its raw text.
 fn identity(sec: &str, floor: u32) -> Option<&str> {
+    answer(sec, floor, "ipc1")
+}
+
+fn answer<'a>(sec: &'a str, floor: u32, port: &str) -> Option<&'a str> {
     rows(sec)
-        .filter(|r| r.0 > floor && r.1 == "ipc1" && r.2 == "0a02/2" && r.3.len() >= 14)
+        .filter(|r| r.0 > floor && r.1 == port && r.2 == "0a02/2" && r.3.len() >= 14)
         .last()
         .map(|r| r.3)
+}
+
+/// The network which a card names in a newer answer of its slot.
+pub(crate) fn card_network(sec: &str, floor: u32, second: bool) -> Option<[u8; 6]> {
+    network(answer(sec, floor, if second { "ipc1" } else { "ipc0" })?)
+}
+
+/// The five and the six digits with which a card names its network. Nothing
+/// of the subscriber's own number is taken out of the answer.
+fn network(answer: &str) -> Option<[u8; 6]> {
+    let text = answer.as_bytes();
+    let count = usize::from_str_radix(std::str::from_utf8(text.get(..2)?).ok()?, 16).ok()?;
+    if !(6..=15).contains(&count) {
+        return None;
+    }
+    let mut out = [0; 6];
+    for (digit, pair) in out.iter_mut().zip(text.get(2..14)?.as_chunks::<2>().0) {
+        if pair[0] != b'3' || !pair[1].is_ascii_digit() {
+            return None;
+        }
+        *digit = pair[1];
+    }
+    Some(out)
 }
 
 /// The card and the settings the profile was made from. Only this digest is
@@ -301,6 +335,29 @@ mod tests {
     }
 
     #[test]
+    fn the_network_of_a_card_comes_from_its_own_newer_answer() {
+        let sec = "3 900 ipc1 0a02/2 0f323632303137303030303030303030\n\
+                   4 901 ipc0 0a02/2 0f323632303237303030303030303030\n\
+                   5 902 ipc0 0a02/3 0f323632303337303030303030303030\n";
+        assert_eq!(card_network(sec, 3, false), Some(*b"262027"));
+        assert_eq!(card_network(sec, 4, false), None);
+        assert_eq!(card_network(sec, 2, true), Some(*b"262017"));
+        for bad in [
+            "05323632303237",
+            "10323632303237",
+            "0f3236323032",
+            "0f326132303237",
+            "zz323632303237",
+        ] {
+            assert_eq!(
+                card_network(&format!("9 1 ipc0 0a02/2 {bad}\n"), 0, false),
+                None,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn a_working_profile_returns_to_the_same_card_before_its_radio() {
         static BODY_A: [u8; BODY] = [0xa5; BODY];
         let (root, uid) = root("same");
@@ -332,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn another_card_changed_settings_and_a_silent_modem_take_the_ordinary_way() {
+    fn another_card_and_changed_settings_never_get_the_kept_profile() {
         static BODY_B: [u8; BODY] = [0x5a; BODY];
         let (root, uid) = root("other");
         learn(&root, uid, "0f303030303030303033", &BODY_B);
@@ -344,7 +401,7 @@ mod tests {
         ask(&mut early);
         assert_eq!(
             early.step(&view(2), &root, uid, &answer("0f303030303030303034")),
-            Step::Keep
+            Step::Fresh(*b"000000")
         );
         assert!(!early.holds());
         let mut early = Early::default();
@@ -372,11 +429,17 @@ mod tests {
         ask(&mut early);
         assert_eq!(
             early.step(&view(2), &root, uid, &answer("0f303030303030303033")),
-            Step::Keep
+            Step::Fresh(*b"000000")
         );
+        // Never seen before: its profile comes from the tables.
         fs::remove_file(root.join(RECORD)).unwrap();
         let mut early = Early::default();
-        assert_eq!(early.step(&view(0), &root, uid, OLD), Step::Keep);
+        ask(&mut early);
+        assert!(early.holds());
+        assert_eq!(
+            early.step(&view(2), &root, uid, &answer("0f303030303030303033")),
+            Step::Fresh(*b"000000")
+        );
         assert!(!early.holds());
         fs::remove_dir_all(root).unwrap();
     }

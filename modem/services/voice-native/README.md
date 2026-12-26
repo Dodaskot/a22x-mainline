@@ -6,39 +6,74 @@ the speech path for an existing call. The MM service owns call policy, user
 choices, SIM selection and call state. The separate `a22x-callaudio` process
 owns its desktop D-Bus service.
 
-## Native R
+## Speech parameters (trial, off by default)
 
-The R profile requires the explicit `native-r` feature, Rust 1.89 or newer,
-the adjacent `release-pins` crate and the MM daemon's shared SHA-256 module.
-Use the complete source tree. Build the first command for the target platform.
+The modem cancels the echo of the loudspeaker itself. It does so with its
+built-in defaults unless it is given parameters for the output in use. The
+phone's own software gives them with every SPEECH_ON and ROUTING; this helper
+does only if `/var/lib/a22x-modem/speech-params` holds one of these lines:
+
+| Line | Effect |
+| --- | --- |
+| `speaker` | parameters on the loudspeaker, everything else as before |
+| `speaker gains` | also the microphone, line output and modem levels they were made for |
+| `all`, `all gains` | the same for earpiece and wired headset, of their levels only the microphone's. The parameters have a gain of their own, so the sound at the ear can still become louder: try it away from the ear first |
+
+No file, any other text or any failure leaves messages, mixer rows and levels
+byte for byte as they are without this feature. The file is read once per call.
+Bluetooth never gets parameters.
+
+The values are not part of this program. They are read from the phone's own
+`vendor/etc/audio_param_cust/audio_param` (other directories there belong to
+other sales regions), to be placed in `/var/lib/a22x-modem/audio_param`. The
+driver node `aud-param` stores the block in the shared memory of the modem's
+speech engine and answers its place. It takes none unless the modem has reported
+version 3.0 (0x30xx) of the parameters, and none again after a write that the
+memory did not keep. Format and tests: `src/speech.rs`,
+`tests/speech/README.md`.
+
+## Screen at the ear
+
+Every build has the screen worker. While the phone is at the ear the backlight
+is off (`bl_power` 4) and comes back when the phone moves away. Brightness,
+DPMS and the lock state are not touched. All of these must hold:
+
+* Exactly one live call on either SIM, accepted (MM state 4) and with no
+  operation pending. Any other live call, ringing, dialling, waiting or held,
+  keeps the light. Ended calls that an application has not deleted do not count.
+* The audio path itself uses the earpiece and has read the headset jack as
+  empty, and the service reports no speaker and no Bluetooth flag.
+* The sensor reads near and has read far at least once since the voice process
+  started. A covered or stuck sensor therefore never darkens the screen.
+
+The light comes back on far, the end of the call, a route change, a second
+call, a press of the power key, any display power change by someone else, the
+end of any process of the chain, or a lease of six seconds without an answer.
+After the power key it stays on until the sensor has been far again. Phosh uses
+the same far and power key rules for its black layer.
+
+The caller is confirmed without file hashes: the unique owner of the MM name
+runs as root, is the process that was given by the voice process, and is the
+parent of that voice process. Both are held by their /proc directory against
+PID reuse. If one process is killed, its parent or the others give the light
+back. Only SIGKILL of the voice process, the worker and the panel writer at
+the same instant leaves the mask. The power button or the next call removes it.
+
+`tests/ear_session.py ELF` runs whole calls with the real ELF in bubblewrap.
+
+## Native R file admission
+
+The optional `native-r` feature needs Rust 1.89 or newer, the adjacent
+`release-pins` crate and the MM daemon's shared SHA-256 module. It affects only
+Bluetooth: `hfp-select` is accepted after the trusted BOOT
+`/run/a22x/native-r.pins`, the selected receipt, lock, manifest and markers
+have been read. A conflicting `A22X_RUNTIME` fails. The released BOOT is built
+without this feature.
 
 ```sh
 source ./release-env.sh
-cargo build --locked --offline --release -j1 --features native-r
 cargo test --locked --offline --release -j1 --features native-r --bin a22x-voice -- native_r:: --test-threads=1
 ```
-
-In this profile the optional screen worker requires the trusted BOOT
-`/run/a22x/native-r.pins`, the canonical selected receipt and selector lock,
-both component and service executable hashes, the two BOOT helper hashes,
-all five selected markers and the voice and HFP entries in the approved
-runtime manifest. Admission reads these files without launching any service.
-The R build excludes the legacy controller allowlist and hash subprocess.
-For explicitly requested Bluetooth it accepts only the pinned
-`/run/a22x-selected/libexec/a22x-hfp/hfp-select`. A conflicting
-`A22X_RUNTIME` fails. The desktop process keeps the active local user's
-identity.
-
-The worker checks the root MM owner, the MM to voice process relationship,
-the executing images, and the unique MM and SensorProxy names before and
-after a screen request. The current Authority1 bindings and child paths
-must agree with both published SIMs' Voice lists. Only one active,
-non-pending call is eligible. Speaker and all three Bluetooth flags must
-be false. Both sensor properties must be true. The worker drains queued
-changes before granting, checks again on renewal and stops on a failed
-owner or file check. Existing panel checks and the two expiring pipe
-leases still apply. The test filter above uses synthetic in-memory data.
-It does not exercise a live bus, panel, sensor or process tree.
 
 ## Packaging and lifecycle for the default build
 
@@ -56,13 +91,17 @@ It does not exercise a live bus, panel, sensor or process tree.
   `run earpiece`. SIGTERM, SIGHUP and SIGINT request cleanup. The parent
   must observe exit before creating a new owner. Its existing stop windows
   are 2.5 seconds locally and 7.5 seconds for Bluetooth.
+* `A22X_VOICE_LEFT` comes from the service when the last helper was killed or
+  has failed: the token of its open headset request, or 0. The new helper
+  first removes the crosspoints of the bridge, opens both directions, and then
+  answers `reverted` for this token. If that cannot be confirmed it says so in
+  the journal, keeps the voice at the phone and gives no answer.
 * `off` requests a standalone shutdown. The separate diagnostic mode
   `answer [output]` can answer a real call. It ignores old events, consumes
   a single new opportunity, and cancels the pending answer on an intervening
   connection or release. The service never needs this mode.
 * Production commands are `/usr/bin/amixer`, `/usr/bin/aplay`,
-  `/usr/bin/arecord`, the runtime's `hfp-select`, and `/usr/bin/sha256sum`
-  for the legacy proximity controller allowlist. The two optional display
+  `/usr/bin/arecord` and the runtime's `hfp-select`. The two optional display
   workers re-execute this ELF. The Linux dynamic dependencies in the tested
   ARM64 build are libdbus-1.so.3, libgcc_s.so.1, libm.so.6 and libc.so.6.
   ALSA uses card `mt6833mt6359`, playback 0 and capture 3, stereo signed
@@ -77,7 +116,13 @@ The driver endpoints under `/sys/kernel/debug/a22x_sms/` are `aud-on`,
 tracks audio sequences, replies to the four supported modem requests and
 does not log message payloads. A busy mailbox can decline a packet before
 dispatch. Only this explicit EAGAIN is retried. A short or indeterminate
-write ends that attempt.
+write ends that attempt. The first message of a call waits up to 5 s for the
+last one of the call before, any other message 0.5 s.
+
+If standard output is a pipe, the process writes one byte `R` there when the
+modem has confirmed SPEECH_ON, and nothing else. For an outgoing call the
+service sends no media start before that. For an incoming one the helper itself
+starts only after the media start.
 
 The controller atomically replaces `/run/a22x-voice-ctl` with at most
 512 bytes. It contains one key per line.
@@ -105,14 +150,9 @@ Foreign mixer keys reject the transition. A partially changed path is muted
 and unwound in reverse. The direct microphone stays gated if exclusive
 ownership cannot be verified.
 
-The default build's proximity workers retain the original two exact SHA-256
-controller checks in `src/screen.rs`. The current D17 controller is outside
-this allowlist. Its proximity behavior therefore remains disabled here.
-The separate workers need a supported panel, a unique current MM and
-SensorProxy owner, a single active compatible call and two live pipe leases.
-The panel writer leaves brightness and DPMS alone and yields to external
-power changes. The legacy worker's Modem/0 path is limited to this guarded
-compatibility feature.
+The two screen workers need a supported panel, a unique current MM and
+SensorProxy owner and two live pipe leases. The panel writer leaves brightness
+and DPMS alone and yields to external power changes.
 
 ## Reproducing the offline checks
 

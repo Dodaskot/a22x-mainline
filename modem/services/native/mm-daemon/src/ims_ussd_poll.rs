@@ -335,6 +335,43 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    #[test]
+    fn a_missing_observation_can_only_hold_an_inert_mode_wait_on_the_same_link() {
+        let mut gate = Gate::default();
+        let b = backend();
+        assert!(!gate.gap_for(Some(LIVE)));
+        let sample = observed().requirements(&b, at(2), Some(LIVE)).unwrap();
+        gate.capture(sample, &b, LIVE, at(2)).unwrap();
+        assert!(!gate.gap_for(Some(LIVE)));
+        gate.suspend(Some(LIVE), at(3).boot_ns);
+        assert!(gate.gap_for(Some(LIVE)));
+        assert!(!gate.mode_sample_gap(&Work::new(None).ims, &b));
+        assert!(gate.policy(&b, LIVE, at(3), false).is_err());
+        assert!(!gate.gap_for(None));
+        let replacement = Link { worker: 9, ..LIVE };
+        assert!(!gate.gap_for(Some(replacement)));
+        assert!(!gate.gap_for(Some(Link {
+            epoch: EPOCH + 1,
+            ..LIVE
+        })));
+        gate.link = Some(replacement);
+        assert!(!gate.gap_for(Some(LIVE)));
+        gate.link = Some(LIVE);
+        gate.accepted = Some((replacement, ussd::Mode::Online));
+        assert!(!gate.gap_for(Some(LIVE)));
+        gate.accepted = Some((LIVE, ussd::Mode::Online));
+        gate.ready = Some((LIVE, 7, ussd::Mode::Online));
+        assert!(!gate.gap_for(Some(LIVE)));
+        gate.ready = None;
+        assert!(gate.gap_for(Some(LIVE)));
+        gate.stopped = Some((LIVE.owner, LIVE.worker));
+        assert!(!gate.gap_for(Some(LIVE)));
+        gate.stopped = None;
+        gate.retired = Some(LIVE);
+        assert!(!gate.gap_for(Some(LIVE)));
+    }
+
     #[test]
     fn voice_occupancy_suspends_without_retiring_the_registration() {
         let b = backend();

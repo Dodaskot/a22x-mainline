@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Find the modem's partitions on the phone this runs on and read them.
 //! Partitions are found by name; nothing is ever written to them.
-use crate::{tree, Drive, Error, Result, Store};
+use crate::{tree, Drive, Error, Result, Store, DISK_UNIT};
 use std::ffi::CString;
 use std::fs::File;
 use std::io::Read;
@@ -93,6 +93,31 @@ fn mount_read_only(device: &Path, at: &Path) -> Result<()> {
     (rc == 0).then_some(()).ok_or(Error::Io)
 }
 
+/// The size of a file system of `blocks` blocks of `fragment` bytes (the
+/// `f_blocks` and `f_frsize` of statfs) in units of `DISK_UNIT`. Android's
+/// file service reports the same number for the settings partition.
+pub fn disk_units(blocks: u64, fragment: u64) -> Result<u32> {
+    let bytes = blocks.checked_mul(fragment).ok_or(Error::Invalid)?;
+    if bytes == 0 || bytes % DISK_UNIT != 0 {
+        return Err(Error::Invalid);
+    }
+    u32::try_from(bytes / DISK_UNIT).map_err(|_| Error::Invalid)
+}
+
+/// statfs of a mounted file system, as `disk_units`.
+fn mounted_units(at: &Path) -> Result<u32> {
+    let path = c(at)?;
+    // SAFETY: a valid C string and a zeroed statvfs which the call fills.
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut s) } != 0 {
+        return Err(Error::Io);
+    }
+    // The field types differ between targets; on 64-bit ones they are u64.
+    #[allow(clippy::useless_conversion)]
+    let (blocks, fragment) = (u64::from(s.f_blocks), u64::from(s.f_frsize));
+    disk_units(blocks, fragment)
+}
+
 /// Everything the modem owns on this phone, and the identity of the
 /// partition which holds its settings. Call `private_mounts` first.
 pub fn read(sys_block: &Path, dev: &Path, scratch: &Path) -> Result<(Store, String)> {
@@ -106,6 +131,13 @@ pub fn read(sys_block: &Path, dev: &Path, scratch: &Path) -> Result<(Store, Stri
         let at = scratch.join(drive.partition());
         std::fs::create_dir_all(&at).map_err(|_| Error::Io)?;
         mount_read_only(&device, &at)?;
+        // The size of the settings drive, which the modem may ask for. Not
+        // essential: without it the module answers that question with an error.
+        if drive == Drive::Z {
+            if let Ok(units) = mounted_units(&at) {
+                store.set_disk(units)?;
+            }
+        }
         // A phone which has never run Android's file service has no
         // directory yet. That is an empty drive, not an error.
         match tree::open_dir(&at.join(Drive::SUBDIR)) {
@@ -144,6 +176,19 @@ mod tests {
         std::fs::write(twice.join("uevent"), "DEVNAME=sdb1\nPARTNAME=nvdata\n").unwrap();
         assert_eq!(find("nvdata"), Err(Error::Invalid));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_drive_size_is_counted_in_units_of_eight_sectors() {
+        // This phone: an ext4 settings partition of 16382 blocks of 4096
+        // bytes with 1540 blocks of overhead; statfs gives 14842 blocks.
+        assert_eq!(disk_units(14842, 4096), Ok(14842));
+        assert_eq!(disk_units(2 * 14842, 2048), Ok(14842));
+        assert_eq!(disk_units(8 * 14842, 512), Ok(14842));
+        assert_eq!(disk_units(0, 4096), Err(Error::Invalid));
+        assert_eq!(disk_units(7, 512), Err(Error::Invalid));
+        assert_eq!(disk_units(u64::MAX, 4096), Err(Error::Invalid));
+        assert_eq!(disk_units(1 << 32, 4096), Err(Error::Invalid));
     }
 
     #[test]

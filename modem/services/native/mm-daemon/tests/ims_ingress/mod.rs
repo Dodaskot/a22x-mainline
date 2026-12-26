@@ -175,6 +175,7 @@ impl Values for Public {
                 client_port: h.client_port,
                 proxy_port: 5100,
                 server: "synthetic",
+                naming: Default::default(),
             },
         ))
     }

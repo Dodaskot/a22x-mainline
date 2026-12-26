@@ -192,6 +192,7 @@ fn refs_move_only_on_adoption_and_keep_concurrent_dialog_ownership() {
                 server: "next",
                 proxy_port: 5112,
                 client_port: 5071,
+                naming: Default::default(),
             };
             let input = s
                 .reg

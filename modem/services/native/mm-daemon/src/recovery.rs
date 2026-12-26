@@ -92,7 +92,7 @@ pub(crate) fn evidence<'a>(
         || gates.revision == 0
         || files.status.stamps_ms[0] != Some(u64::from((gates.run_ns / 1_000_000) as u32))
         || files.selected != Some(Slot::One)
-        || net::data_choice(files.setting()) != files.selected
+        || !files.stand_in && net::data_choice(files.setting()) != files.selected
         || files.owner != net::data_owner(files.lane, files.selected)
         || lane.slot != Slot::One
         || lane.want != 0
@@ -129,7 +129,7 @@ pub(crate) fn evidence<'a>(
             || g.card.epoch == 0
             || g.card.card_event == 0
             || g.serial == 0
-            || views[1].is_none_or(|v| v.config.connected())
+            || views[1].is_some_and(|v| v.config.connected())
         {
             return Err(stale);
         }

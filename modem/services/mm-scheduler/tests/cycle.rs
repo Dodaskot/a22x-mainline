@@ -76,10 +76,41 @@ fn pass(s: &mut Scheduler, p: &mut Primary, f: Frame<'static>) -> (View<'static>
 }
 
 #[test]
+fn standalone_nr_needs_the_packet_report_even_when_both_domains_are_registered() {
+    for (domain, mask, code, expected) in [
+        (None, 12, 2, 0),
+        (Some(2), 12, 2, 0),
+        (Some(3), 4, 2, 0),
+        (Some(3), 8, 1, 0),
+        (Some(3), 8, 2, 1 << 15),
+        (Some(3), 12, 6, 1 << 15),
+    ] {
+        let mut f = frame(SEC);
+        let sample = f.sample.as_mut().unwrap();
+        sample.domain = domain;
+        sample.status.registered = Some(mask);
+        sample.status.state = Some(code);
+        sample.act = 36;
+        sample.rsrp = Some(-82);
+        sample.nr_rsrp = Some(-116);
+        let result = pass(&mut owner(), &mut Primary::default(), f)
+            .0
+            .properties
+            .unwrap();
+        assert_eq!(result.technologies, expected);
+        if expected != 0 {
+            assert_eq!(result.quality, (10, true));
+        }
+    }
+}
+
+#[test]
 fn fresh_measurements_registration_and_missing_source_never_reuse_properties() {
     let mut s = owner();
     let mut p = Primary::default();
-    let (observed, order) = pass(&mut s, &mut p, frame(SEC));
+    let mut registered = frame(SEC);
+    registered.sample.as_mut().unwrap().domain = Some(3);
+    let (observed, order) = pass(&mut s, &mut p, registered);
     assert_eq!(
         observed.properties,
         Some(Properties {
@@ -350,6 +381,30 @@ fn first_pass_uses_the_same_bindings_and_failure_is_terminal() {
             let scheduler = owner.running(1).unwrap();
             assert_eq!(scheduler.binding(Slot::One), Some(A));
             assert_eq!(scheduler.binding(Slot::Two), Some(B));
+        }
+    }
+}
+
+#[test]
+fn nsa_needs_a_current_lte_packet_domain() {
+    for code in [2, 6] {
+        for (domain, mask, expected) in [
+            (None, 12, 1 << 14),
+            (Some(2), 4, 1 << 14),
+            (Some(2), 12, 1 << 14),
+            (Some(3), 8, 3 << 14),
+            (Some(3), 12, 3 << 14),
+        ] {
+            let mut f = frame(SEC);
+            let sample = f.sample.as_mut().unwrap();
+            sample.domain = domain;
+            sample.status.registered = Some(mask);
+            sample.status.state = Some(code);
+            let result = pass(&mut owner(), &mut Primary::default(), f)
+                .0
+                .properties
+                .unwrap();
+            assert_eq!(result.technologies, expected);
         }
     }
 }

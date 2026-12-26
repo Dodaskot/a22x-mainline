@@ -3,8 +3,8 @@ mod bus;
 mod controls;
 mod desktop;
 mod engine;
-#[cfg(feature = "native-r")]
 mod native_r;
+mod owner;
 mod platform;
 mod process;
 mod protocol;
@@ -14,6 +14,7 @@ mod sensor;
 #[clippy::msrv = "1.89.0"]
 #[path = "../../native/mm-daemon/src/sha.rs"]
 mod sha;
+mod speech;
 mod switch;
 
 use controls::Local;
@@ -25,8 +26,44 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 type Result<T> = io::Result<T>;
 fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, message)
+    own(ErrorKind::InvalidData, message)
 }
+fn own(kind: ErrorKind, message: &'static str) -> io::Error {
+    io::Error::new(kind, Words(message))
+}
+
+/// The service gives its helpers no output of their own, so a word about the
+/// voice of a call goes to the journal directly. Fixed texts and numbers only.
+pub fn note(text: &str) {
+    eprintln!("a22x-voice: {text}");
+    #[cfg(not(test))]
+    if let Ok(text) = std::ffi::CString::new(text) {
+        // SAFETY: ident and format are constant strings of static lifetime,
+        // and the only argument is a live C string.
+        unsafe {
+            libc::openlog(c"a22x-voice".as_ptr(), 0, libc::LOG_USER);
+            libc::syslog(libc::LOG_NOTICE, c"%s".as_ptr(), text.as_ptr());
+        }
+    }
+}
+
+/// Our own words, or the kind of any other error. Never its text, which can
+/// come from the bus or name a path.
+fn reason(e: &io::Error) -> String {
+    match e.get_ref().and_then(|own| own.downcast_ref::<Words>()) {
+        Some(own) => own.0.into(),
+        None => format!("{:?} {}", e.kind(), e.raw_os_error().unwrap_or(0)),
+    }
+}
+
+#[derive(Debug)]
+struct Words(&'static str);
+impl std::fmt::Display for Words {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(self.0)
+    }
+}
+impl std::error::Error for Words {}
 
 static STOP: AtomicBool = AtomicBool::new(false);
 fn stopping() -> bool {
@@ -56,6 +93,7 @@ fn signals() -> Result<()> {
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
     Run,
+    ImsReceive,
     Off,
     Answer,
 }
@@ -78,6 +116,8 @@ fn parse(args: &[&str]) -> Option<Action> {
         ["--help"] | ["-h"] => Some(Action::Help),
         ["--version"] => Some(Action::Version),
         [] | ["run"] => Some(Action::Session(Mode::Run, Local::Earpiece)),
+        // Private MM protocol. No audio path is connected by this option.
+        ["--ims-receive"] => Some(Action::Session(Mode::ImsReceive, Local::Earpiece)),
         ["off"] => Some(Action::Session(Mode::Off, Local::Earpiece)),
         ["answer"] => Some(Action::Session(Mode::Answer, Local::Earpiece)),
         ["answer", local] => Some(Action::Session(Mode::Answer, Local::parse(local)?)),
@@ -90,6 +130,13 @@ fn parse(args: &[&str]) -> Option<Action> {
             .map(Action::Signals),
         _ => None,
     }
+}
+
+/// From the service: the last helper was killed. Its headset request is still
+/// open, or 0.
+fn left(value: Option<String>) -> Option<String> {
+    let digits = |s: &String| (1..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    value.filter(digits)
 }
 
 fn main() -> ExitCode {
@@ -114,15 +161,22 @@ fn main() -> ExitCode {
                 eprintln!("a22x-voice: cannot start voice helper");
                 return ExitCode::FAILURE;
             }
+            if matches!(act, Action::Session(..)) {
+                platform::take_report();
+            }
             let result = match act {
                 Action::Panel(fd) => screen::guard(fd),
                 Action::Signals(pid) => screen::signals(pid),
-                Action::Session(mode, local) => Engine::new(Linux::default(), local).execute(mode),
+                Action::Session(mode, local) => {
+                    let mut engine = Engine::new(Linux::default(), local);
+                    engine.left = left(std::env::var("A22X_VOICE_LEFT").ok());
+                    engine.execute(mode)
+                }
                 _ => unreachable!(),
             };
-            if result.is_err() {
+            if let Err(e) = result {
                 // Keep D-Bus replies, message data, paths and parameters private.
-                eprintln!("a22x-voice: session ended with an error");
+                note(&format!("session ended with an error: {}", reason(&e)));
                 return ExitCode::FAILURE;
             }
         }
@@ -130,5 +184,9 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[cfg(test)]
+mod mixer_tests;
+#[cfg(test)]
+mod speech_tests;
 #[cfg(test)]
 mod tests;

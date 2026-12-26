@@ -9,6 +9,13 @@ pub(crate) fn head(text: &str) -> &str {
     h.split_once("\n\n").map_or(h, |(h, _)| h)
 }
 
+/// Return bounded logical header lines for parsing structured SIP fields.
+/// Line folding applies only to the headers, never to the message body.
+pub fn unfolded_headers(text: &str) -> Option<Cow<'_, str>> {
+    let block = head(text);
+    (block.len() <= MAX_HEADER).then(|| unfold(block))
+}
+
 /// Only the header region may be unfolded. Preserve borrowed values on the usual path.
 pub(crate) fn unfold(h: &str) -> Cow<'_, str> {
     if !h.contains("\r\n ") && !h.contains("\r\n\t") {

@@ -121,6 +121,28 @@ impl Service {
                 self.cs.registration(owner, l.cs, true)?;
                 u.audio_changed = true;
             }
+            // The conversation and its channel stay. Only the microphone and
+            // the display follow.
+            Publish(EventKind::PeerHold(holds)) if !l.stopped => {
+                if let Some(d) = self.dialog.as_mut().filter(|d| d.owner == owner) {
+                    u.audio_changed = d.peer_hold != *holds;
+                    d.peer_hold = *holds;
+                }
+            }
+            Publish(EventKind::Media(flow)) if !l.stopped => l.sound.flow(*flow),
+            // At once: the call itself can follow within the same turn.
+            Publish(EventKind::EmergencyCallback) if !l.stopped => {
+                b.pause_call_rules(true);
+                u.emergency_callback = true;
+            }
+            // Answered with 486 before this service saw a call. The attempt is
+            // over, and nothing about the current conversation changed.
+            Publish(EventKind::CallerRefused(number)) if !l.stopped => {
+                u.missed = Some(Missed {
+                    owner,
+                    number: incoming_number(number.as_deref()),
+                });
+            }
             Withdraw(EventKind::Unregistered(_)) => {
                 l.published_registration = false;
                 l.registered = false;
@@ -129,7 +151,11 @@ impl Service {
                 u.audio_changed = true;
             }
             Withdraw(EventKind::Fault(_) | EventKind::Exited { .. }) => {
-                return self.worker_lost(b, owner)
+                let mut lost = self.worker_lost(b, owner)?;
+                if lost.missed.is_none() {
+                    lost.missed = self.missed_worker(owner);
+                }
+                return Ok(lost);
             }
             Voice(e) if l.ready && !l.stopped => return self.voice_event(b, owner, n.serial, e),
             _ => (),
@@ -145,8 +171,10 @@ impl Service {
         l.multi = false;
         l.registered = false;
         l.usable = false;
+        l.sound = Default::default();
         l.clear_ending();
         l.busy_due = false;
+        l.deferred = None;
         self.cs.registration(owner, l.cs, false)?;
         if let Some(c) = self.candidate.filter(|c| c.binding == owner) {
             b.call_observed(owner, c.id, Phase::Ended, Reason::Failed)?;
@@ -193,6 +221,9 @@ impl Service {
         e: &EventKind,
     ) -> Result<Update<'static>, Error> {
         let mut u = Update::default();
+        let unrefused = self.unrefused(owner);
+        let draft = self.sole_draft(b);
+        let emergency = self.emergency_draft(b);
         let lane = &mut self.lanes[owner.slot as usize];
         if let Some(end) = lane.ending {
             if serial.is_some_and(|s| s != end.serial && Some(s) != end.dial) {
@@ -235,15 +266,38 @@ impl Service {
             EventKind::Leg { key, state, detail } => {
                 return self.leg_event(b, owner, *key, *state, detail.as_deref())
             }
+            EventKind::MultiRefused(_) => return self.added_refused(b, owner, serial),
             EventKind::MultiDone if lane.multi => return self.finish_group(b, owner),
             EventKind::Incoming(number) => {
+                let conference = ims::client::conference(number.as_deref());
+                let (number, forwarded) = ims::client::caller(number.as_deref());
                 if self.dialog.as_ref().is_some_and(|d| d.owner == owner)
                     || lane.busy_due
+                    || lane.deferred.is_some()
                     || self.flight.is_some_and(|p| {
                         p.token.binding == owner
                             && p.token.operation == Operation::Automatic(Automatic::Busy)
                     })
                 {
+                    self.update_withheld_worker(owner, incoming_number(number));
+                    return Ok(u);
+                }
+                // The rule of the user comes first, before a draft, the audio or
+                // an object is touched. The caller gets the one Busy which also
+                // answers a caller during another conversation, and leaves one
+                // record without an alert.
+                let known = incoming_number(number);
+                if serial.is_none()
+                    && self.gate.present
+                    && self.gate.owns_bus_name
+                    && !self.gate.blocked
+                    && !super::emergency(b, owner, &known)
+                    && b.refuses_caller(owner, &known)
+                {
+                    lane.busy_due = true;
+                    u.blocked_caller = true;
+                    self.withhold_worker(owner, known);
+                    u.automatic = Some(Automatic::Busy);
                     return Ok(u);
                 }
                 // A pre-INVITE proposal is not an issued CS call. An actual
@@ -271,24 +325,29 @@ impl Service {
                     && !self.gate.ims_owns_voice
                     && b.unresolved().is_none()
                     && self.cs.uncertain().is_none();
-                let prior = current(b).filter(|(line, _)| can_replace && *line == owner);
-                let replace = prior.and_then(|(_, id)| match phase(b, id) {
+                // A draft of the other line gives way as well, while nothing
+                // has been made of it. A started call keeps its rights.
+                let home = b.line(owner.slot).state.registered();
+                let prior = current(b).filter(|found| {
+                    can_replace && !emergency && (found.0 == owner || home && draft == Some(*found))
+                });
+                let replace = prior.and_then(|(line, id)| match phase(b, id) {
                     Ok(Phase::Draft)
                         if self.flight.is_none()
                             && self.candidate.is_none()
                             && !self.cs.pending(id)
                             && !self.cs.action_pending(id) =>
                     {
-                        Some((id, Phase::Draft))
+                        Some((line, id, Phase::Draft))
                     }
                     Ok(Phase::Dialing)
                         if candidate.is_some_and(|c| c.binding == owner && c.id == id) =>
                     {
-                        Some((id, Phase::Dialing))
+                        Some((line, id, Phase::Dialing))
                     }
                     _ => None,
                 });
-                if let Some((id, previous)) = replace {
+                if let Some((line, id, previous)) = replace {
                     // Searching can keep the same binding and a pending IMS
                     // registration notice. Backend::incoming still requires a
                     // registered line. Do not retire a draft or revoke a CS
@@ -296,17 +355,15 @@ impl Service {
                     if !b.line(owner.slot).state.registered() {
                         return Err(Error::WrongState);
                     }
-                    b.reserve(2)?;
-                    if b.objects().count() >= a22x_telephony::backend::MAX_OBJECTS
-                        || lane.inbound == u64::MAX
-                    {
-                        return Err(Error::TooMany);
-                    }
+                    b.reserve_call_replacement(
+                        owner,
+                        lane.inbound.checked_add(1).ok_or(Error::TooMany)?,
+                    )?;
                     if previous == Phase::Draft {
                         // Backend::incoming permits a draft to coexist while
                         // publishing. Explicitly release this unstarted object,
                         // so its old path can never acquire a later Start.
-                        b.refuse_draft(owner, id)?;
+                        b.refuse_draft(line, id)?;
                     } else {
                         b.call_observed(owner, id, Phase::Ended, Reason::Failed)?;
                     }
@@ -320,13 +377,30 @@ impl Service {
                         });
                     }
                 }
+                let yields = lane.registered && serial.is_none() && home;
+                if let Some(dial) = yields.then(|| self.yielding_dial(b, owner)).flatten() {
+                    let marks = [forwarded, conference];
+                    return Ok(self.defer_worker(owner, dial, incoming_number(number), marks));
+                }
+                let lane = &mut self.lanes[owner.slot as usize];
                 if self.dialog.is_some()
                     || current(b).is_some()
                     || !self.gate.present
                     || self.gate.blocked
                     || !self.gate.owns_bus_name
                 {
+                    // The normal due, flight and ending guards above coalesce this
+                    // worker's repeated indications. A planned Busy has no result yet.
+                    if serial.is_none()
+                        && self.gate.present
+                        && self.gate.owns_bus_name
+                        && !self.gate.blocked
+                        && current(b).is_some_and(|(line, _)| line.slot != owner.slot)
+                    {
+                        u.peer_collision = Some(PeerCollision::ImsBusyPlanned);
+                    }
                     lane.busy_due = true;
+                    self.withhold_worker(owner, incoming_number(number));
                     u.automatic = Some(Automatic::Busy);
                     return Ok(u);
                 }
@@ -334,19 +408,21 @@ impl Service {
                 if serial.is_some() {
                     return Err(Error::Stale);
                 }
-                let id = b.incoming(
-                    owner,
-                    lane.next()?,
-                    incoming_number(number.as_deref()),
-                    None,
-                )?;
+                let id = b.incoming(owner, lane.next()?, incoming_number(number), None)?;
                 self.dialog = Some(Dialog::new(owner, id, None));
+                self.present_worker(owner);
+                u.forwarded = forwarded.then_some(id);
+                u.conference = conference.then_some(id);
                 u.announce[0] = Some(id);
                 u.audio_changed = true;
                 return Ok(u);
             }
-            EventKind::Ended(_) if lane.busy_due => {
+            // The caller can leave before Busy is written, or after the owner
+            // has definitely not written it. Neither case has an MM object.
+            EventKind::Ended(_) if lane.busy_due || unrefused => {
                 lane.busy_due = false;
+                lane.deferred = None;
+                u.missed = self.missed_worker(owner);
                 return Ok(u);
             }
             _ => (),
@@ -464,6 +540,17 @@ impl Service {
                 self.candidate = Some(c);
                 self.dialog = None;
                 u.candidate = Some(c);
+            }
+            mm::Transition::Terminated(mm::Finish::Failed)
+                if self.retry == Some((owner, id))
+                    && d.preinvite
+                    && !d.active
+                    && current == Phase::Dialing
+                    && b.take_back(owner, id).is_ok() =>
+            {
+                self.retry = None;
+                self.dialog = None;
+                u.redial = Some(id);
             }
             mm::Transition::Terminated(why) => {
                 let reason = match why {

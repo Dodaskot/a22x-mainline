@@ -13,6 +13,13 @@ pub fn audio_fields(p: a22x_audio_core::Properties) -> Props {
     properties! {"Speaker"=>p.speaker,"Mute"=>p.mute,"BluetoothRequested"=>p.bluetooth_requested,
     "BluetoothActive"=>p.bluetooth_active,"BluetoothBlocked"=>p.bluetooth_blocked}
 }
+/// Address, name, and whether the voice goes there.
+pub type HeadsetRow = (String, String, bool);
+pub fn headset_rows(c: &crate::audio::Controller) -> Vec<HeadsetRow> {
+    c.headsets()
+        .map(|(h, target)| (h.address.to_string(), h.name.clone(), target))
+        .collect()
+}
 pub fn root() -> Interfaces {
     Interfaces::from([
         (
@@ -40,6 +47,20 @@ pub fn card(slot: Slot) -> Interfaces {
         },
     )])
 }
+/// One modem per physical SIM holder. Each modem lists both holders and
+/// marks its own as primary, so a client can name SIM1 and SIM2 from
+/// PrimarySimSlot alone. The other holder belongs to the other modem.
+pub fn sim_slots(slot: Slot, linked: bool) -> Vec<ObjectPath> {
+    Slot::ALL
+        .map(|s| {
+            if s == slot && linked {
+                sim(s)
+            } else {
+                ObjectPath::from("/")
+            }
+        })
+        .to_vec()
+}
 pub fn device(slot: Slot, info: Radio) -> Interfaces {
     let primary = slot == Slot::One;
     let (identifier, plugin, model, system_path, capability) = if primary {
@@ -57,7 +78,9 @@ pub fn device(slot: Slot, info: Radio) -> Interfaces {
     } else if cfg!(all(feature = "service", not(feature = "guest"))) {
         // D18 AutomaticCard uses LocalSlot2::decorate before the service
         // overlays, even while locked or searching. The RAT is independent.
-        ("a22x-slot2", "a22x-ipc1", "MT6833 · SIM 2", "", 4)
+        // Both modems name the same chip: the SIM is told by SimSlots and
+        // PrimarySimSlot, never by the model.
+        ("a22x-slot2", "a22x-ipc1", "MT6833", "", 4)
     } else {
         ("a22x-slot2", "a22x-observer", "MT6833", "", 0)
     };
@@ -65,8 +88,8 @@ pub fn device(slot: Slot, info: Radio) -> Interfaces {
     // Do not announce data ports or bearer capability before the data plane
     // has been selected and attached by the owner.
     let fields = properties! {
-        "Sim"=>sim(slot),"SimSlots"=>if primary {vec![sim(slot)]}else{vec![]},
-        "PrimarySimSlot"=>u32::from(primary),"Bearers"=>Vec::<ObjectPath>::new(),
+        "Sim"=>sim(slot),"SimSlots"=>sim_slots(slot, true),
+        "PrimarySimSlot"=>u32::from(slot.number()),"Bearers"=>Vec::<ObjectPath>::new(),
         "SupportedCapabilities"=>if capability == 0 {vec![]}else{vec![capability]},
         "CurrentCapabilities"=>capability,
         "MaxBearers"=>0u32,"MaxActiveBearers"=>0u32,"MaxActiveMultiplexedBearers"=>0u32,

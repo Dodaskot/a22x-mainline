@@ -163,3 +163,28 @@ fn media_planner_accepts_the_negotiated_answer_on_both_slots() {
         }
     }
 }
+
+#[test]
+fn an_ipv4_session_answers_in_ipv4_and_only_to_ipv4() {
+    let mut s = session(1);
+    s.me = "::ffff:10.20.30.40".parse().unwrap();
+    let offer = |address: &str| {
+        format!(
+            "v=0\r\no=- 1 1 IN {address}\r\ns=-\r\nc=IN {address}\r\nt=0 0\r\n\
+             m=audio 6000 RTP/AVP 96\r\na=rtpmap:96 AMR/8000/1\r\na=sendrecv\r\n"
+        )
+    };
+    let answer = answer_sdp(&mut s, &offer("IP4 10.0.0.9"), true).unwrap();
+    assert!(answer.contains(" IN IP4 10.20.30.40\r\ns=-\r\nc=IN IP4 10.20.30.40\r\n"));
+    assert!(!answer.contains("IP6") && !answer.contains("::"));
+    let update = |s: &mut Session, address: &str| {
+        a22x_ims_volte_in::answer_update(s, &offer(address), &answer)
+    };
+    assert!(update(&mut s, "IP4 10.0.0.9").is_ok());
+    // The modem has one IP version for both ends of its channel.
+    assert_eq!(update(&mut s, "IP6 2001:db8::9"), Err(Error::Unsupported));
+    // The old way to hold names no address at all.
+    assert!(update(&mut s, "IP4 0.0.0.0").is_ok());
+    let again = a22x_ims_volte_in::offer_again(&mut s, &answer.replace("sendrecv", "sendonly"));
+    assert!(again.unwrap().contains(" IN IP4 10.20.30.40\r\n"));
+}

@@ -257,3 +257,241 @@ fn mixed_observations_cannot_escape_during_a_read() {
         assert_eq!(sample.err(), Some(Error::Changed));
     }
 }
+
+#[test]
+fn primary_profile_rejects_empty_labels_placeholders_and_authentication() {
+    let long = "x".repeat(64);
+    for bad in ["-", "a.", ".a", "a..b", "-a", "a-", "a+b", "a_b", &long] {
+        if let Ok(apn) = Apn::new(6, bad, "", "") {
+            assert!(ReturnProfile::from_selection(&apn).is_none());
+        }
+    }
+    for (user, pass) in [("u", ""), ("", "p"), ("u", "p")] {
+        let apn = Apn::new(6, "data.test", user, pass).unwrap();
+        assert!(ReturnProfile::from_selection(&apn).is_none());
+    }
+}
+
+#[test]
+fn primary_session_profile_requires_a_stable_feature_and_writes_once() {
+    for suffix in ["", " apn0=1/10/4/1/5/7/8"] {
+        for (kind, protocol) in [(2, "ip"), (5, "ipv6"), (6, "ipv4v6")] {
+            let f = Fixture::new();
+            f.write("settings/data-sim", "1\n");
+            let row = LANE.trim().replace("lane=0", "lane=1");
+            f.write("sms/data_lane", format!("{row}{suffix}\n"));
+            let mut files = files(&f);
+            let io = Operation { binding: A, ..IO };
+            let s = files.snapshot(T, T).unwrap();
+            let name = "data-1.mobile";
+            let apn = Apn::new(kind, name, "", "").unwrap();
+            let effect = || Effect::Return {
+                op: Operation {
+                    binding: A,
+                    serial: 1,
+                },
+                from: s.lane.unwrap(),
+                profile: ReturnProfile::from_selection(&apn).unwrap(),
+            };
+            let expected = if suffix.is_empty() {
+                "0".to_string()
+            } else {
+                format!("0 {protocol} {name} 10/4/1/5/7/8")
+            };
+            let mut writes = 0;
+            let result = files.apply_with(io, (T, T), effect(), &s, |_, data| {
+                assert_eq!(data, expected.as_bytes());
+                writes += 1;
+                Ok(())
+            });
+            assert_eq!(result, Ok(Outcome::Confirmed));
+            assert_eq!(writes, 1);
+            assert_eq!(
+                files.apply_with(io, (T, T), effect(), &s, |_, _| panic!()),
+                Err(Error::Stale)
+            );
+        }
+    }
+}
+
+#[test]
+fn incomplete_card_pair_cannot_fall_back_to_the_legacy_command() {
+    let f = Fixture::new();
+    f.write("settings/data-sim", "1\n");
+    let row = LANE.trim().replace("lane=0", "lane=1");
+    f.write("sms/data_lane", format!("{row} apn0=1\n"));
+    let mut files = files(&f);
+    let s = files.snapshot(T, T).unwrap();
+    let effect = Effect::Return {
+        op: Operation {
+            binding: A,
+            serial: 1,
+        },
+        from: s.lane.unwrap(),
+        profile: ReturnProfile::from_selection(&Apn::new(6, "example", "", "").unwrap()).unwrap(),
+    };
+    let io = Operation { binding: A, ..IO };
+    assert_eq!(
+        files.apply_with(io, (T, T), effect, &s, |_, _| panic!()),
+        Err(Error::Changed)
+    );
+}
+
+#[test]
+fn a_conflicting_or_changed_primary_profile_feature_prevents_handoff() {
+    for invalid in [
+        "apn0=0",
+        "apn0=",
+        "apn0=2",
+        "apn0=1 apn0=1",
+        "apn0=1/10/4/1/5/7",
+        "apn0=1/10/4/1/5/7/8/1",
+        "apn0=1/10/4/6/5/7/8",
+        "apn0=1/10/4/1/5/7/6",
+        "apn0=1/10/4/1/5/0/8",
+        "apn0=1/10/4/1/5/7/08",
+        "apn0=1/10/4/1/5/7/+8",
+        "apn0=1/10/4294967296/1/5/7/8",
+        "apn0=1/10/4/1/5/7/18446744073709551615",
+    ] {
+        let f = Fixture::new();
+        f.write("sms/data_lane", format!("{} {invalid}\n", LANE.trim()));
+        assert_eq!(files(&f).snapshot(T, T).err(), Some(Error::Protocol));
+    }
+    let f = Fixture::new();
+    f.write("settings/data-sim", "1\n");
+    let row = LANE.trim().replace("lane=0", "lane=1");
+    f.write("sms/data_lane", format!("{row} apn0=1/10/4/1/5/7/8\n"));
+    let mut files = files(&f);
+    let s = files.snapshot(T, T).unwrap();
+    f.write("sms/data_lane", format!("{row} apn0=1/10/4/1/5/7/9\n"));
+    let effect = Effect::Return {
+        op: Operation {
+            binding: A,
+            serial: 1,
+        },
+        from: s.lane.unwrap(),
+        profile: ReturnProfile::from_selection(&Apn::new(6, "example", "", "").unwrap()).unwrap(),
+    };
+    let io = Operation { binding: A, ..IO };
+    assert_eq!(
+        files.apply_with(io, (T, T), effect, &s, |_, _| panic!()),
+        Err(Error::Changed)
+    );
+}
+
+#[test]
+fn explicit_primary_return_cannot_carry_an_apn_even_from_a_stable_secondary_lane() {
+    let f = Fixture::new();
+    f.write("settings/data-sim", "1\n");
+    f.write("sms/data_lane", LANE.replace("lane=0", "lane=1"));
+    let mut files = files(&f);
+    let io = Operation { binding: A, ..IO };
+    let s = files.snapshot(T, T).unwrap();
+    assert_eq!(s.explicit, Some(Slot::One));
+    assert_eq!(s.lane.unwrap().slot, Slot::Two);
+    // The old PDN is still on SIM2 but the choice has changed. Neither
+    // slot is entitled to those addresses during handover.
+    assert!(s.owner.is_none());
+    let returning = |apn| Effect::Switch {
+        op: Operation {
+            binding: A,
+            serial: 1,
+        },
+        from: s.lane.unwrap(),
+        apn,
+    };
+    let named = Apn::new(6, "fixture", "", "").unwrap();
+    assert_eq!(
+        files.apply_with(io, (T, T), returning(Some(named)), &s, |_, _| panic!()),
+        Err(Error::InvalidIntent),
+    );
+    assert!(files.uncertain().is_none());
+    // Positive control with identical evidence. Accepting this one byte
+    // cannot tell the driver which named HOME profile to install.
+    let fresh = files.snapshot(T, T).unwrap();
+    assert!(s == fresh);
+    let mut writes = 0;
+    let sent = files.apply_with(io, (T, T), returning(None), &fresh, |_, command| {
+        assert_eq!(command, b"0");
+        writes += 1;
+        Ok(())
+    });
+    assert_eq!(sent, Ok(Outcome::Confirmed));
+    assert_eq!(writes, 1);
+    assert!(files.uncertain().is_none());
+}
+
+fn text(f: &Fixture) -> String {
+    std::fs::read_to_string(f.0.join("settings/data-sim")).unwrap()
+}
+
+/// The chosen card is out of the phone. The one that is left carries the
+/// data, and the file of the user is neither read as another choice nor
+/// written.
+#[test]
+fn the_only_card_stands_in_without_touching_the_stored_choice() {
+    for (stored, chosen, only) in [("1\n", Slot::One, Slot::Two), ("2\n", Slot::Two, Slot::One)] {
+        let f = Fixture::new();
+        f.write("settings/data-sim", stored);
+        let mut files = files(&f);
+        let before = files.snapshot(T, T).unwrap();
+        assert_eq!((before.selected, before.stand_in), (Some(chosen), false));
+
+        files.set_only(Some(only)).unwrap();
+        let alone = files.snapshot(T + 1, T + 1).unwrap();
+        assert!(alone.stand_in);
+        assert_eq!(alone.selected, Some(only));
+        assert_eq!(alone.explicit, Some(only));
+        assert_eq!(alone.setting().explicit(), Some(chosen));
+        // An observation from before the change authorizes nothing.
+        assert_ne!(before.selected, alone.selected);
+
+        // The chosen one is the only one: nothing stands in for it.
+        files.set_only(Some(chosen)).unwrap();
+        assert!(!files.snapshot(T + 2, T + 2).unwrap().stand_in);
+
+        files.set_only(None).unwrap();
+        let mut back = files.snapshot(T + 3, T + 3).unwrap();
+        back.now_ns = before.now_ns;
+        back.monotonic_ms = before.monotonic_ms;
+        assert!(back == before);
+        assert_eq!(text(&f), stored);
+    }
+}
+
+#[test]
+fn a_stand_in_can_take_the_lane_and_the_user_can_still_choose() {
+    let f = Fixture::new();
+    f.write("settings/data-sim", "1\n");
+    let mut files = files(&f);
+    files.set_only(Some(Slot::Two)).unwrap();
+    let s = files.snapshot(T, T).unwrap();
+    let mut sent = Vec::new();
+    let out = files.apply_with(IO, (T, T), switch(&s, 1), &s, |_, text| {
+        sent = text.to_vec();
+        Ok(())
+    });
+    assert_eq!(out, Ok(Outcome::Confirmed));
+    assert!(sent.starts_with(b"1 ipv4v6 fixture"));
+    assert_eq!(text(&f), "1\n");
+
+    // Choosing the card which stands in is a real choice and is stored.
+    let s = files.snapshot(T + 1, T + 1).unwrap();
+    let io = Operation { serial: 9, ..IO };
+    let out = files.apply(B, io.serial, T + 1, T + 1, store(), &s);
+    assert_eq!(out, Ok(Outcome::Confirmed));
+    assert_eq!(text(&f), "2\n");
+    let s = files.snapshot(T + 2, T + 2).unwrap();
+    assert_eq!((s.selected, s.stand_in), (Some(Slot::Two), false));
+}
+
+#[test]
+fn a_broken_choice_is_not_replaced_by_the_only_card() {
+    let f = Fixture::new();
+    f.write("settings/data-sim", "3\n");
+    let mut files = files(&f);
+    files.set_only(Some(Slot::Two)).unwrap();
+    let s = files.snapshot(T, T).unwrap();
+    assert_eq!((s.selected, s.stand_in), (None, false));
+}

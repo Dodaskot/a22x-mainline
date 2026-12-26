@@ -1,0 +1,25 @@
+[package]
+name = "a22x-epdg-trust"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "GPL-2.0-or-later"
+description = "X.509 proof of an ePDG for the IKEv2 client of ims-access"
+exclude = ["tests"]
+
+[dependencies]
+a22x-ims-access = { path = "../ims-access", default-features = false, features = ["swu"] }
+ring = { version = "=0.17.14", default-features = false }
+rustls-pki-types = { version = "=1.16.0", default-features = false, features = ["std"] }
+rustls-webpki = { version = "=0.103.17", default-features = false, features = ["ring", "std"] }
+
+[dev-dependencies]
+a22x-ims-access = { path = "../ims-access", default-features = false, features = ["swu", "lab"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

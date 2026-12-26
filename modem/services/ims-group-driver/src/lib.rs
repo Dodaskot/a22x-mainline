@@ -11,7 +11,9 @@ use std::net::Ipv6Addr;
 pub use a22x_ims_adapters::{cp, multi, voice, worker};
 pub use worker::{service::Voice, Binding, Error};
 mod plans;
+pub mod queued;
 pub use plans::{Completion, Fault, PlanControl, Port, Route, Ticket};
+pub use queued::Queued;
 
 /// Each binding keeps a monotonically increasing leg serial across dialogs.
 /// The worker's dialog serial and the group leg serial are independent.
@@ -99,6 +101,11 @@ impl Driver {
     /// In-dialog probe interval of the calls (default 15 s); 0 turns it off.
     pub fn probe_interval(&mut self, interval_ns: u64) {
         self.group.probe_interval(interval_ns);
+    }
+
+    /// See [multi::State::legacy_rules].
+    pub fn legacy_rules(&mut self) {
+        self.group.legacy_rules();
     }
 
     pub fn deadline_ns(&self) -> Option<u64> {
@@ -243,6 +250,15 @@ impl multi::Control for Capture<'_> {
     fn answer_sdp(&mut self, me: Ipv6Addr, id: u64, offer: &str) -> Result<String, Error> {
         self.io.answer_sdp(me, id, offer)
     }
+    fn answer_update(
+        &mut self,
+        me: Ipv6Addr,
+        origin: (u64, u64),
+        offer: &str,
+        current: &str,
+    ) -> Result<String, Error> {
+        self.io.answer_update(me, origin, offer, current)
+    }
     fn send(&mut self, packet: &str) -> multi::Delivery {
         self.signal(Route::Send, packet)
     }
@@ -262,12 +278,19 @@ impl multi::Control for Capture<'_> {
         self.uncertain |= !released;
         released
     }
+    fn acquire_media(&mut self, media: multi::Media<'_>) -> multi::Acquired {
+        self.dispatched = true;
+        self.io.acquire_media(media)
+    }
     fn clear_call_list(&mut self) {
         self.dispatched = true;
         self.io.clear_call_list();
     }
     fn line(&mut self, line: &str) {
         self.outputs.push(Output::Line(line.to_owned()));
+    }
+    fn caller_refused(&mut self, invite: &str) {
+        self.io.caller_refused(invite);
     }
     fn idle_request(&mut self, packet: &str) {
         self.outputs.push(Output::Idle(packet.to_owned()));

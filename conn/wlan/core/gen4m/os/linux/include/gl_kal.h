@@ -1839,6 +1839,8 @@ void kalWowProcess(IN struct GLUE_INFO *prGlueInfo,
 #endif
 
 int main_thread(void *data);
+void kalWowRxWakeupInit(void);
+void kalWowRxWakeupUninit(void);
 
 #if CFG_SUPPORT_MULTITHREAD
 int hif_thread(void *data);

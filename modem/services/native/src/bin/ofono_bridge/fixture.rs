@@ -46,6 +46,11 @@ fn object<'a>(fields: &'a Props, key: &str) -> Result<&'a str> {
 }
 
 impl Bridge<'_> {
+    // The replay protocol does not have Authority1's atomic inventory.
+    pub(super) fn idle_pair(&self) -> Result<bool> {
+        Ok(false)
+    }
+
     pub(super) fn grants(&self) -> Result<HashMap<ObjectPath, Grant>> {
         self.peer.verify(self.bus).map_err(|_| Fail::Owner)?;
         let proxy = self

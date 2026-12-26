@@ -294,10 +294,15 @@ impl Port for Live<'_, '_> {
             return Err(Error::InProgress);
         }
         let primary = if writing {
-            ctx.policy
-                .verify_writer(ctx.bus)
-                .map_err(|_| Error::Aborted)?;
-            ctx.verify_pair(self.work, self.owner)?;
+            ctx.policy.verify_writer(ctx.bus).map_err(|_| {
+                #[cfg(not(test))]
+                eprintln!("a22x-modemd: SIM2 start: the inputs of the service changed");
+                Error::Aborted
+            })?;
+            ctx.verify_pair(self.work, self.owner).inspect_err(|_e| {
+                #[cfg(not(test))]
+                eprintln!("a22x-modemd: SIM2 start: pair check {_e:?}");
+            })?;
             PrimaryWitness::current(ctx)
         } else {
             PrimaryWitness::observed(
@@ -342,7 +347,21 @@ impl Port for Live<'_, '_> {
         Ok(())
     }
     fn receive(&mut self) -> Result<Vec<u8>> {
-        self.ctx.source.nodes.read(Node::SecondaryResult)
+        // The kernel defers a reading while it updates the record, as for
+        // the PIN setting of SIM2. A reading still deferred after that is
+        // InProgress: the start is put off, never ended as lost.
+        for _ in 0..3 {
+            match self.ctx.source.nodes.read(Node::SecondaryResult) {
+                Err(Error::InProgress) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                other => return other,
+            }
+        }
+        let last = self.ctx.source.nodes.read(Node::SecondaryResult);
+        #[cfg(not(test))]
+        if last == Err(Error::InProgress) {
+            eprintln!("a22x-modemd: SIM2 start reply deferred by the kernel, start put off");
+        }
+        last
     }
     fn reserve(&mut self) -> Result<Exclusive> {
         let serial = self.work.next_serial()?;

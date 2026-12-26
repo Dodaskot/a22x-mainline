@@ -319,7 +319,10 @@ impl<B: Copy + Eq> Routes<B> {
             .split_ascii_whitespace()
             .next()
             .is_some_and(|s| s.eq_ignore_ascii_case("SIP/2.0/TCP"));
-        if (route.stream.is_some() && Some(route) != live) || (tcp && route.stream.is_none()) {
+        // A known request without a stream came over the connection we opened,
+        // and its answer returns there. An unknown one has no way back.
+        let known = self.response_route(&key).is_some();
+        if (route.stream.is_some() && Some(route) != live) || (tcp && !known) {
             return Err(Error::InvalidPath);
         }
         Ok(route)

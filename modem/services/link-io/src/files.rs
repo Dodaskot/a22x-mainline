@@ -278,6 +278,18 @@ impl Port for Files {
         Ok(())
     }
 
+    fn ready_inline(&self) -> bool {
+        self.child.is_none() && self.done.is_some()
+    }
+
+    fn ready_probe(&mut self) -> bool {
+        // Child caches a completed exit for the ordinary status() call.
+        // Leave the handle in place, including after any nonzero exit.
+        self.child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(Some(exit)) if exit.success()))
+    }
+
     fn status(&mut self) -> Result<Exit, Error> {
         if let Some(code) = self.done.take() {
             return Ok(Exit::Code(code));

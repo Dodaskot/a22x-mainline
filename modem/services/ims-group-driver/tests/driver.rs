@@ -268,7 +268,7 @@ impl Port for Synthetic {
             Some(FaultMode::QueuedOnly) => {
                 report.receipts[0].as_mut().unwrap().verdict = cp::Verdict::Queued
             }
-            Some(FaultMode::Empty) => report.receipts = [None; 7],
+            Some(FaultMode::Empty) => report.receipts = Box::new([None; cp::MAX_STEPS]),
             Some(FaultMode::Truncated) => report.receipts[1] = None,
             Some(FaultMode::Pending) => {
                 return Completion::Failed {
@@ -374,6 +374,9 @@ fn incoming_transfer_replays_early_pairs_and_restores_held_owner() {
         let (mut single, first, prack) = incoming(owner);
         let (mut group, batch) =
             Driver::new_planned(owner, DIALOG, SECOND, cfg(), first, &mut io).unwrap();
+        // This sequence is the reference's return after a remote end. The
+        // new default is covered by tests/queued.rs.
+        group.legacy_rules();
         assert_eq!(lines(&batch), ["multi 1-41 active"]);
         single
             .observe(owner, SECOND, mt::Event::Handoff(true))

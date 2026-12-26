@@ -1604,6 +1604,12 @@ UINT8 wmt_dev_is_close(VOID)
 	return gWmtClose;
 }
 
+/* The platform layer passes the driver type as a plain number. */
+static INT32 wmt_dev_trigger_assert(UINT32 type, UINT32 reason)
+{
+	return wmt_lib_trigger_assert((ENUM_WMTDRV_TYPE_T)type, reason);
+}
+
 static INT32 WMT_init(VOID)
 {
 	dev_t devID = MKDEV(gWmtMajor, 0);
@@ -1696,7 +1702,7 @@ static INT32 WMT_init(VOID)
 		mtk_wcn_hif_sdio_update_cb_reg(wmt_dev_tra_sdio_update);
 
 	wmt_lib_register_thermal_ctrl_cb(wmt_dev_tm_temp_query);
-	wmt_lib_register_trigger_assert_cb(wmt_lib_trigger_assert);
+	wmt_lib_register_trigger_assert_cb(wmt_dev_trigger_assert);
 
 	if (chip_type == WMT_CHIP_TYPE_SOC)
 		wmt_dev_bgw_desense_init();

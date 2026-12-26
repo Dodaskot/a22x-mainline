@@ -3,7 +3,8 @@ use super::*;
 use a22x_telephony::backend::{CallState, Direction, State as Object};
 
 impl Work {
-    pub fn enable_voice_fixture(&mut self) -> Result<()> {
+    /// `groups`: several calls of one SIM over IMS, as `ims-groups` allows.
+    pub fn enable_voice_fixture(&mut self, groups: bool) -> Result<()> {
         if self.voice_fixture.is_some()
             || self.audio.is_some()
             || !self.io()?.private_datagram()
@@ -12,7 +13,39 @@ impl Work {
             return Err(Error::Unsupported);
         }
         self.enable_multi()?;
+        if groups {
+            self.enable_ims_groups()?;
+        }
         self.voice_fixture = Some(Default::default());
+        Ok(())
+    }
+
+    /// One notice of a synthetic IMS worker, through the real dispatcher.
+    pub(super) fn fixture_worker(&mut self, b: &mut Backend, event: Event) -> Result<()> {
+        let text = std::str::from_utf8(&event.data).map_err(|_| Error::Protocol)?;
+        if event.command == ims_adapter::fixture::SERVER {
+            // What the settings of this card's operator would name.
+            let server = (!text.is_empty()).then_some((event.owner, text));
+            self.set_conference_server(event.owner.slot as usize, server);
+            return Ok(());
+        }
+        let notice = self
+            .ims
+            .lab_notice(event.owner, event.command, event.tag, text)?;
+        let target = self.ims_voice_target(&notice)?;
+        self.ims_voice_event(b, &notice, target, true)
+    }
+
+    pub(crate) fn fixture_registration(&self, owner: Binding) -> Option<bool> {
+        let line = self.ims.readiness(owner);
+        line.worker.then_some(line.registered)
+    }
+
+    pub(crate) fn fixture_flush(&mut self) -> Result<()> {
+        for write in self.ims.lab_writes() {
+            self.io()?
+                .fixture_send(write.owner, write.serial, write.code, &write.number)?;
+        }
         Ok(())
     }
 

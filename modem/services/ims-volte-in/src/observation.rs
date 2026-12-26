@@ -21,6 +21,43 @@ fn header<'a>(message: &'a str, name: &'static str) -> &'a str {
     fields(message, name).next().unwrap_or_default()
 }
 
+/// Whether the INVITE says that another number forwarded this call to us:
+/// a Diversion header (RFC 5806), or an entry of History-Info (RFC 7044)
+/// with one of the forwarding causes of 3GPP TS 24.604. A History-Info of an
+/// ordinary call only lists the called number and has no cause.
+pub(crate) fn forwarded(invite: &str) -> bool {
+    const CAUSES: [&str; 7] = ["302", "404", "408", "480", "486", "487", "503"];
+    if fields(invite, "Diversion").any(|v| !v.is_empty()) {
+        return true;
+    }
+    fields(invite, "History-Info").any(|value| {
+        let value = value.to_ascii_lowercase().replace("%3b", ";");
+        let value = value.replace("%3d", "=");
+        value.split(";cause=").skip(1).any(|rest| {
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            CAUSES.contains(&&rest[..end])
+        })
+    })
+}
+
+/// Whether the caller is the server of a conference: the feature parameter
+/// `isfocus` (RFC 4579) of the Contact itself, not of its address.
+pub(crate) fn conference(invite: &str) -> bool {
+    ["Contact", "m"]
+        .into_iter()
+        .flat_map(|name| fields(invite, name))
+        .flat_map(|value| unquoted_parts(value, ','))
+        .any(|contact| {
+            let own = contact.rsplit_once('>').map_or(contact, |(_, rest)| rest);
+            unquoted_parts(own, ';').skip(1).any(|p| {
+                let name = p.split_once('=').map_or(p, |(name, _)| name);
+                name.trim().eq_ignore_ascii_case("isfocus")
+            })
+        })
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Cause {
     #[default]

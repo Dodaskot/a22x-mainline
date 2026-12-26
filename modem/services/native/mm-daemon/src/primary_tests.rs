@@ -252,6 +252,38 @@ fn primary_ticket_reaches_only_the_test_home_descriptor() {
 }
 
 #[test]
+fn suspending_an_unsent_inspection_permits_a_fresh_inspection_after_the_pause() {
+    let (mut p, peer, data) = inspect();
+    p.suspend();
+    assert!(p.held && !p.preparing_begin());
+    assert!(p.plan(sample(&peer), now(data.t)).unwrap().is_none());
+    assert!(p
+        .plan(sample(&peer), now(data.t + 999_999_999))
+        .unwrap()
+        .is_none());
+    let next = p.plan(sample(&peer), now(data.t + 1_000_000_000)).unwrap();
+    assert!(
+        matches!(next.map(|t| t.step), Some(Step::Home(t)) if t.effect() == sim::Effect::Inspect)
+    );
+    assert!(!p.begun && !p.reading() && !p.uncertain());
+}
+
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[test]
+fn suspending_an_unsent_inspection_cannot_keep_the_card_file_result_out() {
+    let (mut p, peer, mut data) = inspect();
+    let home = profile::Home::new("00101").unwrap();
+    p.card_home(OWNER, home);
+    assert!(p.take_card_home().is_none());
+    p.suspend();
+    assert!(p.take_card_home() == Some(home));
+    assert!(!p.recovered_for(OWNER, RUN, 3));
+    step(&mut p, &peer, &mut data).unwrap();
+    assert!(p.recovered_for(OWNER, RUN, 3));
+    assert!(!p.begun && !p.reading() && p.pending.is_none());
+}
+
+#[test]
 fn rejected_handoff_is_held_even_if_ports_recover() {
     let (mut p, second, mut data) = inspect();
     assert!(p.preparing_begin());
@@ -415,30 +447,39 @@ fn primary_home_survives_manual_override_but_automatic_selection_does_not() {
 }
 
 #[test]
-fn secondary_modes_require_an_independent_current_primary_projection() {
+fn no_state_of_sim1_changes_the_modes_or_the_registration_of_sim2() {
     let (mut p, second, mut data) = resolved();
     let current=profile::Observation::parse(b"version=2 run_ns=1000000 channel=195 boundary=1 card_event=3 cs_event=4 ps_event=5 epoch=1 events=5 status=READY cs=2 ps=2 cs_act=3 ps_act=3\n").unwrap();
-    for prior in [0, 2, 6, 8, 14, 30] {
+    let own = |modes, clear| {
+        let mut s = Snapshot {
+            current,
+            evidence: profile::Evidence::default(),
+        };
+        s.evidence.legacy.allowed_modes = modes;
+        s.evidence.legacy.ims_unregistered = clear;
+        s.evidence.primary_query_done = true;
+        s
+    };
+    let kept = |p: &Primary| {
+        for modes in [0, 2, 6, 8, 14, 30] {
+            for clear in [false, true] {
+                let seen = p.project(own(modes, clear)).evidence.legacy;
+                assert_eq!((seen.allowed_modes, seen.ims_unregistered), (modes, clear));
+            }
+        }
+    };
+    for (modes, clear) in [(0, false), (2, true), (6, false), (8, true), (30, false)] {
         data.t += STEP;
         let mut view = sample(&second);
-        view.idle.allowed_modes = prior;
+        view.idle.allowed_modes = modes;
+        view.idle.ims_unregistered = clear;
         assert!(p.plan(view, now(data.t)).unwrap().is_none());
-        for observed in [0, 2, 6, 8, 14, 30] {
-            let mut s = Snapshot {
-                current,
-                evidence: profile::Evidence::default(),
-            };
-            s.evidence.legacy.allowed_modes = observed;
-            assert_eq!(p.project(s).evidence.legacy.allowed_modes, prior & observed);
-        }
+        kept(&p);
     }
-    let mut s = Snapshot {
-        current,
-        evidence: profile::Evidence::default(),
-    };
-    s.evidence.legacy.allowed_modes = 30;
+    // The card is taken out: nothing of SIM1 is left to wait for.
     p.interrupt(OWNER).unwrap();
-    assert_eq!(p.project(s).evidence.legacy.allowed_modes, 0);
+    kept(&p);
+    assert!(p.project(own(30, true)).evidence.primary_query_done);
 }
 
 #[test]
@@ -542,9 +583,10 @@ fn stale_observations_and_unrelated_sec_cannot_acknowledge_written_begin() {
             4 => data.t += 4_500_000_000,
             _ => data.phase = 4,
         }
-        if case == 3 {
-            // An owner that has not seen the newest registration yet gets no
-            // answer, but the request itself only ends at its deadline.
+        if matches!(case, 1 | 3) {
+            // An owner that has not seen the newest registration yet, or that
+            // still knows the earlier card of SIM2, gets no answer. But the
+            // request itself only ends at its deadline.
             step(&mut p, &second, &mut data).unwrap();
             assert!(!p.uncertain() && p.apn(OWNER).is_none());
             data.t += 4_500_000_000;
@@ -576,5 +618,93 @@ fn stale_second_view_cannot_spend_ticket() {
             p.finish(ticket, now(data.t), sample(&second), &mut data, no_write),
             Err(Error::Stale)
         );
+    }
+}
+
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[test]
+fn cold_primary_sa_only_selects_a_confirmed_local_home() {
+    struct PacketSa(Synthetic);
+    impl home::Source for PacketSa {
+        fn read(&mut self, node: home::Node, buf: &mut [u8]) -> home::Result<usize> {
+            assert!(node != home::Node::Sec);
+            let n = self.0.read(node, buf)?;
+            if node == home::Node::Dual {
+                let both = std::str::from_utf8(&buf[..n]).unwrap();
+                let sa = both.replacen("ps_act=33", "ps_act=36", 1);
+                assert_ne!(sa, both);
+                buf[..n].copy_from_slice(sa.as_bytes());
+            }
+            Ok(n)
+        }
+        fn clocks(&self) -> Clocks {
+            self.0.clocks()
+        }
+        fn current(&self, cut: &home::Cut) -> bool {
+            self.0.current(cut)
+        }
+    }
+    for case in [
+        "cold",
+        "wrong-owner",
+        "data-off",
+        "override",
+        "unknown-profile",
+        "verified",
+    ] {
+        let mut p = Primary::default();
+        p.bind(OWNER, RUN, 3).unwrap();
+        let other = profile::Service::new(true);
+        let at = NOW + 20_000_000_000;
+        let mut src = PacketSa(Synthetic {
+            t: at,
+            ..Default::default()
+        });
+        let mut dual = [0; 1600];
+        let n = home::Source::read(&mut src, home::Node::Dual, &mut dual).unwrap();
+        let proof = sim::PrimaryPair::from_dual(3, RUN, now(at).monotonic_ns, &dual[..n]).unwrap();
+        let frame = || {
+            let mut view = sample(&other);
+            view.proof = Some(proof);
+            view.radio.access = a22x_radio_core::access::NR;
+            view.radio.circuit = false;
+            view.idle.data_enabled = case != "data-off";
+            view.inputs.override_exists = case == "override";
+            if case == "unknown-profile" {
+                view.inputs.data = primary::File::Missing;
+            }
+            view
+        };
+        let request = p
+            .plan(frame(), now(at))
+            .unwrap()
+            .expect("passive inspection");
+        assert!(!request.mutating());
+        p.finish(request, now(at), frame(), &mut src, no_write)
+            .unwrap();
+        assert!(p.held && !p.begun && !p.reading() && !p.uncertain());
+        assert!(p.apn(OWNER).is_none());
+        if case != "cold" {
+            let mut owner = OWNER;
+            if case == "wrong-owner" {
+                owner.generation += 1;
+            }
+            p.card_home(owner, profile::Home::new("00101").unwrap());
+        }
+        let bound = !matches!(case, "cold" | "wrong-owner");
+        assert_eq!(p.take_card_home().is_some(), bound, "{case}");
+        for dt in [STEP, 2 * STEP] {
+            assert!(p.plan(frame(), now(at + dt)).unwrap().is_none());
+            assert_eq!(p.recovered_for(OWNER, RUN, 3), bound, "{case}");
+            assert!(!p.recovered_for(OWNER, RUN + 1, 3));
+            assert!(!p.recovered_for(OWNER, RUN, 4));
+            assert_eq!(
+                p.checked(OWNER, RUN, frame().inputs, frame().idle.data_enabled)
+                    .is_some(),
+                case == "verified",
+                "{case}"
+            );
+            assert!(!p.begun && !p.reading() && p.pending.is_none());
+        }
     }
 }

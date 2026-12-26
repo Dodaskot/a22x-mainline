@@ -22,6 +22,7 @@ leaves below the supplied directories.
 | --- | --- | --- | --- |
 | `catalogues` | `serviceproviders.xml` and `apns-conf.xml` | `0644` | 1 through 4 MiB each |
 | `data` | Optional admitted shared JSON FD | `0600` | 1 through 4 MiB |
+| `policy` | Optional `data-catalogue` | `0600` | Exact ASCII `common-internet-v1` with one LF |
 | `policy` | Optional `initial-apns.json` | `0600` | 1 through 65536 bytes |
 | `run` | Lookup or attach marker | `0600` | 0 |
 | `run` | Pair marker | `0600` | 32 |
@@ -137,3 +138,13 @@ For cross tests generate the output on the host with
 its absolute path in the isolated test tree. Tests create temporary fixtures
 under `TMPDIR` or the test working directory. They use in-memory D-Bus
 messages, synthetic observations and callbacks with no transport.
+
+## Automatic Internet policy
+
+A root-owned `data-catalogue` enables the shared Internet directory for
+all current home networks. It stores no subscriber, slot or APN values.
+Removing it restores the original generated index policy. Either change
+invalidates previously prepared attach packets. The directory is built
+from sealed package files on admission and checked by file identity
+on each snapshot. A manual APN takes precedence. The service never
+creates the policy file itself.

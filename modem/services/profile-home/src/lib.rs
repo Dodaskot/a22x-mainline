@@ -7,6 +7,7 @@ mod resolve;
 pub use a22x_profile_auto::{Card, Clocks, Cut, Home, Receipt, Slot, MAX_CLOCK_DRIFT_NS};
 pub use a22x_profile_fs::{Node, Store};
 pub use records::{
+    reach, Reach,
     primary_registration, primary_serving_registration, ready_pair, ready_pair_follows,
     PrimaryRegistration,
 };
@@ -187,9 +188,19 @@ impl Inspection {
         open: impl FnOnce() -> Result<P>,
         submit: impl FnOnce(P, &[u8; PACKET_BYTES]) -> Delivery,
     ) -> Result<Flight> {
+        let time = Timeline::new(self.observed);
+        self.begin_at(src, open, submit, time)
+    }
+
+    fn begin_at<P>(
+        self,
+        src: &mut impl Source,
+        open: impl FnOnce() -> Result<P>,
+        submit: impl FnOnce(P, &[u8; PACKET_BYTES]) -> Delivery,
+        mut time: Timeline,
+    ) -> Result<Flight> {
         let cut = self.cut;
         need(cut.head < u32::MAX - 1 && cut.receipts.iter().all(|r| r.phase != 2))?;
-        let mut time = Timeline::new(self.observed);
         time.observe(src.clocks())?;
         src.confirm_root()?;
         let handle = open()?;
@@ -271,30 +282,94 @@ impl Inspection {
     }
 }
 
+/// Two complete observations preceding the one SIM2 request. This proof
+/// cannot be constructed from raw counters or reused for a second send.
+pub struct CheckedBegin {
+    previous: Cut,
+    current: Inspection,
+    time: Timeline,
+}
+
+impl CheckedBegin {
+    pub fn second(previous: Inspection, current: Inspection) -> Result<Self> {
+        if previous.slot != Slot::Two
+            || current.slot != Slot::Two
+            || !previous.cut.same_secondary_start(current.cut)
+        {
+            return Err(Error::Stale);
+        }
+        let mut time = Timeline::new(previous.observed);
+        time.observe(current.observed)?;
+        Ok(Self {
+            previous: previous.cut,
+            current,
+            time,
+        })
+    }
+
+    pub fn cuts(&self) -> (Cut, Cut) {
+        (self.previous, self.current.cut)
+    }
+
+    pub fn begin_with<P>(
+        self,
+        src: &mut impl Source,
+        open: impl FnOnce() -> Result<P>,
+        submit: impl FnOnce(P, &[u8; PACKET_BYTES]) -> Delivery,
+    ) -> Result<Flight> {
+        // The post-open read still requires exact equality. Its packet and
+        // the resulting Flight both use the same, newer lower bound.
+        self.current.begin_at(src, open, submit, self.time)
+    }
+}
+
 pub fn inspect(src: &mut impl Source, slot: Slot) -> Result<Inspection> {
+    inspect_named(src, slot).map_err(|(error, _)| error)
+}
+
+fn fill_named<'a>(
+    src: &mut impl Source,
+    node: Node,
+    dst: &'a mut [u8],
+) -> std::result::Result<&'a [u8], (Error, &'static str)> {
+    let name = match node {
+        Node::State => "state",
+        Node::Head => "head",
+        Node::Dual => "dual",
+        Node::Home => "home",
+        Node::Sec => "sec",
+    };
+    fill(src, node, dst).map_err(|error| (error, name))
+}
+
+/// The same, and which record did not fit. Its name only, never its content.
+pub fn inspect_named(
+    src: &mut impl Source,
+    slot: Slot,
+) -> std::result::Result<Inspection, (Error, &'static str)> {
     let mut state = [0; 8192];
     let mut head = [0; 128];
     let mut dual = [0; 1600];
     let mut home = [0; 512];
     let mut scratch = [0; 8192];
     let first = records::Slice {
-        state: fill(src, Node::State, &mut state)?,
-        head: fill(src, Node::Head, &mut head)?,
-        dual: fill(src, Node::Dual, &mut dual)?,
-        home: fill(src, Node::Home, &mut home)?,
+        state: fill_named(src, Node::State, &mut state)?,
+        head: fill_named(src, Node::Head, &mut head)?,
+        dual: fill_named(src, Node::Dual, &mut dual)?,
+        home: fill_named(src, Node::Home, &mut home)?,
     };
     for (node, raw, bound) in [
         (Node::Home, first.home, 512),
         (Node::Dual, first.dual, 1600),
         (Node::Head, first.head, 128),
     ] {
-        if raw != fill(src, node, &mut scratch[..bound])? {
-            return Err(Error::Stale);
+        if raw != fill_named(src, node, &mut scratch[..bound])? {
+            return Err((Error::Stale, "moved"));
         }
     }
-    let last = fill(src, Node::State, &mut scratch)?;
+    let last = fill_named(src, Node::State, &mut scratch)?;
     let observed = src.clocks();
-    let cut = records::parse(first, last, slot, observed)?;
+    let cut = records::parse(first, last, slot, observed).map_err(|e| (e, "content"))?;
     Ok(Inspection {
         cut,
         slot,
@@ -383,7 +458,28 @@ impl Flight {
         Ok(Poll::Waiting(self))
     }
 
-    pub fn poll(mut self, src: &mut impl Source, known: impl Fn(&str) -> bool) -> Result<Poll> {
+    pub fn poll(self, src: &mut impl Source, known: impl Fn(&str) -> bool) -> Result<Poll> {
+        self.poll_diagnosed(src, known).map_err(|(err, _)| err)
+    }
+
+    /// Identify the first failed comparison without exposing either observation.
+    /// Like poll, this consumes the only outstanding request.
+    pub fn poll_diagnosed(
+        self,
+        src: &mut impl Source,
+        known: impl Fn(&str) -> bool,
+    ) -> std::result::Result<Poll, (Error, &'static str)> {
+        let mut stage = "poll: sample";
+        self.poll_inner(src, known, &mut stage)
+            .map_err(|err| (err, stage))
+    }
+
+    fn poll_inner(
+        mut self,
+        src: &mut impl Source,
+        known: impl Fn(&str) -> bool,
+        stage: &mut &'static str,
+    ) -> Result<Poll> {
         let slot = self.origin.slot;
         let i = usize::from(slot.number() - 1);
         let v = self.origin.cut;
@@ -393,16 +489,25 @@ impl Flight {
             Err(error) => return Err(error),
         };
         let cut = fresh.cut;
+        *stage = "poll: timeline";
         self.time.observe(fresh.observed)?;
         self.time.observe(src.clocks())?;
         self.check_timeout()?;
-        if (v.run, v.source, v.control, v.cards) != (cut.run, cut.source, cut.control, cut.cards)
-            || matches!(v.ps, 2 | 6) && v.ps != cut.ps
-            || cut.ps_event < self.seen_ps
-            || cut.head < self.seen_head
-            || cut.head - v.head > 8
-            || cut.receipts[1 - i] != v.receipts[1 - i]
-        {
+        // The answer is one row with the label of this lane, at the place which
+        // this lane's own receipt names. The card, the registration and a
+        // lookup of the other slot can not change what it says. On 23.12. a
+        // card put into SIM1 cost SIM2 its lookup here, and with it the service.
+        let mismatch = match () {
+            _ if (v.run, v.source, v.control) != (cut.run, cut.source, cut.control) => "poll: run",
+            _ if v.cards[i] != cut.cards[i] => "poll: cards",
+            _ if matches!(v.ps, 2 | 6) && v.ps != cut.ps => "poll: registration",
+            _ if cut.ps_event < self.seen_ps => "poll: registration rollback",
+            _ if cut.head < self.seen_head => "poll: head rollback",
+            _ if cut.head - v.head > 8 => "poll: window",
+            _ => "",
+        };
+        if !mismatch.is_empty() {
+            *stage = mismatch;
             return Err(Error::Stale);
         }
         let old = v.receipts[i];
@@ -410,7 +515,9 @@ impl Flight {
         self.seen_head = cut.head;
         self.seen_ps = cut.ps_event;
         if r.serial == old.serial {
-            if self.pending || r != old || cut.head != v.head {
+            // The head counts the events of both slots, so it may move on.
+            if self.pending || r != old {
+                *stage = "poll: unchanged serial";
                 return Err(Error::Stale);
             }
             let age = self.time.latest.boottime_ns.saturating_sub(self.started);
@@ -419,16 +526,22 @@ impl Flight {
             }
             return Ok(Poll::Waiting(self));
         }
-        need(r.serial == old.serial + 1 && matches!(r.phase, 2 | 3))?;
+        *stage = "poll: answer serial";
+        need(old.serial.checked_add(1) == Some(r.serial))?;
+        *stage = "poll: answer phase";
+        need(matches!(r.phase, 2 | 3))?;
         if r.phase == 2 {
             self.pending = true;
             return Ok(Poll::Waiting(self));
         }
+        *stage = "poll: answer position";
         need(v.head < r.event && r.event <= cut.head)?;
+        *stage = "poll: answer check";
         let Some(home) = resolve_current(src, fresh, v.head, r.event, known, &mut self.time)?
         else {
             return self.wait(src);
         };
+        *stage = "poll: deadline";
         self.check_timeout()?;
         Ok(Poll::Resolved { cut, home })
     }

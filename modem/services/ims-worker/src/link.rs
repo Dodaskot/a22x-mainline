@@ -54,6 +54,7 @@ fn completion(value: &str) -> Result<ResultOf, Error> {
         "confirmed" => ResultOf::Confirmed,
         "withdrawn" => ResultOf::Withdrawn,
         "refused" => ResultOf::Refused,
+        "later" => ResultOf::Later,
         "unknown" => ResultOf::Unknown,
         _ => {
             let (word, value) = split(value)?;

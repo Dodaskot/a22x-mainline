@@ -328,8 +328,11 @@ fn current(bus: &Connection) -> Result<Option<String>> {
 }
 
 /// Time reserved at startup for the adapter to bind to the first stable
-/// pair of SIM snapshots. MM works on its own when it does not appear.
-const ADAPTER_WAIT: Duration = Duration::from_secs(30);
+/// pair of SIM snapshots. MM works on its own when it does not appear, and
+/// one that appears later is still admitted. The binding takes 1.3 to 1.6 s.
+/// Until it is over nothing may be written, so the first internet session,
+/// calls and messages wait for a program which only old clients need.
+const ADAPTER_WAIT: Duration = Duration::from_secs(4);
 
 enum State {
     Waiting,
@@ -458,6 +461,21 @@ impl Pair {
     pub fn waiting(&self) -> bool {
         matches!(*self.0.borrow(), State::Waiting)
             && self.1.get().is_some_and(|limit| Instant::now() < limit)
+    }
+    /// The pair which the adapter was prepared for is gone. That adapter
+    /// cannot bind any more. Its next start is admitted like a late one.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub fn missed(&self) {
+        self.1.set(None);
+    }
+    /// End the window at once. True if it was still open.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub fn one_card(&self) -> bool {
+        let open = self.waiting();
+        if open {
+            self.missed();
+        }
+        open
     }
     pub fn adapter(&self) -> bool {
         matches!(*self.0.borrow(), State::Live { .. })
@@ -634,5 +652,41 @@ mod tests {
         p.observe(":1.7", [3, 5]);
         assert!(p.adapter_lost() && !p.adapter() && !p.waiting());
         assert!(p.permit(None) && !p.permit(adapter));
+    }
+}
+
+#[cfg(all(test, feature = "service", not(feature = "guest")))]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn a_missed_adapter_ends_only_the_wait_and_may_come_later() {
+        let pair = Pair::new();
+        assert!(pair.waiting() && !pair.adapter() && !pair.adapter_lost());
+        pair.missed();
+        assert!(!pair.waiting() && !pair.adapter() && !pair.adapter_lost());
+        // `changed` admits the first owner of the name in this state.
+        assert!(matches!(*pair.0.borrow(), State::Waiting));
+        // Within the 8.5 s in which the module keeps the first session.
+        assert!(ADAPTER_WAIT >= Duration::from_secs(3) && ADAPTER_WAIT <= Duration::from_secs(5));
+    }
+
+    #[test]
+    fn one_card_opens_the_modem_at_once_and_a_bound_adapter_stays() {
+        let pair = Pair::new();
+        assert!(!pair.permit(None));
+        assert!(pair.one_card() && !pair.waiting() && pair.permit(None));
+        // Said once only, and never to an adapter which is at work.
+        assert!(!pair.one_card());
+        let live = Pair(
+            RefCell::new(State::Live {
+                name: ":1.7".into(),
+                observation: Observed::admitted([3, 4]),
+                origin: None,
+            }),
+            Cell::new(Instant::now().checked_add(Duration::from_secs(60))),
+        );
+        assert!(!live.one_card() && live.adapter());
+        assert!(live.permit(Some((":1.7", [3, 4]))));
     }
 }

@@ -48,7 +48,11 @@ impl Monitor {
 
     pub(super) fn expire(&mut self, now: u64) {
         if self.deadline().is_some_and(|deadline| now >= deadline) {
+            // The owner was busy for the whole time. The two switches still
+            // differ and no further signal will come: ask once more, or the
+            // end of the flight mode is lost and data stays off for good.
             self.pending = None;
+            self.query = self.active;
         }
     }
 }

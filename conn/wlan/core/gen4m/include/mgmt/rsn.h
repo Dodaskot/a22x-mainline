@@ -250,6 +250,11 @@ void rsnGenerateWpaNoneIE(IN struct ADAPTER *prAdapter,
 void rsnGenerateWPAIE(IN struct ADAPTER *prAdapter,
 		      IN struct MSDU_INFO *prMsduInfo);
 
+uint32_t rsnApSelectAkm(IN const uint32_t *pau4Akm, IN uint32_t u4Count);
+
+u_int8_t rsnApIsAkmOffered(IN const uint32_t *pau4Akm, IN uint32_t u4Count,
+		IN uint32_t u4Akm);
+
 void rsnGenerateRSNIE(IN struct ADAPTER *prAdapter,
 		      IN struct MSDU_INFO *prMsduInfo);
 

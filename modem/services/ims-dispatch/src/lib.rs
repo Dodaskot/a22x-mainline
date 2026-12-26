@@ -8,18 +8,21 @@ pub use a22x_ims_cp_driver as control;
 pub use a22x_ims_group_driver as group;
 pub use a22x_ims_mo_driver as mo;
 pub use a22x_ims_mt_driver as mt;
+pub use a22x_ims_sms as sms;
 pub use adapters::{cp, multi, reg_event, ussi, Response};
 use adapters::{sip, worker, Engines};
-use client::{Action, Event, EventKind, Kind, Loss, ResultOf, Voice, SECOND};
+use client::{Action, Event, EventKind, Kind, Loss, MediaFlow, ResultOf, Voice, SECOND};
 pub use client::{Binding, Error, Outcome, Ticket};
 use std::collections::{BTreeMap, VecDeque};
 
 mod engine;
 mod feedback;
+mod message;
 mod operations;
 mod voice;
 pub use feedback::{Feedback, VoiceReport};
-use operations::{ControlJob, Exchange, Pending};
+pub use message::SmsCommand;
+use operations::{Again, ControlJob, Exchange, Pending};
 use voice::Calls;
 
 const IO_TIMEOUT: u64 = 5 * SECOND;
@@ -38,6 +41,7 @@ pub enum Source {
     Registration,
     Subscription,
     Ussi,
+    Sms,
     Control,
     Voice(u64),
     Idle,
@@ -78,6 +82,7 @@ pub enum Input<'a> {
         text: &'a str,
     },
     Cp(cp::Event<'a>),
+    Sms(SmsCommand),
     Tick,
 }
 pub enum Transmission {
@@ -143,6 +148,8 @@ pub enum Output {
         ticket: Ticket,
     },
     Declined(Failure),
+    /// A received SMS to store, or the end of a sent one. Private.
+    Sms(sms::engine::Event),
     /// Includes the previous dialog's sequence ceiling for the next MT.
     SdpVersion {
         binding: Binding,
@@ -215,6 +222,27 @@ pub trait Ports {
     ) -> Option<&mut dyn multi::Control> {
         None
     }
+    /// The same transfer for an owner whose plans finish later. Unsupported
+    /// selects the synchronous pair above and must not consume the dialog.
+    fn group_queued(
+        &mut self,
+        _binding: Binding,
+        _epoch: u64,
+        _dialog: u64,
+        _last_serial: u64,
+    ) -> Result<group::queued::Config, Error> {
+        Err(Error::Unsupported)
+    }
+    /// One more outgoing call inside the queued group of this dialog.
+    fn group_outgoing(
+        &mut self,
+        _binding: Binding,
+        _epoch: u64,
+        _dialog: u64,
+        _number: &str,
+    ) -> Result<mo::Config, Error> {
+        Err(Error::Unsupported)
+    }
 }
 impl Ports for () {}
 
@@ -263,6 +291,10 @@ pub struct Dispatcher {
     ready: bool,
     stopped: bool,
     exited: bool,
+    /// Since when the end of a sound channel waits to be written.
+    unclosed: Option<u64>,
+    /// Plans of a call which has not heard yet that it is over.
+    let_go: Vec<(u64, u64)>,
     ledger: Ledger,
     epoch: u64,
     last_epoch: u64,
@@ -282,7 +314,14 @@ pub struct Dispatcher {
     waiting: BTreeMap<u64, Pending>,
     cp: control::Driver,
     jobs: BTreeMap<u64, ControlJob>,
+    sms: sms::engine::Engine,
+    again: Option<Again>,
+    tried: BTreeMap<u64, u8>,
     calls: Calls,
+    /// See [Dispatcher::farewell].
+    words: Vec<String>,
+    /// What was last published about the sound channel.
+    media: MediaFlow,
 }
 impl Dispatcher {
     pub fn new(binding: Binding) -> Result<Self, Error> {
@@ -293,6 +332,8 @@ impl Dispatcher {
             ready: false,
             stopped: false,
             exited: false,
+            unclosed: None,
+            let_go: Vec::new(),
             ledger: Ledger {
                 binding,
                 last: 0,
@@ -316,7 +357,12 @@ impl Dispatcher {
             waiting: BTreeMap::new(),
             cp: control::Driver::new(binding)?,
             jobs: BTreeMap::new(),
+            sms: Default::default(),
+            again: None,
+            tried: BTreeMap::new(),
             calls: Calls::default(),
+            words: Vec::new(),
+            media: MediaFlow::default(),
         })
     }
     pub fn binding(&self) -> Binding {
@@ -379,12 +425,14 @@ impl Dispatcher {
                     _ => None,
                 })
                 .min(),
+            self.again.as_ref().map(|a| a.at),
             self.exchange.as_ref().map(|x| x.deadline),
             self.exchange
                 .as_ref()
                 .filter(|x| x.watching)
                 .and_then(|_| self.engines.exchange_deadline_ns()),
             self.engines.ussi_deadline_ns(),
+            self.sms.deadline_ns().filter(|_| self.engine_open),
             self.subscription_deadline_ns(),
             self.calls.deadline_ns(),
             self.waiting.values().map(|w| w.deadline).min(),
@@ -404,6 +452,21 @@ impl Dispatcher {
             value,
         })
     }
+    /// See [cp::ChannelState].
+    pub fn channel(&self) -> cp::ChannelState {
+        self.cp.channel()
+    }
+
+    /// The modem still has something of a call which is over, see
+    /// [cp::ChannelState::owed].
+    pub fn owed(&self) -> bool {
+        self.cp.channel().owed(self.stopped || self.exited)
+    }
+
+    pub fn inherit(&mut self, channel: cp::ChannelState) {
+        self.cp.inherit(channel);
+    }
+
     pub fn reconcile(
         &mut self,
         binding: Binding,
@@ -451,7 +514,11 @@ impl Dispatcher {
             let _ = self.engines.cancel(x.ticket);
         }
         self.jobs.clear();
-        self.calls = Calls::default();
+        self.tried.clear();
+        self.again = None;
+        // Whatever has cut this dispatcher off, the other side of a call must
+        // not stay in a silent conversation.
+        self.words = std::mem::take(&mut self.calls).farewell();
         Ok(())
     }
 
@@ -524,6 +591,10 @@ impl Dispatcher {
                 }
             }
             Input::Cp(event) => self.control(Some(event), ports, &mut out),
+            Input::Sms(command) => {
+                self.sms_command(command, ports, &mut out);
+                Ok(())
+            }
             Input::Begin {
                 key,
                 paths,
@@ -557,6 +628,7 @@ impl Dispatcher {
                 matches!(
                     e,
                     Output::Declined(_)
+                        | Output::Sms(_)
                         | Output::InlineReceipt { .. }
                         | Output::ControlReceipt { .. }
                         | Output::Observe {
@@ -574,6 +646,27 @@ impl Dispatcher {
                 )
             });
         }
+        self.media_flow(&mut out);
         Ok((out, consumed))
+    }
+
+    /// Only what the modem confirmed counts, never an offer or an answer.
+    /// Reported last: a leg of a group already has its new state then.
+    /// The end of the worker closes the line for its owner, although the last
+    /// receipts of the modem can still follow. The owner forgets the sound
+    /// together with the line, so nothing is told after that.
+    fn media_flow(&mut self, out: &mut Vec<Output>) {
+        let flow = match self.cp.media() {
+            cp::MediaState::Idle | cp::MediaState::Unconfirmed => MediaFlow::Stopped,
+            cp::MediaState::Changing => MediaFlow::Changing,
+            cp::MediaState::Active(chosen) => MediaFlow::Running(chosen.map(|c| c.rate)),
+        };
+        if std::mem::replace(&mut self.media, flow) != flow && !self.exited && !self.stopped {
+            out.push(Output::Publish(Event {
+                binding: self.owner,
+                serial: None,
+                kind: EventKind::Media(flow),
+            }));
+        }
     }
 }

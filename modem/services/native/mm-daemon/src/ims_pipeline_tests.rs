@@ -90,7 +90,7 @@ impl Link {
             })),
             ..Routes::default()
         };
-        let mut ports = routes.ports().unwrap();
+        let mut ports = routes.ports(&Routes::default(), slot).unwrap();
         ports.advance(now()).unwrap();
         let mut backend = Backend::new(NonZeroU32::new(1).unwrap());
         backend

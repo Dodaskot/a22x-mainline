@@ -48,13 +48,15 @@ fn incoming_properties(b: &Backend, id: Id, number: &str) {
 }
 
 #[test]
-fn other_lines_draft_does_not_open_a_second_cs_owner_or_a_timer() {
+fn other_lines_claimed_draft_does_not_open_a_second_cs_owner_or_a_timer() {
     use a22x_telephony::subscription::Selection;
     for [peer, owner] in [LINES, [LINES[1], LINES[0]]] {
         let (mut work, mut b) = lines(None);
         let draft = b
             .create_call(Selection::Explicit(peer.slot), "0".into())
             .unwrap();
+        // An unclaimed draft yields to this ring instead.
+        b.begin(draft, Action::Start, 1).unwrap();
         work.event(
             &mut b,
             Event {
@@ -948,6 +950,7 @@ fn ims_outgoing_guarded_until_terminal() {
             if mode == "connected" {
                 d.until(|d| d.phase(id) == CallState::Active);
                 assert_eq!(d.markers(), [dial]);
+                d.until(|d| d.work.voice.audio_rate(&d.b, id).is_some());
                 let close = d.issue(Op::Hangup(id));
                 assert_eq!(d.phase(id), CallState::Ended);
                 assert_eq!(d.markers(), [dial, close]);
@@ -1006,6 +1009,7 @@ fn ims_incoming_draft_answer_delete_and_hangup() {
                 if mode != "supersede" {
                     d.until(|d| d.phase(id) == CallState::Active);
                     assert_eq!(d.markers(), reservations);
+                    d.until(|d| d.work.voice.audio_rate(&d.b, id).is_some());
                 }
             }
             reservations.push(d.issue(if mode == "replace" {

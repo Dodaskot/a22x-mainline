@@ -1,14 +1,21 @@
 //! USSI-specific SIP fields and requests. Transaction matching and header
 //! boundaries are shared with the rest of the IMS worker.
 use crate::{wire, xml, Error, Registration, Transport};
-use a22x_ims_core::{header, headers, headers_with_compact, transaction_key, MAX_HEADER};
-use std::fmt::Write;
+use a22x_ims_core::{
+    address::{self, host},
+    header, headers, headers_with_compact, transaction_key, MAX_HEADER,
+};
+use std::{fmt::Write, net::Ipv6Addr};
 
 pub(crate) const CONTENT: &str = "application/vnd.3gpp.ussd+xml";
 pub(crate) const PACKAGE: &str = "g.3gpp.ussd";
 const ACCEPT: &str = "Accept: application/sdp, multipart/mixed, application/vnd.3gpp.ussd+xml\r\n";
 const ALLOW: &str = "Allow: INVITE,ACK,CANCEL,BYE,INFO,OPTIONS\r\n";
 const RECV: &str = "Recv-Info: g.3gpp.ussd\r\n";
+
+fn ip(text: &str) -> Result<Ipv6Addr, Error> {
+    text.parse().map_err(|_| Error::InvalidSip)
+}
 
 fn valid_header(value: &str) -> bool {
     !value.is_empty() && !value.bytes().any(|b| matches!(b, 0..=8 | 10..=31 | 127))
@@ -220,7 +227,11 @@ impl Origin {
         let sid = u32::from_be_bytes(random[36..40].try_into().unwrap()) & 0x7fff_ffff;
         let boundary = format!("a22x-{}", hex(&random[40..]));
         let mut initial_routes = Vec::with_capacity(1 + reg.routes.len());
-        initial_routes.push(format!("<sip:[{}]:{};lr>", reg.pcscf, reg.proxy_port));
+        initial_routes.push(format!(
+            "<sip:{}:{};lr>",
+            host(ip(reg.pcscf)?),
+            reg.proxy_port
+        ));
         initial_routes.extend_from_slice(reg.routes);
         let target = format!(
             "sip:{};phone-context={}@{};user=dialstring",
@@ -242,10 +253,10 @@ impl Origin {
 
         // One inactive zero-port SDP offer. USSI neither opens media nor
         // reserves QoS, and it never performs a synchronous cell lookup.
-        let me = reg.me;
+        let me = address::sdp(ip(reg.me)?);
         let xml = xml::text(dial)?;
         let body = format!("--{boundary}\r\nContent-Type: application/sdp\r\n\r\n\
-            v=0\r\no=- {sid} 1 IN IP6 {me}\r\ns=-\r\nc=IN IP6 {me}\r\nt=0 0\r\n\
+            v=0\r\no=- {sid} 1 IN {me}\r\ns=-\r\nc=IN {me}\r\nt=0 0\r\n\
             m=audio 0 RTP/AVP 96\r\na=rtpmap:96 AMR/8000/1\r\na=inactive\r\n\r\n\
             --{boundary}\r\nContent-Type: {CONTENT}\r\nContent-Disposition: render;handling=optional\r\n\r\n\
             {xml}\r\n--{boundary}--\r\n");
@@ -297,7 +308,8 @@ impl Origin {
         } else {
             (port, server)
         };
-        if !valid_header(me) || !valid_header(server) {
+        let me = host(ip(me)?);
+        if !valid_header(server) {
             return Err(Error::InvalidSip);
         }
         let (method, peer, extra, body) = match request {
@@ -314,7 +326,7 @@ impl Origin {
             .filter(|p| !p.routes.is_empty())
             .map_or(self.initial_routes.as_slice(), |p| p.routes);
         let mut msg = String::with_capacity(512 + body.len() + extra.len());
-        write!(msg, "{method} {uri} SIP/2.0\r\nVia: SIP/2.0/UDP [{me}]:{port};branch={branch};rport\r\nMax-Forwards: 70\r\n").unwrap();
+        write!(msg, "{method} {uri} SIP/2.0\r\nVia: SIP/2.0/UDP {me}:{port};branch={branch};rport\r\nMax-Forwards: 70\r\n").unwrap();
         for path in routes {
             write!(msg, "Route: {path}\r\n").unwrap();
         }

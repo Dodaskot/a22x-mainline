@@ -1,6 +1,8 @@
 //! One bounded, synchronous DDS mode attempt on a caller-owned port.
 //! No bus, device, timer, command encoding, persistence or retries here.
-use super::{Change, Cut, Decision, Event, Mode, Pair, Request, Stop, Transfer, BOTH_LTE, LTE, NR};
+use super::{
+    Change, Cut, Decision, Event, Mode, Pair, Request, Step, Stop, Transfer, BOTH_LTE, LTE, NR,
+};
 use crate::{data_owner, Binding, Lane, Outcome, Slot};
 
 const FRESH_NS: u64 = 5_000_000_000;
@@ -101,6 +103,14 @@ fn known(mode: Mode) -> bool {
 }
 
 impl Scope {
+    /// The primary lane starts first. A saved selection of SIM2 retires
+    /// that attachment once before the paired mode owner can start.
+    pub fn first_lane(self, target: Slot) -> bool {
+        self.selected == Some(target)
+            && self.lane.slot == target
+            && self.lane.switches == if target == Slot::One { 0 } else { 1 }
+    }
+
     pub(super) fn cut(self, target: Slot, deadline_ns: u64) -> Result<Cut, Stop> {
         if self.boot == u64::MAX
             || self.serial == u64::MAX
@@ -249,11 +259,26 @@ impl<O: Owner> Attempt<'_, O> {
         self.cut
     }
 
-    fn run(mut self) -> Report {
+    fn run(mut self, policy: Policy) -> Report {
         let Some(original) = self.pair() else {
             return no_change(Stop::Unconfirmed);
         };
-        let (mut transfer, mut decision) = Transfer::begin(self.cut, original);
+        let (mut transfer, mut decision) = match policy {
+            Policy::Transfer => Transfer::begin(self.cut, original),
+            Policy::Follow => Transfer::begin_selected(self.cut, original),
+            Policy::Limit => Transfer::begin_limit(self.cut, original, Step::LimitSelected),
+            Policy::Release => Transfer::begin_limit(self.cut, original, Step::ReleasePrevious),
+            Policy::BootCap => {
+                // Both GETs belong to this transaction. begin_limit accepts
+                // only one NR and one LTE, or a no-op on two LTE replies.
+                let lower = if original[self.cut.request.target as usize] == Some(NR) {
+                    Step::LimitSelected
+                } else {
+                    Step::ReleasePrevious
+                };
+                Transfer::begin_limit(self.cut, original, lower)
+            }
+        };
         let mut verified = original;
         // Only lower and raise are executable. A rollback is a separate decision.
         for index in 0..2 {
@@ -287,7 +312,9 @@ impl<O: Owner> Attempt<'_, O> {
             _ => Stop::Uncertain,
         };
         let recovery = match stop {
-            Stop::TargetRejected if verified == BOTH_LTE => Recovery::Manual,
+            Stop::TargetRejected if original != BOTH_LTE && verified == BOTH_LTE => {
+                Recovery::Manual
+            }
             Stop::Uncertain => {
                 verified = EMPTY;
                 Recovery::Reconcile
@@ -303,7 +330,49 @@ impl<O: Owner> Attempt<'_, O> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Policy {
+    Transfer,
+    Follow,
+    Limit,
+    Release,
+    BootCap,
+}
+
 pub fn execute(owner: &mut impl Owner, target: Slot, deadline_ns: u64) -> Report {
+    execute_policy(owner, target, deadline_ns, Policy::Transfer)
+}
+
+/// Honor an explicit 5G preference even when the previous slot is
+/// already restricted to LTE. Inspection never authorizes a SET.
+pub fn execute_selected(owner: &mut impl Owner, target: Slot, deadline_ns: u64) -> Report {
+    execute_policy(owner, target, deadline_ns, Policy::Follow)
+}
+
+/// One explicit LTE selection for the confirmed data line. On a
+/// successful change two new GETs must prove LTE on both lines.
+pub fn limit_selected(owner: &mut impl Owner, target: Slot, deadline_ns: u64) -> Report {
+    execute_policy(owner, target, deadline_ns, Policy::Limit)
+}
+
+/// After DDS moved to a confirmed LTE line, retire NR from the old line.
+/// Boot and manual choices have independent policies.
+pub fn release_previous(owner: &mut impl Owner, target: Slot, deadline_ns: u64) -> Report {
+    execute_policy(owner, target, deadline_ns, Policy::Release)
+}
+
+/// One clean initial attachment with an explicit LTE preference. The
+/// receipt owner must prove both records are still empty before calling.
+pub fn cap_initial(owner: &mut impl Owner, target: Slot, deadline_ns: u64) -> Report {
+    execute_policy(owner, target, deadline_ns, Policy::BootCap)
+}
+
+fn execute_policy(
+    owner: &mut impl Owner,
+    target: Slot,
+    deadline_ns: u64,
+    policy: Policy,
+) -> Report {
     let Some(scope) = owner.snapshot(deadline_ns) else {
         return no_change(Stop::Conflict);
     };
@@ -311,11 +380,25 @@ pub fn execute(owner: &mut impl Owner, target: Slot, deadline_ns: u64) -> Report
         Ok(cut) => cut,
         Err(reason) => return no_change(reason),
     };
+    if policy == Policy::Release && scope.lane.switches == 0 {
+        return no_change(Stop::Policy);
+    }
+    if policy == Policy::BootCap && !scope.first_lane(target) {
+        return no_change(Stop::Conflict);
+    }
+    if matches!(policy, Policy::Limit | Policy::Release | Policy::BootCap)
+        && (scope.authorization != Authorization::Apply
+            || !matches!(scope.preference, Preference::Known { common: None, .. })
+            || cut.request.preference[target as usize] != Some(LTE)
+            || !matches!(cut.request.preference[1 - target as usize], Some(LTE | NR)))
+    {
+        return no_change(Stop::Policy);
+    }
     Attempt {
         owner,
         scope,
         cut,
         last: [None; 2],
     }
-    .run()
+    .run(policy)
 }

@@ -51,6 +51,7 @@ fn parse_batch(state: &mut State, now: u64, ids: [Id; 2], arg: &str) -> Update {
                 multi_closing: flags.contains('x'),
                 multi_draining: flags.contains('d'),
                 multi_pending: flags.contains('p').then_some(ids[0]),
+                peer_hold: false,
             }),
         )
         .unwrap()
@@ -166,6 +167,9 @@ fn pinned_python_audio_methods() {
                 }
                 Command::Ringback(on) => ringback = on,
                 Command::Start(session) => write!(ops, "+{}", helper_name(session.helper)).unwrap(),
+                Command::PrepareReceive { .. } | Command::ActivateReceive(_) => {
+                    panic!("legacy traces cannot authorize staged speech")
+                }
                 Command::Stop { session, grace_ms } => {
                     write!(ops, "-{}{grace_ms}", helper_name(session.helper)).unwrap()
                 }

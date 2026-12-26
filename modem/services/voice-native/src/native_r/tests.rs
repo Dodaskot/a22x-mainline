@@ -54,6 +54,7 @@ struct Fake {
     after: Snapshot,
     calls: [Vec<Object>; 2],
     state: i32,
+    others: Vec<(Object, i32)>,
     output: &'static str,
     missing: &'static str,
     changed: Option<usize>,
@@ -71,6 +72,7 @@ impl Fake {
             before,
             calls,
             state: 4,
+            others: vec![],
             output: "",
             missing: "",
             changed: None,
@@ -100,8 +102,8 @@ impl Probe for Fake {
         Ok(self.calls[index].clone())
     }
     fn state(&self, call: &str) -> Result<i32> {
-        assert_eq!(call, &*self.before.children[0].0);
-        Ok(self.state)
+        let other = self.others.iter().find(|(path, _)| **path == *call);
+        Ok(other.map_or(self.state, |(_, state)| *state))
     }
     fn audio(&self, key: &str) -> Result<bool> {
         if self.missing == key {
@@ -265,4 +267,47 @@ fn authority_rejects_invalid_slot_generation_flags_and_paths() {
         }
         assert!(Snapshot::read(&message(&s, 1)).is_err());
     }
+}
+
+#[test]
+fn ended_calls_of_both_sims_do_not_count() {
+    let old = [path(CALL, "4294967297"), path(CALL, "4294967298")];
+    let build = |states: [i32; 2]| {
+        let mut f = Fake::new(0);
+        for (i, call) in old.iter().enumerate() {
+            f.before
+                .children
+                .push((call.clone(), (i as u32 + 1, 21 + i as u64, false)));
+            f.calls[i].push(call.clone());
+            f.others.push((call.clone(), states[i]));
+        }
+        f.after = f.before.clone();
+        f
+    };
+    assert!(requested(&build([7, 7])).unwrap());
+    // Ringing, waiting, held, dialling or a second active call.
+    for state in [-1, 0, 1, 2, 3, 4, 5, 6] {
+        assert!(!requested(&build([7, state])).unwrap(), "state {state}");
+        assert!(!requested(&build([state, 7])).unwrap(), "state {state}");
+    }
+    // Listed by the modem but without an authority row of its own.
+    for state in [0, 3, 4, 7] {
+        let mut f = build([7, state]);
+        f.before.children.retain(|(path, _)| *path != old[1]);
+        f.after = f.before.clone();
+        assert_eq!(requested(&f).unwrap(), state == 7, "unbound state {state}");
+    }
+    let mut f = build([7, 7]);
+    f.state = 7;
+    assert!(!requested(&f).unwrap(), "every call has ended");
+}
+
+#[test]
+fn an_unresolved_sms_does_not_keep_the_light_on() {
+    let mut f = Fake::new(0);
+    for line in &mut f.before.lines {
+        line.1 .3 |= 32;
+    }
+    f.after = f.before.clone();
+    assert!(requested(&f).unwrap());
 }

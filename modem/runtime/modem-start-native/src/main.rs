@@ -8,6 +8,7 @@ mod modules;
 mod pair;
 mod power;
 mod reader;
+mod steps;
 
 use a22x_attempts_native::Attempts;
 use a22x_boot_state_native::{
@@ -27,14 +28,13 @@ use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
+use steps::Step;
 
 const ENTRY: &str = "/run/a22x/lib/a22x-modem/a22x-modem";
 const STOPPING: &str = "/run/a22x-modem-stopping";
 const STOP: &str = "/sys/kernel/debug/a22x_sms/stop";
 const STATE: &str = "/sys/kernel/debug/a22x_sms/state";
 const CONTINUITY: &str = "/sys/kernel/debug/a22x_ccci_runtime_probe/service-continuity";
-const SHARED: &str = "/sys/kernel/debug/a22x_ccci_memory_prep/status";
-const FIRST: &str = "/sys/kernel/debug/a22x_ccci_first_hs1/status";
 
 /// The place of the last refused check, for the one line in the journal.
 static REFUSED: std::sync::Mutex<Option<&'static std::panic::Location<'static>>> =
@@ -113,9 +113,15 @@ fn kernel_clean(input: &[u8]) -> Result<()> {
             .ok_or(Error::Unknown)?;
         ensure(
             !name.is_empty()
-                && ![b"a22x_ccci".as_slice(), b"a22x_mt6315", b"a22x_ccb"]
-                    .iter()
-                    .any(|n| name.starts_with(n)),
+                && ![
+                    b"a22x_ccci".as_slice(),
+                    b"a22x_mt6315",
+                    b"a22x_ccb",
+                    // n106 on: the one module, the platform driver
+                    b"a22x_modem",
+                ]
+                .iter()
+                .any(|n| name.starts_with(n)),
         )?;
         seen = true;
     }
@@ -160,7 +166,6 @@ struct Boot {
     root: Root,
     platform: Platform,
     group: Option<Verified>,
-    params: Option<Parameters>,
     attempts: Option<Attempts>,
     notification: Option<UnixDatagram>,
     began: Option<Instant>,
@@ -198,7 +203,6 @@ impl Boot {
             root,
             platform,
             group: None,
-            params: None,
             attempts: None,
             notification: None,
             began: None,
@@ -228,6 +232,26 @@ impl Boot {
     fn counter(&mut self) -> Result<&mut Attempts> {
         self.attempts.as_mut().ok_or(Error::Count)
     }
+
+    /// One step of steps.rs. Module options pass through Parameters, which
+    /// gives the kernel exactly the bytes of the step and erases its copy.
+    fn run(&mut self, step: Step) -> Result<()> {
+        match step {
+            Step::Insert(name, options) => {
+                let group = self.group.as_ref().ok_or(Error::Unknown)?;
+                let options = Parameters::read(options)?;
+                modules::insert(group, name, options.as_cstr()?)
+            }
+            Step::Stage(command) => files::send_once(files::open(steps::STAGE, true)?, command),
+            Step::Phase(path, expected) => files::phase(&files::read(path, 65536)?, expected),
+            Step::FinishCold => modules::finish_cold_init(),
+            Step::Restore => self.rails.restore(),
+            Step::Reader => {
+                self.reader = Some(Reader::begin()?);
+                Ok(())
+            }
+        }
+    }
 }
 
 impl Ports<3> for Boot {
@@ -246,9 +270,8 @@ impl Ports<3> for Boot {
         self.attempts = Some(Attempts::open(&self.root)?);
         self.group = Some(checked(a22x_kernel_set_native::verify(&self.root))?);
         self.verify_group()?;
-        // The module's defaults are its configuration. The old parameter
-        // file (one name per recorded start step) is no longer read.
-        self.params = Some(Parameters::read(&b"cycle_managed=1"[..])?);
+        // The module's defaults are its configuration (steps.rs). The old
+        // parameter file (one name per recorded start step) is no longer read.
         self.unopened()
     }
 
@@ -266,45 +289,26 @@ impl Ports<3> for Boot {
     }
 
     fn prepare(&mut self) -> Result<()> {
-        self.verify_group()?;
+        let set = self.verify_group()?.set();
         self.unopened()?;
         nv::begin();
         self.rails.park()?;
-        let group = self.group.as_ref().ok_or(Error::Unknown)?;
-        modules::insert(
-            group,
-            "power-restore.ko",
-            c"run_test=1 allow_restore=1 c18_edge=1",
-        )?;
-        modules::insert(group, "a22x_ccci_memory_prep.ko", c"run_test=1")?;
-        files::phase(&files::read(SHARED, 65536)?, b"stage=prepared error=0")?;
-        modules::insert(
-            group,
-            "cold-initializer.ko",
-            c"run_test=1 allow_write=1 cold_first_boot=1",
-        )?;
-        modules::finish_cold_init()?;
-        self.rails.restore()?;
-        self.reader = Some(Reader::begin()?);
-        modules::insert(
-            group,
-            "a22x_ccci_first_hs1.ko",
-            c"run_test=1 allow_restart=1",
-        )?;
-        files::phase(&files::read(FIRST, 65536)?, b"stage=hs1 result=0")
+        // Five modules or three (the owner inside runtime.ko): steps.rs.
+        for step in steps::prepare(set) {
+            self.run(step)?;
+        }
+        Ok(())
     }
 
     fn activate(&mut self, choice: Runtime) -> Result<()> {
         // This service owns the primary declared in its BOOT image. Another
         // image or a reserve needs its own explicit, verified activation.
         ensure(choice == Runtime::Primary && !files::available(STOPPING)?)?;
-        let args = self.params.take().ok_or(Error::Unknown)?;
         // The module answers the modem from this image. Without one it
         // still has its recorded answers, so a failure here is no stop.
         nv::finish();
-        let group = self.verify_group()?;
-        modules::insert(group, "runtime.ko", args.as_cstr()?)?;
-        drop(args);
+        let set = self.verify_group()?.set();
+        self.run(steps::activate(set))?;
         self.group = None;
         let reader = self.reader.as_ref().ok_or(Error::Unknown)?;
         files::wait(Duration::from_secs(20), Duration::from_millis(200), || {

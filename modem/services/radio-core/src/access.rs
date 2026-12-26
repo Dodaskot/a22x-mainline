@@ -6,7 +6,7 @@ use crate::{
 };
 use a22x_telephony::{
     passive::projection,
-    registration::{CardKey, Registration, Snapshot},
+    registration::{CardKey, Registration, Snapshot, ACT_NR},
 };
 
 mod secondary_nr;
@@ -33,22 +33,52 @@ fn require(owner: Binding, slot: Slot) -> Result<(), Error> {
 /// One coherent, already matched SIM1 sample. The caller has validated
 /// registration, card generation, availability and the current driver run.
 pub fn primary(owner: Binding, registered: bool, act: u8, scg: u8) -> Result<Access, Error> {
+    // The historical aggregate registration mask lacks a packet domain.
+    // It cannot establish either standalone or non-standalone NR.
+    primary_with_ps(owner, registered, false, act, scg)
+}
+
+/// A domain-specific report. Set packet only for a current registered PS
+/// sample of this card. Only pass an active SCG matched to the same
+/// serving network and registration. A voice-only report cannot prove NR.
+pub fn primary_with_ps(
+    owner: Binding,
+    registered: bool,
+    packet: bool,
+    act: u8,
+    scg: u8,
+) -> Result<Access, Error> {
     require(owner, Slot::One)?;
-    if scg > 1 {
-        return Err(Error::Protocol);
-    }
-    let technologies = match (registered, act) {
-        (true, 1) => 1 << 1,
-        (true, 2) => 1 << 3,
-        (true, 3) => 1 << 4,
-        (true, 33) if scg == 1 => LTE | NR,
-        (true, 33) => LTE,
-        _ => 0,
-    };
+    let technologies = current_technologies(registered, packet, act, scg)?;
     Ok(Access {
         owner,
         technologies,
-        scg: (registered && act == 33).then_some(scg == 1),
+        scg: (registered && packet && act == 33).then_some(scg == 1),
+    })
+}
+
+/// Access bits for a validated registration of the current SIM. An aggregate
+/// registration mask alone cannot prove the domain of the last report.
+pub fn current_technologies(
+    registered: bool,
+    packet: bool,
+    act: u8,
+    scg: u8,
+) -> Result<u32, Error> {
+    // The device produces 255 before the first LTE SCG event. Standalone
+    // registration does not require the LTE secondary-cell indicator.
+    if scg > 1 && !(registered && packet && act == ACT_NR && scg == u8::MAX) {
+        return Err(Error::Protocol);
+    }
+    Ok(match (registered, act) {
+        (true, 1) => 1 << 1,
+        (true, 2) => 1 << 3,
+        (true, 3) => 1 << 4,
+        (true, 33) if packet && scg == 1 => LTE | NR,
+        (true, 33) => LTE,
+        // Native NR registration, independent of SCG on a prior LTE cell.
+        (true, ACT_NR) if packet => NR,
+        _ => 0,
     })
 }
 

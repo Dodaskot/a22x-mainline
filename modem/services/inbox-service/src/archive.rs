@@ -8,6 +8,9 @@ use crate::{
 pub(crate) struct Pending {
     op: Operation,
     target: Option<Id>,
+    /// A replacement by PID: the object goes, but no client asked, so no
+    /// Completion is produced.
+    replace: bool,
     files: Vec<u64>,
     names: Vec<String>,
     // A verified receipt is consumed exactly once, even if MM's local
@@ -57,6 +60,17 @@ impl Inbox {
         target: Option<Id>,
         files: Vec<u64>,
     ) -> Result<()> {
+        self.archive_with(owner, serial, target, files, false)
+    }
+
+    pub(crate) fn archive_with(
+        &mut self,
+        owner: Binding,
+        serial: u64,
+        target: Option<Id>,
+        files: Vec<u64>,
+        replace: bool,
+    ) -> Result<()> {
         if serial <= self.last_serial || !self.current(owner) {
             return Err(Error::Stale);
         }
@@ -67,7 +81,7 @@ impl Inbox {
             owner,
             serial,
             count: files.len() as u8,
-            duplicate: target.is_none(),
+            automatic: target.is_none() || replace,
         };
         let mut names = Vec::with_capacity(files.len());
         let mut records = Vec::with_capacity(files.len());
@@ -76,7 +90,7 @@ impl Inbox {
             let valid = match active.kind {
                 Kind::Published(id) => target == Some(id),
                 Kind::Sms => target.is_some(),
-                Kind::Duplicate => target.is_none(),
+                Kind::Duplicate | Kind::Indicator => target.is_none(),
                 Kind::Held => false,
             };
             if !valid
@@ -93,6 +107,7 @@ impl Inbox {
         self.pending = Some(Pending {
             op,
             target,
+            replace,
             files,
             names,
             committed: false,
@@ -139,7 +154,7 @@ impl Inbox {
                 _ => (),
             }
         }
-        if let Some(id) = pending.target {
+        if let Some(id) = pending.target.filter(|_| !pending.replace) {
             update.completion = Some(Completion {
                 owner,
                 serial: pending.op.serial,
@@ -184,6 +199,7 @@ impl Inbox {
                 self.core.dismiss(owner, key)?
             }
             self.messages.remove(&id);
+            self.replacements.forget(id.raw());
             update.removed.push(id);
         }
         for (file, name) in pending.files.iter().zip(&pending.names) {
@@ -193,11 +209,11 @@ impl Inbox {
                 self.core.archived(owner, name);
             }
         }
-        // A committed duplicate has no client or object to notify. Losing
+        // An automatic archive has no client or object to notify. Losing
         // its owner must not discard the withdrawal or stop the other SIM.
         // Client deletions still require the original binding, including
         // an MMS withdrawn while its archive was in progress.
-        if current || pending.target.is_none() {
+        if current || pending.target.is_none() || pending.replace {
             Ok(())
         } else {
             Err(Error::Stale)

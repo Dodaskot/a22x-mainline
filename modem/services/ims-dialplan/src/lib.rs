@@ -120,6 +120,14 @@ impl DialPlan {
         }
     }
 
+    /// The voicemail number of a home network, if every provider listed for
+    /// this exact code that names one names the same. Never a prefix match.
+    pub fn voicemail(&self, plmn: &str) -> Option<&str> {
+        (digits(plmn, 5..=6) && self.current())
+            .then(|| self.names.voicemail(plmn))
+            .flatten()
+    }
+
     /// Iterate over distinct public (PLMN, region) pairs in lexical order.
     /// APN-only networks never contribute a region.
     pub fn regions_by_plmn(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -246,6 +254,26 @@ impl Network {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A call for help never goes over IMS here: its number has no full form,
+    /// so its line is not asked, and it takes the circuit. Model only.
+    #[test]
+    fn a_number_for_help_has_no_way_over_ims() {
+        let xml = br#"<serviceproviders><country code="de"><provider><name>Test</name>
+            <network-id mcc="001" mnc="01"/></provider></country></serviceproviders>"#;
+        let owner = Arc::new(());
+        let plan = DialPlan::shared(None, xml, b"<apns/>", &owner);
+        for number in ["112", "110", "911", "999", "000", "08", "118", "119"] {
+            let full = plan.full_number_for_home_with(number, "00101", |_, _| panic!());
+            assert!(full.is_none(), "{number}");
+            assert!(normalize_national(number, "DE").is_none());
+        }
+        let full = plan.full_number_for_home_with("0000000", "00101", |_, region| {
+            assert_eq!(region, "DE");
+            Some("+9990000001".into())
+        });
+        assert!(full.is_some(), "every other number still has one");
+    }
 
     #[test]
     fn shared_plan_is_owned_by_the_file_seal_even_when_xml_matches() {

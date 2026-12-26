@@ -134,7 +134,12 @@ fn foreign_blocked_claimed_or_uncertain_draft_must_not_be_released() {
             let draft = r.draft();
             let mut serial = None;
             match stage {
+                // An untouched draft of the other line yields, see
+                // draft_yields.rs. A claimed one is not released.
                 "peer" => {
+                    let Start::Submit(_) = r.b.begin(draft, Action::Start, r.now).unwrap() else {
+                        panic!()
+                    };
                     r.owner = peer;
                     r.online();
                 }
@@ -392,5 +397,27 @@ fn late_active_or_queued_call_added_cannot_attach_to_a_replacement() {
             r.s.take_worker_announcement(&r.b, line, EPOCH, &mut next),
             Err(Error::Stale)
         );
+    }
+}
+
+#[test]
+fn the_forwarding_mark_belongs_to_one_call_and_never_to_its_number() {
+    for (line, peer) in [(ONE, TWO), (TWO, ONE)] {
+        for (text, number, forwarded) in [
+            (Some("0008"), "0008", false),
+            (Some("0008;forwarded"), "0008", true),
+            (Some(";forwarded"), "", true),
+            (None, "", false),
+        ] {
+            let mut r = ready(line);
+            let u = r.send(E::Incoming(text.map(str::to_owned)));
+            let id = u.announce[0].unwrap();
+            assert_eq!(u.forwarded, forwarded.then_some(id));
+            assert_eq!(r.b.object(id).unwrap().number, number);
+            assert!(r.s.list(&r.b, peer).unwrap().is_empty());
+            // A second caller of this worker is refused and marks nothing.
+            let next = r.send(E::Incoming(Some("0009;forwarded".into())));
+            assert_eq!(next.forwarded, None);
+        }
     }
 }

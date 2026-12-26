@@ -320,6 +320,18 @@ impl multi::Control for PlanControl<'_> {
         }
         voice::answer_sdp(me, id, offer)
     }
+    fn answer_update(
+        &mut self,
+        me: Ipv6Addr,
+        origin: (u64, u64),
+        offer: &str,
+        current: &str,
+    ) -> Result<String, Error> {
+        if me != self.local {
+            return Err(Error::Stale);
+        }
+        voice::answer_update(me, origin, offer, current)
+    }
     fn send(&mut self, packet: &str) -> multi::Delivery {
         self.signal(Route::Send, packet)
     }

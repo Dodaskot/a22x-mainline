@@ -163,3 +163,58 @@ fn changed_state_or_replaced_directory_invalidates_the_first_read() {
     }
     println!("MODULE\tidentity\t3");
 }
+
+#[test]
+fn the_merged_module_by_its_own_name_and_never_both() {
+    let root = fixture();
+    let merged = root.join(MERGED_PATH);
+    fs::create_dir_all(merged.join("notes")).unwrap();
+    fs::write(merged.join("initstate"), b"live\n").unwrap();
+    fs::write(merged.join("notes/.note.gnu.build-id"), NOTE).unwrap();
+    assert_eq!(check_module(&root, PIN), Ok(()));
+    fs::write(merged.join("notes/.note.gnu.build-id"), OTHER).unwrap();
+    assert_eq!(
+        check_module(&root, PIN),
+        Err(ModuleError::WrongLoadedModule)
+    );
+    fs::write(merged.join("notes/.note.gnu.build-id"), NOTE).unwrap();
+    fs::write(merged.join("initstate"), b"coming\n").unwrap();
+    assert_eq!(check_module(&root, PIN), Err(ModuleError::NotLive));
+    fs::write(merged.join("initstate"), b"live\n").unwrap();
+    // Both names at once: not the module this BOOT knows.
+    populate(&root);
+    assert_eq!(
+        check_module(&root, PIN),
+        Err(ModuleError::WrongLoadedModule)
+    );
+    println!("MODULE\tmerged\t4");
+}
+
+#[test]
+fn the_platform_module_by_its_own_name_and_never_two() {
+    // n106: a22x_modem alone is the module; with either older name also
+    // loaded it is not the module this BOOT knows.
+    for other in [MODULE_PATH, MERGED_PATH] {
+        let root = fixture();
+        let platform = root.join(PLATFORM_PATH);
+        fs::create_dir_all(platform.join("notes")).unwrap();
+        fs::write(platform.join("initstate"), b"live\n").unwrap();
+        fs::write(platform.join("notes/.note.gnu.build-id"), NOTE).unwrap();
+        assert_eq!(check_module(&root, PIN), Ok(()));
+        fs::write(platform.join("notes/.note.gnu.build-id"), OTHER).unwrap();
+        assert_eq!(
+            check_module(&root, PIN),
+            Err(ModuleError::WrongLoadedModule)
+        );
+        fs::write(platform.join("notes/.note.gnu.build-id"), NOTE).unwrap();
+        let second = root.join(other);
+        fs::create_dir_all(second.join("notes")).unwrap();
+        fs::write(second.join("initstate"), b"live\n").unwrap();
+        fs::write(second.join("notes/.note.gnu.build-id"), NOTE).unwrap();
+        assert_eq!(
+            check_module(&root, PIN),
+            Err(ModuleError::WrongLoadedModule)
+        );
+    }
+    println!("MODULE\tplatform\t3");
+}

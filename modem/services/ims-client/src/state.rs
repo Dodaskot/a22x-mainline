@@ -20,6 +20,23 @@ impl Call {
         self.control.is_some_and(|(_, ending)| ending)
     }
 }
+/// The one group command that still waits for its answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Request {
+    Leg(LegKey, MultiAction),
+    DropAll,
+    Join,
+    Dial,
+}
+impl Request {
+    pub(crate) fn key(self) -> Option<LegKey> {
+        match self {
+            Self::Leg(key, _) => Some(key),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DialogState {
     Active,
@@ -70,7 +87,7 @@ impl Reporting {
                     ..
                 },
             ) if multi => Ok(Multi),
-            (Multi, Report::Leg { .. }) => Ok(Multi),
+            (Multi, Report::Leg { .. } | Report::MultiRefused(_)) => Ok(Multi),
             (Multi, Report::MultiDone) => Ok(Closed),
             (Outgoing | Invited | Incoming | Unannounced | Active, Report::Ended(_)) => Ok(Closed),
             _ => Err(Error::WrongState),
@@ -103,10 +120,10 @@ pub struct State {
     prior_calls: u64,
     enable: Option<u64>,
     multi_ready: bool,
-    legs: [Option<LegKey>; 2],
+    legs: [Option<LegKey>; 3],
     group: bool,
     last_leg: u64,
-    multi_request: Option<(u64, Option<(LegKey, MultiAction)>)>,
+    multi_request: Option<(u64, Request)>,
     cookie: Option<u64>,
     ussi: Option<Dialog>,
     batch: Option<Batch>,
@@ -117,7 +134,11 @@ pub struct State {
 }
 impl State {
     pub fn new(owner: Binding, now_ns: u64) -> Result<Self, Error> {
-        if owner.generation == 0 {
+        Self::after_ticket(owner, now_ns, 0)
+    }
+
+    pub(crate) fn after_ticket(owner: Binding, now_ns: u64, floor: u64) -> Result<Self, Error> {
+        if owner.generation == 0 || floor > a22x_ims_worker::registration::MAX_TICKET_FLOOR {
             return Err(Error::InvalidArgs);
         }
         Ok(Self {
@@ -129,7 +150,7 @@ impl State {
             registered: false,
             epoch: 0,
             tx: None,
-            last_ticket: 0,
+            last_ticket: floor,
             confirm_serial: None,
             incoming: None,
             dialog: None,
@@ -142,7 +163,7 @@ impl State {
             prior_calls: 0,
             enable: None,
             multi_ready: false,
-            legs: [None; 2],
+            legs: [None; 3],
             group: false,
             last_leg: 0,
             multi_request: None,
@@ -163,6 +184,9 @@ impl State {
     }
     pub fn registered(&self) -> bool {
         self.ready() && self.registered && self.failure_epoch != Some(self.epoch)
+    }
+    pub(crate) fn last_ticket(&self) -> u64 {
+        self.last_ticket
     }
     pub fn epoch(&self) -> Option<u64> {
         (self.epoch != 0).then_some(self.epoch)
@@ -253,7 +277,7 @@ impl State {
         self.incoming = None;
         self.queued_incoming = 0;
         self.prior_calls = 0;
-        self.legs = [None; 2];
+        self.legs = [None; 3];
         self.group = false;
         Ok(())
     }
@@ -311,6 +335,8 @@ impl State {
                     | Command::Busy
                     | Command::Hangup
                     | Command::Multi { .. }
+                    | Command::DialLeg(_)
+                    | Command::Join(_)
                     | Command::DropAll
             )
         {
@@ -333,6 +359,18 @@ impl State {
                     && self.legs.contains(&Some(*key))
                     && self.multi_request.is_none()
                     && (*action == MultiAction::Drop || self.registered()) => {}
+            Command::DialLeg(_)
+                if self.multi_ready()
+                    && self.registered()
+                    && self.group
+                    && self.multi_request.is_none()
+                    && self.legs.iter().flatten().count() == 1 => {}
+            Command::Join(_)
+                if self.multi_ready()
+                    && self.registered()
+                    && self.group
+                    && self.multi_request.is_none()
+                    && matches!(self.legs, [Some(_), Some(_), None]) => {}
             Command::DropAll
                 if self.multi_ready() && self.group && self.multi_request.is_none() => {}
             Command::Ussi(value) if self.registered() => {
@@ -380,9 +418,11 @@ impl State {
                 }
                 Command::EnableMulti => self.enable = Some(serial),
                 Command::Multi { key, action } => {
-                    self.multi_request = Some((serial, Some((key, action))))
+                    self.multi_request = Some((serial, Request::Leg(key, action)))
                 }
-                Command::DropAll => self.multi_request = Some((serial, None)),
+                Command::DropAll => self.multi_request = Some((serial, Request::DropAll)),
+                Command::DialLeg(_) => self.multi_request = Some((serial, Request::Dial)),
+                Command::Join(_) => self.multi_request = Some((serial, Request::Join)),
                 Command::Ussi(value) => {
                     let token = match value {
                         UssiCommand::Start { token, .. }
@@ -751,7 +791,7 @@ impl State {
         }
         self.call = None;
         self.inviting = None;
-        self.legs = [None; 2];
+        self.legs = [None; 3];
         self.group = false;
         self.multi_request = None;
     }
@@ -799,6 +839,13 @@ impl State {
                 self.multi_ready = true;
                 serial = Some(n);
             }
+            EventKind::MultiRefused(_) => {
+                let Some((n, Request::Dial | Request::Join)) = self.multi_request else {
+                    return Ok(None);
+                };
+                self.multi_request = None;
+                serial = Some(n);
+            }
             EventKind::MultiDone => {
                 if !self.group {
                     return Ok(None);
@@ -822,21 +869,41 @@ impl State {
                         && self.group
                         && self.registered
                         && self.legs.iter().flatten().count() == 1;
-                    if !primary && !waiting {
+                    // The current call can end while its successor is being
+                    // reserved, so an empty roster is no contradiction.
+                    let dialing = match self.multi_request {
+                        Some((n, Request::Dial)) if self.group && key.position != 3 => {
+                            (*state == LegState::Dialing).then_some(n)
+                        }
+                        Some((n, Request::Join)) if self.group && key.position == 3 => {
+                            (*state == LegState::Dialing).then_some(n)
+                        }
+                        _ => None,
+                    };
+                    if key.position == 3 && dialing.is_none()
+                        || !primary && !waiting && dialing.is_none()
+                    {
                         return Ok(None);
+                    }
+                    if dialing.is_some() {
+                        serial = dialing;
+                        self.multi_request = None;
                     }
                     self.group = true;
                     self.legs[index] = Some(*key);
                     self.last_leg = key.serial;
                 }
-                if let Some((n, Some((target, request)))) = self.multi_request {
+                if let Some((n, Request::Leg(target, request))) = self.multi_request {
                     let matched = match state {
                         LegState::Active => {
                             matches!(request, MultiAction::Accept | MultiAction::Replace)
                         }
                         LegState::Held => request == MultiAction::Hold,
                         LegState::Failed | LegState::Ended => true,
-                        LegState::Waiting => false,
+                        LegState::Waiting
+                        | LegState::Dialing
+                        | LegState::Alerting
+                        | LegState::Joined => false,
                     };
                     if target == *key && matched {
                         serial = Some(n);
@@ -988,5 +1055,42 @@ impl State {
     }
     pub(crate) fn partial_batch(&self) -> bool {
         self.batch.is_some()
+    }
+}
+
+#[cfg(test)]
+mod replacement {
+    use super::*;
+    use a22x_ims_worker::registration::MAX_TICKET_FLOOR;
+
+    #[test]
+    fn a_reaped_child_cannot_reopen_an_earlier_ticket() {
+        for slot in [Slot::One, Slot::Two] {
+            let b = Binding {
+                slot,
+                generation: 7,
+            };
+            let s = slot.number();
+            for floor in [2, u32::MAX as u64, MAX_TICKET_FLOOR] {
+                let mut state = State::after_ticket(b, 0, floor).unwrap();
+                assert_eq!(state.last_ticket(), floor);
+                assert_eq!(state.epoch(), None);
+                state.action(b, 0, &format!("{s} 7 ready 1")).unwrap();
+                let offer =
+                    |n| format!("{s} 7 exchange {n} initial 7200 42 2001:db8::1 2001:db8::2 -");
+                for n in [1, floor - 1, floor] {
+                    assert!(matches!(state.action(b, 1, &offer(n)), Err(Error::Stale)));
+                    assert_eq!(state.epoch(), None);
+                }
+                assert!(state.action(b, 1, &offer(floor + 1)).unwrap().is_some());
+                assert_eq!(state.last_ticket(), floor + 1);
+                assert_eq!(state.epoch(), Some(floor + 1));
+                assert!(!state.registered());
+            }
+            assert!(matches!(
+                State::after_ticket(b, 0, MAX_TICKET_FLOOR + 1),
+                Err(Error::InvalidArgs)
+            ));
+        }
     }
 }

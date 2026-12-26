@@ -6,6 +6,7 @@ mod ownership;
 #[path = "../shared/pinned.rs"]
 mod pinned;
 
+use a22x_telephony::unheard::{Known, Unheard};
 use buses::Pair;
 use dbus::{
     arg::{prop_cast, ArgType, PropMap, Variant},
@@ -72,6 +73,21 @@ fn signature(m: &Message, types: &[ArgType]) -> bool {
         args.next();
     }
     args.arg_type() == ArgType::Invalid
+}
+
+/// Interface and method in the words of this program, None for any other.
+fn known(m: &Message) -> Option<Known> {
+    let (interface, member) = (m.interface()?, m.member()?);
+    [
+        (AUDIO, "SelectMode"),
+        (AUDIO, "EnableSpeaker"),
+        (AUDIO, "MuteMic"),
+        (PROPS, "Get"),
+        (PROPS, "GetAll"),
+        (PROPS, "Set"),
+    ]
+    .into_iter()
+    .find(|known| *known == (&*interface, &*member))
 }
 
 struct Bridge<'a> {
@@ -258,6 +274,7 @@ impl Bridge<'_> {
         }
         READY.store(true, Ordering::Relaxed);
         println!("READY");
+        let mut unheard = Unheard::default();
         loop {
             let old = self.state;
             let dirty = self.events()?;
@@ -270,7 +287,11 @@ impl Bridge<'_> {
                 .read_write(Some(Duration::ZERO))
                 .map_err(|_| "session disconnected")?;
             if let Some(request) = channel.pop_message() {
-                if request.msg_type() == MessageType::MethodCall && !request.get_no_reply() {
+                if request.msg_type() == MessageType::MethodCall && request.get_no_reply() {
+                    if let Some(line) = unheard.line(known(&request)) {
+                        eprintln!("a22x-callaudio: {line}");
+                    }
+                } else if request.msg_type() == MessageType::MethodCall {
                     let result = self.handle(&request);
                     let response = match result {
                         Ok(response) => response,

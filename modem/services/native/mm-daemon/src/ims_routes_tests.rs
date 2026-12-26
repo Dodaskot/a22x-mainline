@@ -98,6 +98,7 @@ impl Owner for Local {
             client,
             proxy: 5100,
             server: "synthetic".into(),
+            naming: Default::default(),
         })
     }
 
@@ -451,8 +452,9 @@ fn unknown_or_misattributed_observation_blocks_new_requests() {
                 r.observe(Sample::fixture(b, 2, 0), 7, "00101", 2, |_| panic!(
                     "a failed owner must not issue another write"
                 )),
-                Err(Error::Aborted)
+                Ok(())
             );
+            assert!(r.failed() && r.lane.as_ref().unwrap().sampled_ns.is_none());
             assert!(!r.idle() && r.grant.is_none() && r.wire.idle());
         }
     }

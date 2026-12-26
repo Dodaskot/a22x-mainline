@@ -177,3 +177,96 @@ fn complete_gsm_stamp_includes_the_other_slot() {
         }
     }
 }
+
+fn attach(slot: Slot, policy: DevicePolicy<'_>, rows: &[Row<'_>]) -> Result<Accepted, Error> {
+    let op = Operation {
+        binding: binding(slot),
+        serial: 9,
+    };
+    let mut r = ReadSettings::<u8>::start_attach(op, 0, policy).unwrap();
+    let paths: Vec<_> = rows.iter().map(|r| r.path).collect();
+    for now in 1.. {
+        let call = r.effect().unwrap();
+        let (sender, reply) = match call.effect {
+            Effect::GetNameOwner => (DBUS, Reply::Owner(OWNER)),
+            Effect::ListConnections { .. } => (OWNER, Reply::Paths(&paths)),
+            Effect::GetSettings { path, .. } => {
+                let profile = &rows.iter().find(|r| r.path == path).unwrap().profile;
+                (OWNER, Reply::Settings { profile, stamp: 1 })
+            }
+        };
+        if let Some(done) = r
+            .advance(call.ticket, now, Source::SameBus(sender), reply)
+            .unwrap()
+        {
+            return done.result;
+        }
+    }
+    unreachable!()
+}
+
+/// The card was changed, the connection of the slot was not.
+#[test]
+fn a_connection_made_for_another_card_does_not_keep_the_card_from_lte() {
+    let slot = Slot::Two;
+    let kind = |rows: &[Row<'_>]| attach(slot, policy(slot), rows).ok().map(|a| a.choice.kind);
+    let own = row(slot, false);
+    assert_eq!(kind(&[own]), Some(Kind::Operator));
+    assert_eq!(kind(&[row(slot, true)]), Some(Kind::Auto));
+    assert_eq!(kind(&[]), Some(Kind::Table));
+    let mut other = own;
+    other.profile.gsm.sim_operator_id = "99999";
+    assert_eq!(kind(&[other]), Some(Kind::Table));
+    let mut bound = other;
+    bound.profile.gsm.sim_id = "8900000000000000001";
+    assert_eq!(kind(&[bound]), Some(Kind::Table));
+    // The settings of the phone leave the connection on for the user.
+    let mut marked = row(slot, true);
+    marked.profile.connection.autoconnect = Some(true);
+    assert_eq!(kind(&[marked]), Some(Kind::Table));
+    // The decision about a connection stays as strict as it was.
+    assert!(accepted_pinned(&[other], binding(slot), policy(slot)).is_none());
+}
+
+#[test]
+fn the_own_attach_profile_and_a_ban_on_roaming_still_refuse() {
+    let slot = Slot::Two;
+    let mut named = row(slot, false);
+    named.profile.gsm.has_initial_apn = true;
+    let mut eps = row(slot, true);
+    eps.profile.gsm.initial_eps_bearer_configure = true;
+    for row in [named, eps] {
+        assert_eq!(
+            attach(slot, policy(slot), &[row]).err(),
+            Some(Error::Rejected)
+        );
+    }
+    let mut home = row(slot, false);
+    home.profile.gsm.home_only = true;
+    home.profile.gsm.sim_operator_id = "99999";
+    for roaming in [false, true] {
+        let at = DevicePolicy {
+            roaming,
+            ..policy(slot)
+        };
+        assert_eq!(attach(slot, at, &[home]).is_ok(), !roaming);
+        assert!(attach(slot, at, &[]).is_ok());
+    }
+    // The other SIM's connections have no say.
+    let peer = |change: fn(&mut Profile<'static>)| {
+        let mut row = row(Slot::One, false);
+        change(&mut row.profile);
+        row.profile.gsm.sim_operator_id = "99999";
+        attach(
+            slot,
+            DevicePolicy {
+                roaming: true,
+                ..policy(slot)
+            },
+            &[row],
+        )
+        .is_ok()
+    };
+    assert!(peer(|p| p.gsm.has_initial_apn = true));
+    assert!(peer(|p| p.gsm.home_only = true));
+}

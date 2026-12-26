@@ -5,6 +5,7 @@ use crate::controls::{Request, Route, CROSS, DIRECT, OUT_OFF};
 use crate::engine::{Driver, Engine, Node, Status, NS_MS, NS_SEC};
 use crate::protocol::{DL_MUTE, UL_MUTE};
 use crate::{invalid, Result};
+use std::io::ErrorKind;
 
 #[derive(Default)]
 enum GraphState {
@@ -23,6 +24,8 @@ pub struct Switch {
     mute_pending: bool,
     pub active: bool,
     pub blocked: bool,
+    /// The headset plays the tone of the ringing peer.
+    rings: bool,
     last_check: u64,
 }
 
@@ -97,14 +100,32 @@ impl<D: Driver> Engine<D> {
             self.check_running()?;
             let remain = deadline.saturating_sub(self.io.now());
             if remain == 0 {
-                return Err(invalid("graph timeout"));
+                return Err(std::io::Error::new(ErrorKind::TimedOut, "graph timeout"));
             }
             match self.io.graph_read((remain / NS_MS).clamp(1, 25))? {
                 Some(observed) if observed == want => return Ok(()),
                 Some(_) => return Err(invalid("graph acknowledgement")),
                 None => {
                     self.receive()?;
+                    self.end_local_ring()?;
                 }
+            }
+        }
+    }
+
+    /// The music of the headset has to stop first, which can take seconds. The
+    /// conversation goes on at the phone, so its mute button must work.
+    fn await_headset(&mut self) -> Result<()> {
+        let deadline = self.io.now().saturating_add(12_500 * NS_MS);
+        loop {
+            match self.expect_graph(None, b'L', 200) {
+                Err(e) if e.kind() == ErrorKind::TimedOut && self.io.now() < deadline => (),
+                result => return result,
+            }
+            let muted = self.current_request()?;
+            if self.muted != muted {
+                self.mute(UL_MUTE, muted, false)?;
+                self.muted = muted;
             }
         }
     }
@@ -119,7 +140,29 @@ impl<D: Driver> Engine<D> {
             .mixer(&[(CROSS[index], if on { "on" } else { "off" })], true)
     }
 
+    /// The peer can answer in the middle of the way to the headset, and its
+    /// first words must not have the tone of the phone in them.
+    fn end_local_ring(&mut self) -> Result<()> {
+        if self.local_ring && (self.switch.active || !self.ringing()?) {
+            self.local_ring = false;
+            self.io.tone(false)?;
+        }
+        Ok(())
+    }
+
+    /// The tone in the headset. The network's own sound comes from the modem.
+    fn headset_ring(&mut self) -> Result<()> {
+        let rings = self.ringing()?;
+        if self.switch.rings != rings {
+            let cmd = if rings { b't' } else { b'n' };
+            self.expect_graph(Some(cmd), cmd.to_ascii_uppercase(), 280)?;
+            self.switch.rings = rings;
+        }
+        self.end_local_ring()
+    }
+
     fn enter(&mut self) -> Result<()> {
+        let start = self.io.now();
         self.io.backend()?;
         self.io.frontends(false)?;
         self.check_direct(true)?;
@@ -127,8 +170,14 @@ impl<D: Driver> Engine<D> {
         self.current_request()?;
         self.io.spawn_graph()?;
         self.switch.child = GraphState::Running;
-        self.expect_graph(None, b'L', 5500)?;
+        self.await_headset()?;
         self.io.same_desktop()?;
+        self.current_request()?;
+        // Check that the headset link really delivers before the call leaves
+        // the handset: a failure here ends the attempt with nothing touched.
+        let linked = self.io.now();
+        self.expect_graph(Some(b'w'), b'B', 4500)?;
+        let warm = self.io.now();
         self.current_request()?;
         self.io.frontends(false)?;
         self.switch.mute_pending = true;
@@ -145,7 +194,7 @@ impl<D: Driver> Engine<D> {
         self.expect_graph(Some(b'o'), b'P', 1650)?;
         self.io.frontends(true)?;
         self.verify(&CROSS)?;
-        self.notify(true)?;
+        self.notify(true, None)?;
         let muted = self.current_request()?;
         self.graph_mute(muted)?;
         self.io.graph_alive()?;
@@ -157,6 +206,14 @@ impl<D: Driver> Engine<D> {
         self.switch.mute_pending = false;
         self.switch.last_check = self.io.now();
         self.publish(Status::Active);
+        let ms = |from: u64, to: u64| to.saturating_sub(from) / NS_MS;
+        crate::note(&format!(
+            "the headset has the call after {} ms (link {}, sound {}, change {})",
+            ms(start, self.switch.last_check),
+            ms(start, linked),
+            ms(linked, warm),
+            ms(warm, self.switch.last_check)
+        ));
         Ok(())
     }
 
@@ -187,7 +244,7 @@ impl<D: Driver> Engine<D> {
             self.verify(&[])?;
             self.local_mixer(route, true)?;
             self.direct(true)?;
-            self.notify(true)?;
+            self.notify(true, Some(route))?;
         } else if self.switch.mute_pending {
             self.check_direct(true)?;
         }
@@ -207,6 +264,7 @@ impl<D: Driver> Engine<D> {
 
     fn leave(&mut self, route: Route) -> bool {
         self.switch.active = false;
+        self.switch.rings = false;
         let touched = self.switch.mute_pending || self.switch.detached;
         if self.restore(route).is_ok() {
             self.publish(Status::Reverted);
@@ -241,8 +299,33 @@ impl<D: Driver> Engine<D> {
         cleaned
     }
 
+    /// The caller has stopped speech, detached the direct path, reaped
+    /// the local streams, set the idle mixer and disabled the mailbox.
+    /// Only read back the final state. A failed graph stop, a remaining
+    /// crosspoint or a new PCM owner must keep the original lease blocked.
+    pub(super) fn confirm_idle_return(&mut self) -> Result<()> {
+        if !self.stopping_after_detach()
+            || !self.switch.blocked
+            || self.switch.token.is_none()
+            || self.switch.active
+            || !matches!(self.switch.child, GraphState::Absent)
+            || self.switch.owned != 0
+        {
+            return Err(invalid("audio teardown incomplete"));
+        }
+        self.io.frontends(false)?;
+        self.verify(&[])?;
+        if self.io.read(Node::Enable)?.trim() != "N" {
+            return Err(invalid("speech still enabled"));
+        }
+        self.publish(Status::Reverted);
+        self.switch.blocked = false;
+        Ok(())
+    }
+
     fn maintain(&mut self, muted: bool) -> Result<()> {
         self.io.graph_alive()?;
+        self.headset_ring()?;
         if self.io.now().saturating_sub(self.switch.last_check) >= NS_SEC {
             self.io.same_desktop()?;
             self.io.frontends(true)?;
@@ -264,7 +347,11 @@ impl<D: Driver> Engine<D> {
             return true;
         }
         if self.switch.active {
-            if req.token() != self.switch.token.as_deref() || self.maintain(req.muted).is_err() {
+            if req.token() != self.switch.token.as_deref() {
+                return self.leave(route);
+            }
+            if let Err(e) = self.maintain(req.muted) {
+                crate::note(&format!("headset lost: {}", crate::reason(&e)));
                 return self.leave(route);
             }
             return true;
@@ -277,7 +364,8 @@ impl<D: Driver> Engine<D> {
             return false;
         }
         self.switch.token = Some(token.into());
-        if self.enter().is_err() {
+        if let Err(e) = self.enter() {
+            crate::note(&format!("voice stays on the phone: {}", crate::reason(&e)));
             // A preflight refusal can fall through to local controls, but
             // only if the caller's original mute and route still apply.
             return self.leave(route) || !matches!(self.request(), Ok(current) if &current == req);

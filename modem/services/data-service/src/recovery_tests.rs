@@ -111,3 +111,23 @@ fn no_recovery_over_user_choice_hold_or_directed_work() {
         }
     }
 }
+
+/// SIM2 is not needed for the reconnect of SIM1. A card there that is not
+/// at rest still holds it up.
+#[test]
+fn the_only_card_can_be_resumed_and_a_busy_neighbour_holds_it_up() {
+    for session in [true, false] {
+        let mut s = service(session);
+        let mut current = s.current.take().unwrap();
+        current.lines[1].as_mut().unwrap().mms_present = true;
+        s.current = Some(current);
+        assert!(!s.recovery_idle(B, session));
+        // The slot is empty now, but its line has not been withdrawn yet.
+        s.current.as_mut().unwrap().lines[1] = None;
+        assert!(!s.recovery_idle(B, session));
+        s.cards[1] = None;
+        assert!(s.recovery_idle(B, session));
+        assert!(!s.recovery_idle(B, !session));
+        assert!(!s.recovery_idle(PEER, session));
+    }
+}

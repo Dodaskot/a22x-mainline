@@ -6,6 +6,8 @@ pub use a22x_network_core as policy;
 pub use policy::{Binding, Error, Operation, Outcome, Slot};
 mod codec;
 #[cfg(test)]
+mod families_tests;
+#[cfg(test)]
 mod recovery_tests;
 mod walk;
 mod watch;
@@ -28,7 +30,7 @@ fn need(ok: bool) -> Result<(), Error> {
 }
 
 mod api;
-use api::{Action, Goal, Scope};
+use api::{Action, Goal, Grant, Scope};
 pub use api::{Completion, Intent, Manager, Notice, PeerLink, Pin, Query, Snapshot};
 use codec::Text;
 use dbus::{blocking::Connection, channel::Sender, strings::BusName, Message, MessageType, Path};
@@ -333,6 +335,60 @@ impl Client {
     pub fn reply_serial(&self) -> Option<u32> {
         self.flight.as_ref().map(|f| f.serial)
     }
+    /// Scheduling hint only. The caller must dispatch this exact message in
+    /// order. A Read step can ask another question (including LastMm) or
+    /// fail. Only LastNm can return a successful snapshot.
+    pub fn walk_reply(&self, conn: &Connection, now: u64, m: &Message) -> Option<Operation> {
+        let f = self.flight.as_ref()?;
+        let (Job::Read(work), Phase::Read(_)) = (&f.job, &f.phase) else {
+            return None;
+        };
+        (matches!(
+            work.goal,
+            Goal::Choice | Goal::Peer(_) | Goal::Preparing | Goal::Recheck(_) | Goal::Target { .. }
+        ) && !f.dispatched
+            && self.uncertain.is_none()
+            && Arc::ptr_eq(&self.epoch, &f.scope.epoch)
+            && self.sequence == f.scope.sequence
+            && self.mm.as_ref() == Some(&f.scope.mm)
+            && self.owner.as_ref() == Some(&f.scope.owner)
+            && !f.scope.owner.is_empty()
+            && (f.sent_at..f.due).contains(&now)
+            && self.observing(conn)
+            && m.msg_type() == MessageType::MethodReturn
+            && m.get_reply_serial() == Some(f.serial)
+            && m.destination().as_deref() == conn.channel().unique_name()
+            && m.sender().as_deref() == Some(f.sender()))
+        .then_some(f.scope.op)
+    }
+
+    /// Only a live, directed activation survey before processing the
+    /// first NM property reply. No later walk or final owner check qualifies.
+    /// This is not a ticket for an action or a way to accept a reply.
+    pub fn unread_target(&self, op: Operation, now: u64) -> bool {
+        let Some(f) = &self.flight else { return false };
+        let Job::Read(work) = &f.job else {
+            return false;
+        };
+        matches!(work.goal, Goal::Target { slot, path: Some(_), disconnect: false, .. }
+            if slot == op.binding.slot)
+            && matches!(
+                f.phase,
+                Phase::FirstMm | Phase::FirstNm | Phase::Read(Step::Root)
+            )
+            && work.second.is_none()
+            && !f.dispatched
+            && f.scope.op == op
+            && f.scope.recovery.is_none()
+            && self.uncertain.is_none()
+            && Arc::ptr_eq(&self.epoch, &f.scope.epoch)
+            && self.sequence == f.scope.sequence
+            && self.mm.as_ref() == Some(&f.scope.mm)
+            && self.owner.as_ref() == Some(&f.scope.owner)
+            && !f.scope.owner.is_empty()
+            && (f.sent_at..f.due).contains(&now)
+    }
+
     /// Only a dispatched release can explain a matching Simple.Disconnect.
     /// Owner and active-connection checks are still read-only preflight.
     pub fn release_dispatched(&self, op: Operation) -> bool {
@@ -499,6 +555,24 @@ impl Client {
         self.cancel(Error::Stale)
     }
 
+    /// A profile was edited. Every read and every action not yet sent is
+    /// void, but a directed action already sent ends with its own reply or
+    /// its deadline: calling it unknown here ended the service when the
+    /// user edited a profile in the moment this service activated another
+    /// one after a data move.
+    fn settings_edited(&mut self) -> Option<Completion> {
+        if self
+            .flight
+            .as_ref()
+            .is_some_and(|f| f.dispatched && matches!(f.job, Job::Write(_)))
+        {
+            self.recovery = None;
+            self.sequence = self.sequence.saturating_add(1);
+            return None;
+        }
+        self.invalidate_settings()
+    }
+
     fn supersede_wwan(&mut self) -> Option<Completion> {
         if matches!(self.flight.as_ref().map(|f| &f.job),
             Some(Job::Read(work)) if matches!(work.goal, Goal::Wwan))
@@ -592,7 +666,7 @@ impl Client {
                 lost
             }
             Observation::Settings => Some(Notice::SettingsChanged {
-                cancelled: self.invalidate_settings(),
+                cancelled: self.settings_edited(),
             }),
             Observation::Invalidated => {
                 self.wwan_event = None;

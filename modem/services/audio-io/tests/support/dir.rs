@@ -8,8 +8,10 @@ static NEXT: AtomicU32 = AtomicU32::new(0);
 pub struct Temp(pub PathBuf);
 
 impl Temp {
+    /// In memory where /tmp is, as /run on the phone. Every step of the audio
+    /// syncs its file, and on a busy disk one of these took up to 1.8 s.
     pub fn new() -> Self {
-        let path = std::env::current_dir().unwrap().join(format!(
+        let path = std::env::temp_dir().join(format!(
             ".audio-io-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)

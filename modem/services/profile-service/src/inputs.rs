@@ -22,11 +22,91 @@ pub fn explicit_apn(text: &str) -> Option<(u8, String)> {
     Some((kind, name.to_owned()))
 }
 
+/// The Internet access point which a carrier table has for one card. It is
+/// matched with more than the network code, and never has a login.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CardApn {
+    home: Box<str>,
+    kind: u8,
+    name: Box<str>,
+}
+
+impl CardApn {
+    pub fn new(home: &str, kind: u8, name: &str) -> Option<Self> {
+        let known = matches!(kind, apn_core::IP | apn_core::IPV6 | apn_core::IPV4V6);
+        (super::Home::new(home).is_ok() && known && apn_core::valid_apn(name)).then(|| Self {
+            home: home.into(),
+            kind,
+            name: name.into(),
+        })
+    }
+
+    pub fn home(&self) -> &str {
+        &self.home
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Automatic choices for a network which the data index does not settle:
+/// what the cards themselves told, then the explicit device-wide policy of
+/// anonymous Internet names from the two sealed public catalogues.
+#[derive(Default)]
+pub struct CarrierTable {
+    common: Option<apn_core::CommonInternet>,
+    cards: [Option<CardApn>; 2],
+}
+
+impl CarrierTable {
+    pub fn from_catalogues(mbpi: &[u8], android: &[u8]) -> Result<Self, Error> {
+        let mut table = Self::default();
+        table.set_common(Some((mbpi, android)))?;
+        Ok(table)
+    }
+
+    /// Replace the device-wide policy and keep the cards.
+    pub fn set_common(&mut self, catalogues: Option<(&[u8], &[u8])>) -> Result<(), Error> {
+        self.common = None;
+        if let Some((mbpi, android)) = catalogues {
+            let common = apn_core::CommonInternet::from_catalogues(&providers(mbpi)?, android);
+            self.common = Some(common.ok_or(Error::Protocol)?);
+        }
+        Ok(())
+    }
+
+    /// Replace the choice for one card and return the previous one.
+    pub fn set_card(&mut self, slot: super::Slot, card: Option<CardApn>) -> Option<CardApn> {
+        std::mem::replace(&mut self.cards[slot as usize], card)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.common.is_none() && self.cards.iter().all(Option::is_none)
+    }
+
+    fn get(&self, home: &str) -> Option<(u8, &str)> {
+        let mut cards = self.cards.iter().flatten().filter(|c| *c.home == *home);
+        let Some(card) = cards.next() else {
+            let name = self.common.as_ref()?.get(home)?;
+            return Some((apn_core::IPV4V6, name));
+        };
+        // A lookup has no slot. Two brands of one network in one phone are
+        // not told apart here, so neither gets the other's access point.
+        cards
+            .all(|other| other == card)
+            .then_some((card.kind, &*card.name))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum File<'a> {
     Missing,
     Invalid,
     Bytes(&'a [u8]),
+    /// Explicit alternative policy for unresolved rows of a valid data
+    /// index. Never use as an initial policy or to recover invalid files.
+    Common(&'a [u8], &'a CarrierTable),
     /// Only the live initial policy carries this identity. A verified
     /// absence also has an identity, so adding and removing a policy cannot
     /// revive a previously prepared attach.
@@ -48,7 +128,7 @@ pub struct Inputs<'a> {
 }
 
 /// Union of the XML prefix set and the validated profile index, including
-/// blocked rows. The latter are known networks but cannot select an APN.
+/// blocked rows. Network membership is independent of APN eligibility.
 pub struct Networks<'a> {
     xml: BTreeSet<Box<str>>,
     data: File<'a>,
@@ -83,6 +163,18 @@ impl<'a> File<'a> {
             Self::Missing => index::Indexed::Absent,
             Self::Invalid | Self::ObservedInitial { .. } => index::Indexed::Invalid,
             Self::Bytes(raw) => index::data(raw, home),
+            Self::Common(raw, table) => match index::data(raw, home) {
+                unresolved @ (index::Indexed::Blocked | index::Indexed::Absent) => {
+                    match table.get(home) {
+                        Some((kind, name)) => index::Indexed::Profile {
+                            kind,
+                            name: std::borrow::Cow::Borrowed(name),
+                        },
+                        None => unresolved,
+                    }
+                }
+                other => other,
+            },
         }
     }
 
@@ -121,7 +213,7 @@ impl<'a> Inputs<'a> {
 impl Inputs<'_> {
     /// Resolve one automatic profile from the pinned data index. A manual
     /// override closes this route even when the index also has a valid row.
-    /// This does not read the override or consult either XML catalogue.
+    /// This does not read the override or parse either XML catalogue.
     pub fn indexed(&self, home: &str) -> Option<apn_core::Apn> {
         if self.override_exists {
             return None;
@@ -156,7 +248,7 @@ impl Inputs<'_> {
         let body = if build && !self.override_exists && apn.is_some() {
             let policy = match self.initial {
                 File::Missing | File::ObservedInitial { bytes: None, .. } => index::Initial::Absent,
-                File::Invalid => index::Initial::Invalid,
+                File::Invalid | File::Common(..) => index::Initial::Invalid,
                 File::Bytes(raw)
                 | File::ObservedInitial {
                     bytes: Some(raw), ..

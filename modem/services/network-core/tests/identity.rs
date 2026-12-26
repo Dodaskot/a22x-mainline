@@ -62,7 +62,10 @@ fn enumeration_and_activation_accept_only_agreeing_names() {
                         ],
                     ),
                     ("gsm", &[("device-id", Text(device)), ("sim-id", Text(id))]),
-                    ("ipv4", &[("route-metric", I64(1040))]),
+                    (
+                        "ipv4",
+                        &[("method", Text("auto")), ("route-metric", I64(1040))],
+                    ),
                 ];
                 let profile = entry(sections);
                 let choice = nm_choice(OWNER, &[profile], OWNER).unwrap();

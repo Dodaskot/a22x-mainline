@@ -150,6 +150,52 @@ fn start(dir: &Temp, phase: Phase) -> (AudioIo, State, Session) {
     (io, state, session)
 }
 
+#[test]
+fn staged_voice_has_a_dedicated_grant_pipe() {
+    let dir = temp();
+    let mut io = AudioIo::open(dir.config()).unwrap();
+    let mut state = State::new(OWNER);
+    let incoming = one(Phase::RingingIn);
+    let stage = state
+        .observe(
+            OWNER,
+            1,
+            Event::PrepareReceive {
+                calls: Calls {
+                    list: &[incoming],
+                    volte_path: Some(incoming.id),
+                    cs_action: true,
+                    ..Calls::default()
+                },
+                call: incoming.id,
+            },
+        )
+        .unwrap();
+    let cmds = drain(&mut io, &mut state, 1, stage);
+    let session = state.session(Helper::Voice).unwrap();
+    assert!(cmds.contains(&Command::PrepareReceive {
+        session,
+        call: incoming.id
+    }));
+    wait_until(|| dir.0.join("receive.ready").exists().then_some(()));
+    assert!(!dir.0.join("receive.granted").exists() && !dir.0.join("voice.ready").exists());
+    let active = Call {
+        phase: Phase::Active,
+        ..incoming
+    };
+    let update = calls(&mut state, 2, &[active]);
+    let cmds = drain(&mut io, &mut state, 2, update);
+    assert!(cmds.as_slice() == [Command::Ringback(false), Command::ActivateReceive(session)]);
+    wait_until(|| {
+        (fs::read(dir.0.join("receive.granted")).ok().as_deref() == Some(b"A")).then_some(())
+    });
+    assert_eq!(io.session(Helper::Voice), Some(session));
+    let update = calls(&mut state, 3, &[]);
+    let _ = drain(&mut io, &mut state, 3, update);
+    assert!(state.quiescent());
+    assert!(dir.0.join("receive.done").exists());
+}
+
 fn mute(state: &mut State, binding: Binding, serial: u64, on: bool) -> Effect {
     state
         .prepare(binding, serial, serial, Request::SetMute(on))
@@ -790,4 +836,187 @@ fn fixed_adapter_size() {
     let bytes = std::mem::size_of::<AudioIo>();
     println!("adapter_bytes={bytes}");
     assert!(bytes < 2048);
+}
+
+#[test]
+fn fatal_exit_leaves_no_ringback_after_the_own_voice_exits_normally() {
+    let dir = temp();
+    let (mut io, _, voice) = start(&dir, Phase::RingingOut);
+    let tone = dir.0.join(TONE);
+    assert_eq!(fs::read_to_string(&tone).unwrap(), RINGBACK);
+    io.finish_local_ringback(voice, || true).unwrap();
+    drop(io);
+    assert!(!tone.exists());
+    assert!(dir.0.join("voice.done").exists());
+}
+
+#[test]
+fn existing_voice_gets_its_own_latest_publication_only_once() {
+    let dir = temp();
+    let (mut io, mut state, voice) = start(&dir, Phase::Dialing);
+    let tone = dir.0.join(TONE);
+    assert!(!tone.exists());
+    for now in [2, 3] {
+        let u = calls(&mut state, now, &[one(Phase::RingingOut)]);
+        drain(&mut io, &mut state, now, u);
+        assert!(tone.exists());
+    }
+    let marker = dir.0.join("untouched");
+    fs::write(&marker, "keep").unwrap();
+    let serial = io.last_io_serial();
+    io.finish_local_ringback(voice, || true).unwrap();
+    assert!(dir.0.join("voice.done").exists() && !tone.exists());
+    assert_eq!(io.last_io_serial(), serial);
+    assert_eq!(io.owner(), Some(OWNER));
+    assert_eq!(io.session(Helper::Voice), Some(voice));
+    assert_eq!(io.session(Helper::Inhibit), state.session(Helper::Inhibit));
+    assert!(!io.local_route_ready());
+    assert!(io.release(OWNER).is_err());
+    assert!(io.poll(10).is_err());
+    fs::write(&tone, RINGBACK).unwrap();
+    assert!(io
+        .finish_local_ringback(voice, || panic!("already stopped"))
+        .is_err());
+    let update = calls(&mut state, 10, &[]);
+    assert!(io.execute(&update.effect.unwrap(), 10).is_err());
+    assert_eq!(fs::read_to_string(marker).unwrap(), "keep");
+    assert_eq!(fs::read_to_string(tone).unwrap(), RINGBACK);
+}
+
+#[test]
+fn no_terminal_removal_of_unpublished_or_predecessor_ringback() {
+    let dir = temp();
+    let voice = {
+        let (io, _, voice) = start(&dir, Phase::RingingOut);
+        drop(io);
+        voice
+    };
+    let tone = dir.0.join(TONE);
+    let stamp = tone.metadata().unwrap().ino();
+    let mut next = AudioIo::open(dir.config()).unwrap();
+    assert!(next
+        .finish_local_ringback(voice, || panic!("no session"))
+        .is_err());
+    assert_eq!(tone.metadata().unwrap().ino(), stamp);
+    let second = temp();
+    let (mut io, state, _) = start(&second, Phase::Active);
+    fs::write(second.0.join(TONE), RINGBACK).unwrap();
+    for helper in [Helper::Voice, Helper::Inhibit] {
+        let session = state.session(helper).unwrap();
+        assert!(io
+            .finish_local_ringback(session, || panic!("no publication"))
+            .is_err());
+    }
+    assert!(second.0.join(TONE).exists() && !second.0.join("voice.done").exists());
+}
+
+#[test]
+fn terminal_checks_inode_content_lock_and_control_before_term() {
+    for case in 0..8 {
+        let dir = temp();
+        let (mut io, _, voice) = start(&dir, Phase::RingingOut);
+        let tone = dir.0.join(TONE);
+        let foreign = dir.0.join("foreign");
+        fs::write(&foreign, RINGBACK).unwrap();
+        match case {
+            0 => fs::rename(&foreign, &tone).unwrap(),
+            1 => fs::write(&tone, "modified").unwrap(),
+            2 => {
+                std::thread::sleep(Duration::from_millis(10));
+                fs::write(&tone, RINGBACK).unwrap();
+            }
+            3 => fs::hard_link(&tone, dir.0.join("linked")).unwrap(),
+            4 => {
+                fs::remove_file(&tone).unwrap();
+                symlink(&foreign, &tone).unwrap();
+            }
+            5 => fs::rename(&foreign, dir.0.join(".a22x-mm-audio.lock")).unwrap(),
+            6 => fs::write(dir.0.join(CONTROL), "foreign").unwrap(),
+            _ => fs::set_permissions(&tone, Permissions::from_mode(0o622)).unwrap(),
+        }
+        let stamp = tone.symlink_metadata().unwrap().ino();
+        let content = fs::read(&tone).unwrap();
+        assert!(
+            io.finish_local_ringback(voice, || true).is_err(),
+            "case {case}"
+        );
+        assert_eq!(tone.symlink_metadata().unwrap().ino(), stamp);
+        assert_eq!(fs::read(&tone).unwrap(), content);
+        assert!(!dir.0.join("voice.done").exists());
+        if case == 6 {
+            assert_eq!(fs::read_to_string(dir.0.join(CONTROL)).unwrap(), "foreign");
+        }
+    }
+}
+
+#[test]
+fn terminal_owner_or_file_loss_during_grace_preserves_the_path() {
+    for case in 0..3 {
+        let dir = temp();
+        let (mut io, _, voice) = start(&dir, Phase::RingingOut);
+        let tone = dir.0.join(TONE);
+        let done = dir.0.join("voice.done");
+        let mut checks = 0;
+        let mut inode = tone.metadata().unwrap().ino();
+        let result = io.finish_local_ringback(voice, || {
+            checks += 1;
+            if checks == 1 {
+                return case != 0;
+            }
+            wait_until(|| done.exists().then_some(()));
+            if case == 2 {
+                let other = dir.0.join("foreign");
+                fs::write(&other, RINGBACK).unwrap();
+                inode = other.metadata().unwrap().ino();
+                fs::rename(&other, &tone).unwrap();
+            }
+            case == 2
+        });
+        assert!(result.is_err());
+        assert_eq!(done.exists(), case != 0);
+        assert_eq!(tone.metadata().unwrap().ino(), inode);
+        assert!(io
+            .finish_local_ringback(voice, || panic!("no replay"))
+            .is_err());
+    }
+}
+
+#[test]
+fn terminal_stop_needs_a_normal_exit_and_observes_the_original_grace_limit() {
+    for mode in ["ignore", "exit", "failure"] {
+        let dir = temp();
+        if mode == "failure" {
+            // The synthetic helper fails to publish its completion and exits nonzero.
+            fs::create_dir(dir.0.join("voice.done")).unwrap();
+        } else {
+            fs::write(dir.0.join("voice.mode"), mode).unwrap();
+        }
+        let (mut io, _, voice) = start(&dir, Phase::RingingOut);
+        if mode == "exit" {
+            wait_until(|| dir.0.join("voice.done").exists().then_some(()));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let started = Instant::now();
+        assert!(io.finish_local_ringback(voice, || true).is_err(), "{mode}");
+        if mode == "ignore" {
+            let grace = Duration::from_millis(u64::from(a22x_audio_core::VOICE_STOP_MS));
+            assert!(started.elapsed() >= grace && started.elapsed() < grace * 2);
+        }
+        assert!(dir.0.join(TONE).exists());
+    }
+}
+
+#[test]
+fn terminal_stop_never_claims_a_control_file_even_after_local_mute() {
+    let dir = temp();
+    let (mut io, mut state, voice) = start(&dir, Phase::RingingOut);
+    let u = state.prepare(OWNER, 1, 2, Request::SetMute(true)).unwrap();
+    drain(&mut io, &mut state, 2, u);
+    let ctl = dir.0.join(CONTROL);
+    let body = fs::read(&ctl).unwrap();
+    assert!(io
+        .finish_local_ringback(voice, || panic!("control present"))
+        .is_err());
+    assert_eq!(fs::read(ctl).unwrap(), body);
+    assert!(dir.0.join(TONE).exists() && !dir.0.join("voice.done").exists());
 }

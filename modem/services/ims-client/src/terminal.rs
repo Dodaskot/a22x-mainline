@@ -7,7 +7,7 @@ use super::*;
 pub(crate) struct Finals {
     single: Option<Call>,
     group: bool,
-    legs: [Option<LegKey>; 2],
+    legs: [Option<LegKey>; 3],
     multi: Option<(u64, Option<LegKey>)>,
     ussi: Option<(u64, u64)>,
 }
@@ -26,7 +26,7 @@ impl State {
             legs: self.legs,
             multi: self
                 .multi_request
-                .map(|(serial, target)| (serial, target.map(|p| p.0))),
+                .map(|(serial, request)| (serial, request.key())),
             ussi: self
                 .ussi
                 .filter(|d| d.state != DialogState::Invalid)

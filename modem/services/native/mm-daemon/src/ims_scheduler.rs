@@ -38,6 +38,10 @@ pub(crate) enum Feed<'a> {
         action: Action,
         input: rt::Input<'a>,
     },
+    Sms {
+        binding: Binding,
+        command: rt::service::dispatch::SmsCommand,
+    },
     Unknown(Action),
 }
 
@@ -62,6 +66,10 @@ pub(crate) trait Transport {
     fn needs_observation(&self, _work: &Work) -> bool {
         false
     }
+    /// The lines which still hand over a request of their registration.
+    fn occupied(&self) -> [bool; 2] {
+        [false; 2]
+    }
 }
 
 #[derive(Default, Debug, Clone, Copy, Eq, PartialEq)]
@@ -81,6 +89,8 @@ pub(crate) struct Scheduler {
     deferred: Option<(Binding, rt::Input<'static>)>,
     /// Refusals which the dispatcher has not heard about yet.
     refused: VecDeque<(Stamp, rt::Input<'static>)>,
+    /// How far the last turn came before the queue, for the journal.
+    held: &'static str,
 }
 
 // Leave enough headroom for normal worker and non-IMS work on the same MM
@@ -144,6 +154,24 @@ impl Scheduler {
         (&self.queue, &self.journal)
     }
 
+    /// Where the last turn ended.
+    #[cfg(test)]
+    pub(crate) fn stage(&self) -> &'static str {
+        self.held
+    }
+
+    /// A line in doubt takes no more input.
+    pub(crate) fn fence(&mut self, slot: a22x_ims_runtime::Slot) {
+        self.deferred.take_if(|(b, _)| b.slot == slot);
+        self.refused.retain(|(s, _)| s.binding.slot != slot);
+    }
+
+    pub(crate) fn release(&mut self, slot: a22x_ims_runtime::Slot) {
+        self.fence(slot);
+        self.queue.release(slot);
+        self.journal.release(slot);
+    }
+
     /// The attach owner supplies a separate trusted demand, file, marker
     /// and exact journal reservation before borrowing these same parts.
     pub(crate) fn owner<'a, P: rt::Ports>(
@@ -167,11 +195,16 @@ impl Scheduler {
             .min()
     }
     pub(crate) fn idle(&self, work: &Work) -> bool {
+        self.quiet() && work.ims_drained()
+    }
+
+    /// The common writer is free. This does not claim that a worker
+    /// on the other line has exited, or authorize its retirement.
+    pub(crate) fn quiet(&self) -> bool {
         self.deferred.is_none()
             && self.refused.is_empty()
             && self.queue.idle()
             && self.journal.idle()
-            && work.ims_drained()
     }
     pub(crate) fn holds(&self, binding: Binding) -> bool {
         self.deferred
@@ -194,6 +227,7 @@ impl Scheduler {
                 epoch,
                 text,
             } => Ok((binding, rt::Input::Packet { epoch, text })),
+            Feed::Sms { binding, command } => Ok((binding, rt::Input::Sms(command))),
             Feed::Response { ticket, response } => {
                 Ok((ticket.owner, rt::Input::Response { ticket, response }))
             }
@@ -282,22 +316,58 @@ impl Scheduler {
             turn: self.turn,
             ..Progress::default()
         };
+        // Before anything else of this turn can end it early.
+        for _expired in self.queue.expire(now_ns) {
+            #[cfg(all(feature = "service", not(feature = "guest"), not(test)))]
+            eprintln!(
+                "a22x-modemd: IMS {} refused after {} ms in the queue (last turn: {})",
+                if _expired.control {
+                    "control step"
+                } else {
+                    "transmission"
+                },
+                _expired.waited_ns / 1_000_000,
+                self.held,
+            );
+        }
+        self.held = "records";
         self.drain(io, &mut progress);
         if self.fault() {
+            self.held = "fault";
             return Err(Error::InProgress);
         }
         if progress.records == RECORD_BUDGET {
             return Ok(progress);
         }
 
+        self.held = "input";
         let input = self.intake(work, b, ports, circuit, io);
         // Keep the worker timers and the other slot moving even if a stale
         // reply was rejected by the first slot. Always deliver its records.
         let step = work.ims_step(b, &mut self.owner(ports, circuit), &mut Live);
         self.drain(io, &mut progress);
         progress.input = input?;
-        step?;
+        self.held = "worker step";
+        #[cfg(test)]
+        let step = work.step_model.map_or(step, Err);
+        // A line whose owner has moved on, or which refuses its new worker, is
+        // no reason to keep what both lines have in the queue.
+        let failed = match step {
+            Err(error @ (Error::Stale | Error::WrongState)) => Some(error),
+            other => {
+                other?;
+                None
+            }
+        };
+        self.held = if progress.records >= RECORD_BUDGET {
+            "records"
+        } else if io.needs_observation(work) {
+            "observation"
+        } else {
+            "taken"
+        };
         if progress.records < RECORD_BUDGET && !io.needs_observation(work) {
+            self.queue.occupy(io.occupied());
             let taken = self.queue.take(self.turn, work, b, now_ns);
             // A refused action consumes the turn and yields a refusal record.
             self.drain(io, &mut progress);
@@ -311,7 +381,7 @@ impl Scheduler {
                 self.drain(io, &mut progress);
             }
         }
-        Ok(progress)
+        failed.map_or(Ok(progress), Err)
     }
 }
 

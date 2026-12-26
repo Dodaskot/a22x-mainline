@@ -71,6 +71,15 @@ impl Port for Fake {
         Ok(())
     }
 
+    fn ready_inline(&self) -> bool {
+        self.active && self.log.last() == Some(&ADDRESS) && self.exits.is_empty()
+    }
+
+    fn ready_probe(&mut self) -> bool {
+        assert!(self.active);
+        matches!(self.exits.front(), Some(Ok(Exit::Code(0))))
+    }
+
     fn status(&mut self) -> Result<Exit, Error> {
         assert!(self.active);
         let exit = self.exits.pop_front().unwrap_or(Ok(Exit::Code(0)))?;
@@ -415,6 +424,7 @@ fn differential_both_connectors_and_bearer_publication() {
         .expect("offline Python interpreter");
     assert!(output.status.success());
     let mut count = 0;
+    let mut revised_dns = Vec::new();
     for row in std::str::from_utf8(&output.stdout).unwrap().lines() {
         let fields: Vec<_> = row.split_whitespace().collect();
         let [slot, index, requested, scenario, trace, published, dns] = fields.as_slice() else {
@@ -427,6 +437,7 @@ fn differential_both_connectors_and_bearer_publication() {
             ..Default::default()
         };
         let (mut link, mut port) = bound(index);
+        let physical = port.link.session.family();
         let mut service = bearer::State::default();
         let mut sample = bearer::Snapshot {
             selected: Some(owner.slot),
@@ -509,12 +520,401 @@ fn differential_both_connectors_and_bearer_publication() {
             published.parse::<u32>().unwrap(),
             "family vector {count}"
         );
+        // Python chose DNS64 from the physical session. An IPv6-only
+        // publication over a dual session cannot reach its IPv4 resolvers.
+        // Match the bearer-core contract for that case on both SIMs and
+        // keep the original oracle everywhere else.
+        let ipv6_only = physical == Some(Family::Dual) && *published == "2";
+        if ipv6_only {
+            assert_eq!((*requested, *dns), ("2", "0"), "legacy DNS vector {count}");
+            assert!(config.ipv4.is_none());
+            revised_dns.push((*slot, *scenario));
+        }
+        let resolver = (*dns == "1" || ipv6_only).then(|| "2001:db8::53".parse().unwrap());
         assert_eq!(
-            config.ipv6.is_some_and(|v| v.dns[0].is_some()),
-            *dns == "1",
+            config.ipv6.map_or([None; 2], |v| v.dns),
+            [resolver, None],
             "dns vector {count}"
         );
         count += 1;
     }
     assert_eq!(count, 200);
+    assert_eq!(
+        revised_dns,
+        [
+            ("1", "ok"),
+            ("1", "already-set"),
+            ("2", "ok"),
+            ("2", "already-set")
+        ]
+    );
+}
+
+#[test]
+fn an_edit_during_cold_setup_reaps_one_child_and_starts_no_other() {
+    // Exercise every boundary of an installation, including the last
+    // successful child whose receipt must remain a confirmed receipt.
+    for index in 0..64 {
+        let (mut state, mut port) = bound(3);
+        let setup = begin(&mut state, &mut port, B);
+        for _ in 0..index {
+            let code = match state.job.as_ref().unwrap().step {
+                Step::Probe(_) => 2,
+                Step::Legacy(_) => 1,
+                _ => 0,
+            };
+            port.push(Exit::Code(code));
+            assert_eq!(next(&mut state, &mut port), None);
+        }
+        let count = port.log.len();
+        assert_eq!(state.retire(setup.op, 8), Err(Error::Stale));
+        assert_eq!(
+            state.retire(
+                Operation {
+                    binding: A,
+                    ..setup.op
+                },
+                7
+            ),
+            Err(Error::Stale)
+        );
+        assert!(!state.job.as_ref().unwrap().retiring);
+        state.retire(setup.op, 7).unwrap();
+        port.push(Exit::Running);
+        assert_eq!(next(&mut state, &mut port), None);
+        state.retire(setup.op, 7).unwrap();
+        let receipt = drain(&mut state, &mut port);
+        assert_eq!((receipt.op, receipt.io_serial), (setup.op, 7));
+        assert_eq!((port.log.len(), port.stops), (count, 0));
+        assert_eq!(state.unresolved, None);
+        assert_eq!(state.retire(setup.op, 7), Err(Error::Stale));
+        if port.log.last() == Some(&ADDRESS) {
+            assert_eq!(receipt.outcome, Outcome::Confirmed);
+            return;
+        }
+        assert_eq!(receipt.outcome, Outcome::Rejected);
+    }
+    panic!("setup did not reach the final child");
+}
+
+#[test]
+fn an_edit_cannot_reclassify_a_lost_timed_out_or_replaced_child() {
+    for case in 0..4 {
+        let (mut state, mut port) = bound(2);
+        let setup = begin(&mut state, &mut port, A);
+        state.retire(setup.op, 7).unwrap();
+        match case {
+            0 => port.push(Exit::Lost),
+            1 => port.link.index += 1,
+            2 => state.interrupt(&mut port, A).unwrap(),
+            _ => {
+                port.push(Exit::Running);
+                assert_eq!(state.poll(&mut port, SETUP_NS), Ok(None));
+            }
+        }
+        let receipt = drain(&mut state, &mut port);
+        assert_eq!(receipt.outcome, Outcome::Unknown);
+        assert_eq!(state.unresolved, Some(receipt));
+        assert_eq!(port.log.len(), 1);
+    }
+}
+
+#[test]
+fn the_synchronous_mode_receipt_is_due_on_the_next_verified_turn() {
+    for owner in [A, B] {
+        for family in [1, 2, 3] {
+            for fault in ["ok", "retired", "alias", "mode", "timeout", "interrupt"] {
+                let (mut state, mut port) = bound(family);
+                let setup = begin(&mut state, &mut port, owner);
+                for i in 1..=3 {
+                    assert_eq!(state.job.as_ref().unwrap().next, i * POLL_NS);
+                    assert_eq!(next(&mut state, &mut port), None);
+                }
+                assert_eq!(port.log.last(), Some(&ADDRESS));
+                let at = 3 * POLL_NS;
+                assert_eq!(state.job.as_ref().unwrap().next, at);
+                assert!(port.active && state.unresolved.is_none());
+                match fault {
+                    "retired" => state.retire(setup.op, 7).unwrap(),
+                    "alias" => port.link.index += 1,
+                    "mode" => port.link.none = false,
+                    "interrupt" => state.interrupt(&mut port, owner).unwrap(),
+                    _ => {}
+                }
+                let now = if fault == "timeout" { SETUP_NS } else { at };
+                let reply = state.poll(&mut port, now).unwrap().unwrap();
+                assert_eq!(reply.op, setup.op);
+                assert_eq!(reply.io_serial, 7);
+                let reported = match fault {
+                    "ok" | "retired" => Outcome::Confirmed,
+                    "mode" => Outcome::Rejected,
+                    _ => Outcome::Unknown,
+                };
+                assert_eq!(reply.outcome, reported, "{fault}");
+                assert_eq!(state.unresolved.is_some(), reported == Outcome::Unknown);
+                assert_eq!(state.poll(&mut port, now).unwrap(), None);
+                assert_eq!(port.log.len(), 4);
+                assert_eq!(
+                    state.apply(&mut port, owner, 7, now, setup),
+                    Err(Error::Stale)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_pending_result_still_uses_normal_child_polling() {
+    let (mut state, mut port) = bound(3);
+    begin(&mut state, &mut port, A);
+    for _ in 0..3 {
+        port.push(Exit::Code(0));
+    }
+    port.push(Exit::Running);
+    for _ in 0..3 {
+        assert_eq!(next(&mut state, &mut port), None);
+    }
+    assert_eq!(port.log.last(), Some(&ADDRESS));
+    assert_eq!(state.job.as_ref().unwrap().next, 4 * POLL_NS);
+    assert_eq!(next(&mut state, &mut port), None);
+    assert_eq!(state.job.as_ref().unwrap().next, 5 * POLL_NS);
+    assert_eq!(
+        next(&mut state, &mut port).unwrap().outcome,
+        Outcome::Confirmed
+    );
+    assert_eq!(port.log.len(), 4);
+}
+
+// A normal MM turn may see the successful child before its fallback
+// timer. The owner still verifies each step, the link and final readback.
+#[test]
+fn three_finished_probes_can_use_existing_turns_without_a_new_timer() {
+    for owner in [A, B] {
+        for family in [1, 2, 3] {
+            for turn in [1_000_000, 5_000_000, POLL_NS - 1, POLL_NS] {
+                let (mut state, mut port) = bound(family);
+                let setup = begin(&mut state, &mut port, owner);
+                for i in 1..=3 {
+                    port.push(Exit::Code(0));
+                    assert_eq!(state.poll(&mut port, turn * i), Ok(None));
+                    assert_eq!(
+                        port.log.len(),
+                        1 + i as usize,
+                        "extra wait for a completed probe"
+                    );
+                    let job = state.job.as_ref().unwrap();
+                    assert_eq!(job.op, setup.op);
+                    assert_eq!(job.io_serial, 7);
+                    assert_eq!(job.until, SETUP_NS);
+                }
+                assert_eq!(port.log.last(), Some(&ADDRESS));
+                let receipt = next(&mut state, &mut port).unwrap();
+                assert_eq!(receipt.outcome, Outcome::Confirmed);
+                assert_eq!(state.now, 3 * turn);
+                assert_eq!(state.poll(&mut port, 3 * POLL_NS), Ok(None));
+                assert_eq!(port.log.len(), 4);
+                assert_eq!(port.stops, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_running_failed_or_retired_probe_keeps_its_original_deadline() {
+    for case in 0..6 {
+        let (mut state, mut port) = bound(3);
+        let setup = begin(&mut state, &mut port, B);
+        match case {
+            0 => port.push(Exit::Running),
+            1 => port.push(Exit::Code(1)),
+            2 => port.push(Exit::Lost),
+            3 => port.exits.push_back(Err(Error::Aborted)),
+            4 => {
+                state.retire(setup.op, 7).unwrap();
+                port.push(Exit::Code(0));
+            }
+            _ => port.push(Exit::Code(2)),
+        }
+        for ns in [10, 5_000_000, POLL_NS - 1] {
+            assert_eq!(state.poll(&mut port, ns), Ok(None));
+            assert_eq!(state.job.as_ref().unwrap().next, POLL_NS);
+            assert_eq!(port.exits.len(), 1);
+            assert_eq!(port.log.len(), 1);
+        }
+        if case == 4 {
+            assert_eq!(
+                next(&mut state, &mut port).unwrap().outcome,
+                Outcome::Rejected
+            );
+            assert_eq!(port.log.len(), 1);
+        }
+    }
+    let (mut state, mut port) = bound(1);
+    begin(&mut state, &mut port, A);
+    port.push(Exit::Code(1));
+    assert_eq!(next(&mut state, &mut port), None);
+    assert!(matches!(state.job.as_ref().unwrap().step, Step::Install(0)));
+    port.push(Exit::Code(0));
+    assert_eq!(state.poll(&mut port, POLL_NS + 1), Ok(None));
+    assert_eq!(port.log.len(), 2);
+    assert_eq!(port.exits.len(), 1);
+}
+
+#[test]
+fn a_completed_probe_never_covers_a_different_link_or_a_late_turn() {
+    for case in 0..4 {
+        let (mut state, mut port) = bound(3);
+        let setup = begin(&mut state, &mut port, A);
+        port.push(Exit::Code(0));
+        match case {
+            0 => port.link.index += 1,
+            1 => port.link.session.dns4 = [None; 3],
+            2 => state.interrupt(&mut port, A).unwrap(),
+            _ => (),
+        }
+        let now = if case == 3 { SETUP_NS } else { 5_000_000 };
+        let receipt = state.poll(&mut port, now).unwrap().unwrap();
+        assert_eq!(receipt.op, setup.op);
+        assert_eq!(receipt.outcome, Outcome::Unknown);
+        assert_eq!(state.unresolved, Some(receipt));
+        assert_eq!(port.log.len(), 1);
+    }
+}
+
+#[test]
+fn the_first_change_can_be_refused_only_after_the_exact_probe_receipt() {
+    for owner in [A, B] {
+        for (probes, code) in [(3, 0), (1, 1), (2, 1), (3, 1), (1, 2), (2, 2), (3, 2)] {
+            let (mut state, mut port) = bound(3);
+            let setup = begin(&mut state, &mut port, owner);
+            let op = setup.op;
+            let mut checked = 0;
+            for step in 1..=probes {
+                let t = step * POLL_NS;
+                port.push(Exit::Code(if step == probes { code } else { 0 }));
+                let done = state
+                    .poll_bound(&mut port, t, op, 7, |until| {
+                        assert_eq!((step, until), (probes, SETUP_NS));
+                        checked += 1;
+                        false
+                    })
+                    .unwrap();
+                if step != probes {
+                    assert_eq!(done, None);
+                    continue;
+                }
+                assert_eq!(
+                    done,
+                    Some(Completion {
+                        op,
+                        io_serial: 7,
+                        outcome: Outcome::Rejected
+                    })
+                );
+                assert_eq!(checked, 1);
+                assert_eq!(port.log.len(), probes as usize);
+                assert!(!port.active && state.job.is_none() && state.unresolved.is_none());
+                assert_eq!(
+                    state.apply(&mut port, owner, 8, t + 1, setup),
+                    Err(Error::Stale)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_first_change_check_never_supersedes_an_unknown_or_a_foreign_receipt() {
+    for case in [
+        "binding", "serial", "tag", "timeout", "lost", "alias", "index", "retired",
+    ] {
+        let (mut state, mut port) = bound(3);
+        let op = begin(&mut state, &mut port, A).op;
+        let mut asked = op;
+        let mut tag = 7;
+        let mut now = POLL_NS;
+        match case {
+            "binding" => asked.binding.generation += 1,
+            "serial" => asked.serial += 1,
+            "tag" => tag += 1,
+            "timeout" => now = SETUP_NS,
+            "alias" => port.link.session = Session::parse(ALIASES[2]).unwrap(),
+            "index" => port.link.index += 1,
+            "retired" => state.retire(op, 7).unwrap(),
+            _ => {}
+        }
+        port.push(if case == "lost" {
+            Exit::Lost
+        } else {
+            Exit::Code(1)
+        });
+        let result = state.poll_bound(&mut port, now, asked, tag, |_| {
+            assert!(matches!(case, "alias" | "index"));
+            false
+        });
+        if matches!(case, "binding" | "serial" | "tag") {
+            assert_eq!(result, Err(Error::Stale));
+            assert!(port.active && state.job.is_some());
+            assert_eq!(port.exits.len(), 1);
+        } else {
+            let outcome = if case == "retired" {
+                Outcome::Rejected
+            } else {
+                Outcome::Unknown
+            };
+            let receipt = Completion {
+                op,
+                io_serial: 7,
+                outcome,
+            };
+            assert_eq!(result, Ok(Some(receipt)));
+            assert_eq!(
+                state.unresolved,
+                (outcome == Outcome::Unknown).then_some(receipt)
+            );
+        }
+        assert_eq!(port.log.len(), 1);
+    }
+}
+
+#[test]
+fn a_change_already_dispatched_still_requires_the_original_final_readback() {
+    for owner in [A, B] {
+        for drift in [false, true] {
+            let (mut state, mut port) = bound(3);
+            let op = begin(&mut state, &mut port, owner).op;
+            let mut checks = 0;
+            for step in 1..=3 {
+                let reply = state
+                    .poll_bound(&mut port, step * POLL_NS, op, 7, |until| {
+                        assert_eq!((step, until), (3, SETUP_NS));
+                        checks += 1;
+                        true
+                    })
+                    .unwrap();
+                assert!(reply.is_none());
+            }
+            assert_eq!(checks, 1);
+            assert_eq!(port.log.last(), Some(&ADDRESS));
+            if drift {
+                port.link.index += 1;
+            }
+            let done = state
+                .poll_bound(&mut port, 3 * POLL_NS + 1, op, 7, |_| {
+                    panic!("gate after write")
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                done.outcome,
+                if drift {
+                    Outcome::Unknown
+                } else {
+                    Outcome::Confirmed
+                }
+            );
+            assert_eq!(state.unresolved, drift.then_some(done));
+            assert_eq!(port.log.len(), 4);
+        }
+    }
 }

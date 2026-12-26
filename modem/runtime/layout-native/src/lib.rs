@@ -12,7 +12,9 @@ pub use condition::{
     check_layout, check_layout_in, exec_condition, LayoutError, Reply, Show, MAX_SHOW,
 };
 pub use install::{install_conditions, Entry, InstallError, DROPIN, LAYOUT};
-pub use module::{check_module, ModuleError, ModulePin, MODULE_PATH, NOTE_LEN};
+pub use module::{
+    check_module, ModuleError, ModulePin, MERGED_PATH, MODULE_PATH, NOTE_LEN, PLATFORM_PATH,
+};
 
 /// Only these units may request the pre-start condition.
 pub const CONDITIONAL: [&str; 10] = [

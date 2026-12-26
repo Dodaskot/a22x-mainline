@@ -57,8 +57,13 @@ Treat the APN fields, home, profile contents and bus projections as private.
 `File::Invalid`. The two UTF-8 XML catalogues are each bounded to 4 MiB.
 The parser accepts the two known external serviceproviders DTD filenames
 without opening them. Other DTDs and entity declarations are rejected.
-A null data entry still identifies a known network while forbidding APN
-fallback. The XML prefix set and borrowed index are local to each snapshot.
+A null row in the generated index still identifies a known network. With
+the default policy it blocks selection. The separate `File::Common` policy
+can supply an anonymous profile for unresolved rows of a valid data index.
+An indexed profile always wins. Invalid indexes, invalid initial policies,
+manual overrides and the current card and command checks retain their
+existing effect. A profile alone never grants permission to attach.
+The XML prefix set and borrowed index are local to each snapshot.
 
 Run `bash tests/check.sh` in the crate root with all sibling dependencies
 and the Python source tree. Repeat in the supplied ARM64 cross environment

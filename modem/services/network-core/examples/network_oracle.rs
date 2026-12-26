@@ -40,7 +40,12 @@ fn choice(a: u8, b: u8, fault: &str, wire: Option<(&str, &str, &str)>) -> String
         con[0][2].1 = Text(port);
         gsm[0] = [("device-id", Text(device)), ("sim-id", Text(id))];
     }
-    let ip = rows.map(|r| [("route-metric", I64(if r & 8 != 0 { 1040 } else { 1050 }))]);
+    let ip = rows.map(|r| {
+        [
+            ("method", Text("auto")),
+            ("route-metric", I64(if r & 8 != 0 { 1040 } else { 1050 })),
+        ]
+    });
     let sections = [0, 1].map(|i| {
         [
             ("connection", &con[i][..]),
@@ -187,7 +192,7 @@ fn poll(raw: &str) -> String {
             card: binding,
             ready: true,
             packet_state: 2,
-            lte: false,
+            rat: PacketRat::Other(0),
             profile: ProfileWork::Submitted(binding),
         });
         let view = View {

@@ -126,10 +126,13 @@ fn survey<T>(slot: Slot, when: u64, fault: Fault, visit: impl FnOnce(Survey<'_>)
         let mut device = raw.devices[0];
         device.props = &props;
         let mut fields = raw.connection.sections.to_vec();
-        let ipv4 = [(
-            "route-metric",
-            Value::I64(if fault == Fault::Low { 1041 } else { 1040 }),
-        )];
+        let ipv4 = [
+            ("method", Value::Text("auto")),
+            (
+                "route-metric",
+                Value::I64(if fault == Fault::Low { 1041 } else { 1040 }),
+            ),
+        ];
         fields.push(("ipv4", &ipv4));
         let profile = Connection {
             sections: &fields,

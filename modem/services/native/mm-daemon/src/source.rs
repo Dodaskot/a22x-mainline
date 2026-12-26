@@ -1,7 +1,10 @@
 //! Decode the n084 passive ABI. No command path, modem queue or identities.
 //! A card witness is private and is never used as a public generation.
+mod packet;
 #[allow(dead_code)] // The two-slot admission tracker remains independent.
 pub(crate) mod presence;
+#[cfg(not(feature = "guest"))]
+mod restart;
 
 #[cfg(all(feature = "service", not(feature = "guest")))]
 mod ims;
@@ -23,7 +26,7 @@ use a22x_telephony::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     Source,
-    /// Left out on purpose, see renew_second.
+    /// Left out on purpose, see `renew`.
     Renewed,
     /// Still being written after the whole reading window.
     Unsettled,
@@ -32,6 +35,16 @@ pub enum Fault {
     Incoherent,
 }
 type Result<T> = std::result::Result<T, Fault>;
+
+// Only the driver's explicit "record not ready" is transient. A failed
+// open, a rejected descriptor and a malformed record cannot authorize a wait.
+#[cfg(not(feature = "guest"))]
+fn witness_fault(error: a22x_telephony::Error) -> Fault {
+    match error {
+        a22x_telephony::Error::InProgress => Fault::Unsettled,
+        _ => Fault::Source,
+    }
+}
 
 /// While the modem reports several changes at once, the kernel refuses to
 /// show a half updated record of the second SIM. The last D18 builds waited
@@ -114,17 +127,97 @@ impl Mark {
     fn parse(state: &[u8]) -> Option<Self> {
         let text = std::str::from_utf8(state).ok()?;
         let mut mark = String::with_capacity(256);
-        let mut found = 0;
+        let mut found = 0u32;
         for word in text.split_ascii_whitespace() {
-            let (key, _) = word.split_once('=')?;
-            if Self::KEYS.contains(&key) {
-                found += 1;
+            let (key, value) = word.split_once('=')?;
+            if let Some(i) = Self::KEYS.iter().position(|k| *k == key) {
+                let bit = 1u32 << i;
+                if found & bit != 0 || !Self::valid(key, value) {
+                    return None;
+                }
+                found |= bit;
                 mark.push_str(word);
                 mark.push(' ');
             }
         }
         // An older module without these counters gets no quiet periods.
-        (found == Self::KEYS.len()).then_some(Self(mark))
+        (found.count_ones() as usize == Self::KEYS.len()).then_some(Self(mark))
+    }
+
+    fn valid(key: &str, value: &str) -> bool {
+        if key == "call" {
+            return value.strip_prefix("0x").is_some_and(|s| {
+                (1..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+        }
+        let digits = if key == "error" {
+            value.strip_prefix('-').unwrap_or(value)
+        } else {
+            value
+        };
+        !digits.is_empty()
+            && (digits.len() == 1 || !digits.starts_with('0'))
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && match key {
+                "error" => value.parse::<i32>().is_ok(),
+                "d17d_n" | "d17e_n" => value.parse::<u64>().is_ok(),
+                _ => value.parse::<u32>().is_ok(),
+            }
+    }
+
+    /// The two counters are sampled independently. This is only a
+    /// candidate, never sufficient to skip work without the matching row.
+    pub(crate) fn secondary_after(&self, before: &Self) -> Option<u32> {
+        let mut next = None;
+        let mut registration = false;
+        for (old, new) in before
+            .0
+            .split_ascii_whitespace()
+            .zip(self.0.split_ascii_whitespace())
+        {
+            let (key, value) = new.split_once('=')?;
+            match key {
+                "calls2" | "d17q_reg1" => {
+                    let (prior, previous) = old.split_once('=')?;
+                    let from = previous.parse::<u32>().ok()?;
+                    let to = value.parse::<u32>().ok()?;
+                    if key != prior
+                        || from == 0
+                        || to == u32::MAX
+                        || from.checked_add(1) != Some(to)
+                    {
+                        return None;
+                    }
+                    if key == "calls2" {
+                        next = Some(to);
+                    } else {
+                        registration = true;
+                    }
+                }
+                _ if old != new => return None,
+                "stop" | "finished" | "blocked" | "error" if value != "0" => return None,
+                "d17q_card1" if value == "0" => return None,
+                "d17d_n" | "d17e_n" if value.parse::<u64>().ok()? == u64::MAX => return None,
+                _ if value.parse::<u32>() == Ok(u32::MAX) => return None,
+                _ => {}
+            }
+        }
+        next.filter(|_| registration)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn report(sequence: u32) -> Self {
+        let mut row = String::new();
+        for key in Self::KEYS {
+            let value = match key {
+                "stop" | "finished" | "blocked" | "error" => "0".into(),
+                "call" => "0x0".into(),
+                "calls2" | "d17q_reg1" => sequence.to_string(),
+                _ => "1".into(),
+            };
+            row.push_str(&format!("{key}={value} "));
+        }
+        Self::parse(row.as_bytes()).unwrap()
     }
 }
 
@@ -144,12 +237,31 @@ pub struct Radio {
     pub access: u32,
     pub packet: u32,
     pub packet_code: Option<i32>,
+    // Only the two matching SIM2 packet reports supply the data dwell.
+    pub packet_act: Option<u8>,
     pub circuit: bool,
     pub quality: (u32, bool),
     pub modem_state: Option<i32>,
 }
 
+/// MM_MODEM_STATE_REGISTERED.
+const REGISTERED: i32 = 8;
+
 impl Radio {
+    /// The registration of this line goes over Wi-Fi, and there is no mobile
+    /// network. For calls and messages it is in service, as in Android. What
+    /// the radio itself says stays as it is, and so does its circuit domain.
+    #[cfg(feature = "swu")]
+    pub(crate) fn in_air(&mut self) {
+        if self.status == LineState::Searching && self.unlock == 1 {
+            self.modem_state = Some(REGISTERED);
+        }
+    }
+
+    pub(crate) fn over_air(self) -> bool {
+        self.status == LineState::Searching && self.modem_state == Some(REGISTERED)
+    }
+
     fn new(owner: Witness, status: LineState, unlock: u32, card: Status) -> Self {
         Self {
             owner,
@@ -160,6 +272,7 @@ impl Radio {
             access: 0,
             packet: 0,
             packet_code: None,
+            packet_act: None,
             circuit: false,
             quality: (0, false),
             modem_state: None,
@@ -177,16 +290,6 @@ impl Radio {
         } else {
             6
         }
-    }
-}
-
-fn technology(act: u8) -> u32 {
-    match act {
-        1 => 2,
-        2 => 8,
-        3 => 16,
-        33 => 1 << 14,
-        _ => 0,
     }
 }
 
@@ -278,6 +381,68 @@ fn primary_card(raw: &[u8]) -> Result<Primary> {
     row(a, "SIM1")
 }
 
+/// Why a SIM1 which was shown is missing from one sample. Only fixed words
+/// and the SCG value, for the journal of a phone.
+#[cfg(all(feature = "service", not(feature = "guest")))]
+fn primary_loss(rows: [&[u8]; 2], first: Result<Primary>, second: Result<Primary>) -> String {
+    let (Ok(a), Ok(b)) = (first, second) else {
+        return "card unreadable".into();
+    };
+    if a != b {
+        return "card changed".into();
+    }
+    if b.line().is_none() {
+        return "card not usable".into();
+    }
+    let scg = rows.map(|row| {
+        std::str::from_utf8(row)
+            .ok()
+            .and_then(|text| state_field(text, "scg")?.parse::<u8>().ok())
+    });
+    format!("registration record, scg {scg:?}")
+}
+
+/// Which domain of SIM1 has reported last, and what its packet registration
+/// is, for the journal of a phone. Once per change, and a few in all until
+/// SIM1 is without a network again. The witness of the line is no part of it:
+/// that one changes with every report, four times a second.
+#[cfg(any(test, all(feature = "service", not(feature = "guest"))))]
+#[derive(Default)]
+struct Order {
+    said: Option<(&'static str, &'static str)>,
+    lines: u8,
+}
+
+#[cfg(any(test, all(feature = "service", not(feature = "guest"))))]
+impl Order {
+    const LINES: u8 = 6;
+
+    fn note(&mut self, line: Option<Radio>, row: &[u8]) -> Option<String> {
+        let Some(line) = line.filter(|l| l.status.registered()) else {
+            *self = Self::default();
+            return None;
+        };
+        let last = match state_field(std::str::from_utf8(row).ok()?, "domain")? {
+            "2" => "voice",
+            "3" => "packet",
+            _ => "another",
+        };
+        let packet = match line.packet_code {
+            Some(2) => "home",
+            Some(_) => "roaming",
+            None => "not known",
+        };
+        let new = (last, packet);
+        if self.said == Some(new) {
+            return None;
+        }
+        self.said = Some(new);
+        self.lines = self.lines.saturating_add(1);
+        (self.lines <= Self::LINES)
+            .then(|| format!("SIM1 the {last} domain reported last, packet registration {packet}"))
+    }
+}
+
 // Call only on a complete state record checked by healthy_run.
 fn state_field<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     text.split_ascii_whitespace().find_map(|pair| {
@@ -312,30 +477,76 @@ fn primary(data: &[u8], card: Primary) -> Result<Option<Radio>> {
     let code = number("state")?;
     let act = number("act")?;
     let scg = number("scg")?;
-    if registered & !12 != 0 || scg > 1 {
+    if registered & !12 != 0 {
         return Err(Fault::Malformed);
     }
     radio.circuit = registered & 4 != 0;
+    let evidence = packet::Evidence::read(text);
     let packet = registered & 8 != 0;
     radio.packet = if packet { 2 } else { 1 };
-    radio.packet_code = (packet && domain == 3 && matches!(code, 2 | 6)).then_some(i32::from(code));
+    if packet && evidence == packet::Evidence::Unavailable {
+        // The aggregate bit alone cannot restore an invalid packet witness.
+        radio.packet = 0;
+        if domain != 2 {
+            return Ok(Some(radio));
+        }
+    }
+    let current = match evidence {
+        packet::Evidence::Known(ps) if packet && matches!(ps.act, 33 | 36) => Some(ps),
+        _ => None,
+    };
+    // The packet report itself, checked against its card, its run and the
+    // latest event, whichever domain has reported after it. The voice domain
+    // often comes last, and on 25.12.2026 a phone at home then stayed without
+    // data until the next packet report. SIM2 always worked like this. A
+    // module without that record still has to have the packet domain last.
+    radio.packet_code = match evidence {
+        packet::Evidence::Known(ps) => (packet && matches!(ps.code, 2 | 6)).then_some(ps.code),
+        _ => (packet && domain == 3 && matches!(code, 2 | 6)).then_some(code),
+    }
+    .map(i32::from);
+    let active = current.is_some()
+        || (matches!(domain, 2 | 3) && registered & (1 << domain) != 0 && matches!(code, 2 | 6));
+    let (code, act) = current.map_or((code, act), |ps| (ps.code, ps.act));
+    // The aggregate SCG has no event number to correlate across CS.
+    let scg = match scg {
+        1 if domain == 2 && current.is_some() => 0,
+        // No SCG report yet: it is a message of its own and can follow the
+        // registration by a sample, on LTE as well as after SA. Without it
+        // there is no 5G to show. It is no reason to withdraw the SIM: the
+        // service then gave it a new generation in the middle of a start.
+        255 if evidence != packet::Evidence::Legacy => 0,
+        _ => scg,
+    };
+    let access = a22x_radio_core::access::current_technologies(
+        active,
+        current.is_some() || radio.packet_code.is_some(),
+        act,
+        scg,
+    )
+    .map_err(|_| Fault::Malformed)?;
     if registered == 0 {
         radio.registration = 2;
-    } else if matches!(domain, 2 | 3) && registered & (1 << domain) != 0 && matches!(code, 2 | 6) {
+    } else if active {
         (radio.status, radio.registration) = if code == 2 {
             (LineState::Home, 1)
         } else {
             (LineState::Roaming, 5)
         };
-        radio.access = technology(act) | if act == 33 && scg == 1 { 1 << 15 } else { 0 };
+        radio.access = access;
         let signal = |key: &str| {
             field(key)
                 .map(|s| s.parse::<i32>().map_err(|_| Fault::Malformed))
                 .transpose()
         };
-        radio.quality =
-            a22x_signal_core::primary(Slot::One, radio.status, signal("rsrp")?, signal("nr_rsrp")?)
-                .as_tuple();
+        let lte = signal("rsrp")?;
+        let nr = signal("nr_rsrp")?;
+        radio.quality = if access == a22x_radio_core::access::NR {
+            a22x_signal_core::primary(Slot::One, radio.status, nr, None)
+        } else {
+            a22x_signal_core::primary(Slot::One, radio.status, lte, nr)
+        }
+        .as_tuple();
     }
     // A surviving registration bit with a later report for another
     // unregistered domain does not establish home versus roaming.
@@ -573,15 +784,43 @@ pub type Lines = [Option<Radio>; 2];
 pub(crate) struct Publication {
     lines: Lines,
     tray: Option<presence::Tray>,
+    pub(crate) continuing_ps: Option<u8>,
+    /// The registration of an existing grant while the module is not sure.
+    pub(crate) doubtful_ps: Option<u8>,
+    // Diagnostic only. No raw fields escape this cut.
+    #[cfg(any(test, all(feature = "service", not(feature = "guest"))))]
+    pub(crate) ps_gap: Option<([&'static str; 3], bool, bool)>,
 }
 
 impl From<Lines> for Publication {
     fn from(lines: Lines) -> Self {
-        Self { lines, tray: None }
+        Self {
+            lines,
+            tray: None,
+            continuing_ps: None,
+            doubtful_ps: None,
+            #[cfg(any(test, all(feature = "service", not(feature = "guest"))))]
+            ps_gap: None,
+        }
     }
 }
 
 impl Publication {
+    /// No card in the phone, as the driver reports it for the first slot.
+    #[cfg(test)]
+    pub(crate) fn empty(run_ns: u64) -> Self {
+        let row = b"SIM1 CARD_NOT_PRESENT events=3 latest=CARD_NOT_PRESENT query=NOT_SENT\nSIM2 NO_REPORT events=0 latest=NO_REPORT query=NOT_SENT\n";
+        let mut out = Self::from([None, None]);
+        out.tray = presence::report(run_ns, [Some(row); 2]);
+        assert!(out.tray.is_some());
+        out
+    }
+
+    /// The modem has answered plainly for the packet registration of SIM1.
+    pub(crate) fn packet_known(&self) -> bool {
+        self.lines[0].is_some_and(|line| line.packet_code.is_some())
+    }
+
     pub(crate) fn split(self) -> (Lines, Option<presence::Tray>) {
         (self.lines, self.tray)
     }
@@ -631,6 +870,9 @@ pub struct Source {
     first: u32,
     run: Option<u64>,
     last_primary: Option<Primary>,
+    packet_history: packet::History,
+    #[cfg(any(test, all(feature = "service", not(feature = "guest"))))]
+    order: Order,
     #[cfg(not(feature = "guest"))]
     recovery_row: Option<String>,
     #[cfg(not(feature = "guest"))]
@@ -642,8 +884,46 @@ pub struct Source {
     measured: Option<Measured>,
     /// Whether the last sample had a line of the second SIM.
     shown: bool,
-    withhold: bool,
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    shown_first: bool,
+    withhold: [bool; 2],
+    bars: [Bars; 2],
 }
+
+/// Signal quality as published, per line. A reading moves by a few points
+/// between samples; each move was a PropertiesChanged, and each of those a
+/// complete reread by the oFono adapter. Display only: nothing decides on it.
+#[derive(Default, Clone, Copy)]
+struct Bars(Option<(Witness, bool, (u32, bool))>);
+
+impl Bars {
+    /// Below this many points a new reading keeps the published one.
+    const STEP: u32 = 10;
+
+    fn hold(&mut self, line: &mut Option<Radio>) {
+        let Some(radio) = line else {
+            self.0 = None;
+            return;
+        };
+        let new = radio.quality;
+        // LTE and NSA can share the anchor reading. SA cannot.
+        let standalone = radio.access == a22x_radio_core::access::NR;
+        if let Some((owner, old_standalone, old)) = self.0 {
+            if owner == radio.owner
+                && standalone == old_standalone
+                && old.1 == new.1
+                && old.0 != 0
+                && new.0 != 0
+                && old.0.abs_diff(new.0) < Self::STEP
+            {
+                radio.quality = old;
+                return;
+            }
+        }
+        self.0 = Some((radio.owner, standalone, new));
+    }
+}
+
 impl Source {
     pub fn epoch(&self) -> Option<u64> {
         self.run
@@ -657,6 +937,9 @@ impl Source {
             first,
             run,
             last_primary: None,
+            packet_history: packet::History::default(),
+            #[cfg(any(test, all(feature = "service", not(feature = "guest"))))]
+            order: Order::default(),
             #[cfg(not(feature = "guest"))]
             recovery_row: None,
             #[cfg(not(feature = "guest"))]
@@ -667,7 +950,10 @@ impl Source {
             lane_history: None,
             measured: None,
             shown: false,
-            withhold: false,
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            shown_first: false,
+            withhold: [false; 2],
+            bars: Default::default(),
         })
     }
     fn read(&self, node: Node) -> Result<Vec<u8>> {
@@ -765,12 +1051,26 @@ impl Source {
         }
         let mut radio = secondary(second, view);
         if let Some(r) = &mut radio {
+            r.packet_act = second
+                .ps()
+                .filter(|ps| {
+                    a == b
+                        && second.status() == Status::Ready
+                        && ps.registered()
+                        && ps.event > second.key().card_event
+                })
+                .map(|ps| ps.act);
             // Recompute on every poll, even when the optional record or
             // signal is missing. SIM1's SCG never contributes to this mask.
             r.access =
                 a22x_radio_core::access::secondary_technologies(r.access, a, nr, b, time.boot_ns);
         }
-        if radio.is_none_or(|r| !r.status.registered()) {
+        // A SIM2 LTE metric has no meaning across an SA observation,
+        // even when a mixed pair has already withdrawn the access mask.
+        if first.standalone_nr()
+            || second.standalone_nr()
+            || radio.is_none_or(|r| !r.status.registered())
+        {
             self.measured = None;
         }
         let mut history = self.lane_history.take();
@@ -809,27 +1109,67 @@ impl Source {
         &self,
         lines: Lines,
     ) -> Option<(u32, a22x_profile_native::CardKey)> {
-        let run = self.run?;
-        let state = self.read(Node::State).ok()?;
-        if healthy_run(&state, self.first).ok()? != run {
-            return None;
+        self.mode_cards(lines).ok()
+    }
+
+    #[cfg(not(feature = "guest"))]
+    pub(crate) fn mode_cards(&self, lines: Lines) -> Result<(u32, a22x_profile_native::CardKey)> {
+        let run = self.run.ok_or(Fault::Epoch)?;
+        let read = |node| self.nodes.read(node).map_err(witness_fault);
+        let state = read(Node::State)?;
+        if healthy_run(&state, self.first).map_err(|_| Fault::Epoch)? != run {
+            return Err(Fault::Epoch);
         }
-        let first = primary_card(&self.read(Node::Card).ok()?).ok()?;
+        let first = primary_card(&read(Node::Card)?)?;
         if self.last_primary != Some(first)
             || first.card != Status::Ready
-            || lines[0]?.owner != Witness::Primary(first.event)
+            || lines[0].ok_or(Fault::Incoherent)?.owner != Witness::Primary(first.event)
         {
-            return None;
+            return Err(Fault::Incoherent);
         }
-        let second = Snapshot::parse(&self.read(Node::Secondary).ok()?).ok()?;
-        let Witness::Secondary(live) = lines[1]?.owner else {
-            return None;
+        let second = Snapshot::parse(&read(Node::Secondary)?).map_err(|_| Fault::Malformed)?;
+        let Witness::Secondary(live) = lines[1].ok_or(Fault::Incoherent)?.owner else {
+            return Err(Fault::Incoherent);
         };
         (second.status() == Status::Ready
             && second.key() == live.card
             && second.key().run_ns == run
-            && self.profile_sample?.sample().key() == live.card)
+            && self.profile_sample.ok_or(Fault::Incoherent)?.sample().key() == live.card)
             .then_some((first.event, live.card))
+            .ok_or(Fault::Incoherent)
+    }
+    /// The same for a card without a usable neighbour. The record of the
+    /// other slot has to name its state, silence is not enough: a second
+    /// card may still be on its way.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn only_witness(&self, slot: Slot, lines: Lines) -> Option<()> {
+        let run = self.run?;
+        let state = self.nodes.read(Node::State).ok()?;
+        if healthy_run(&state, self.first).ok()? != run {
+            return None;
+        }
+        let first = primary_card(&self.nodes.read(Node::Card).ok()?).ok()?;
+        let second = Snapshot::parse(&self.nodes.read(Node::Secondary).ok()?).ok()?;
+        if self.last_primary != Some(first)
+            || second.key().run_ns != run
+            || self.profile_sample?.sample().key() != second.key()
+        {
+            return None;
+        }
+        let (own, other) = match slot {
+            Slot::One => (first.card, second.status()),
+            Slot::Two => (second.status(), first.card),
+        };
+        let witness = match lines[slot as usize]?.owner {
+            Witness::Primary(event) => slot == Slot::One && event == first.event,
+            Witness::Secondary(live) => slot == Slot::Two && live.card == second.key(),
+            #[allow(unreachable_patterns)]
+            _ => false,
+        };
+        (own == Status::Ready
+            && !matches!(other, Status::Ready | Status::NoReport | Status::Unknown)
+            && witness)
+            .then_some(())
     }
     // A validated, unchanged pair from this Source. No reconstruction
     // of latest/query and no fall back to an older generation.
@@ -840,6 +1180,15 @@ impl Source {
         (self.last_primary == Some(primary_card(&current).ok()?)
             && current.starts_with(row.as_bytes()))
         .then_some(row)
+    }
+
+    /// What each slot holds by the last complete reading. None: not known.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn cards(&self) -> [Option<Status>; 2] {
+        [
+            self.last_primary.map(|p| p.card),
+            self.profile_sample.map(|s| s.sample().status()),
+        ]
     }
 
     pub fn sample(&mut self) -> Result<Lines> {
@@ -859,7 +1208,10 @@ impl Source {
         let mut line = Primary::publish(state, first, second)?;
         let current = second.ok()?;
         let end = primary(last, current).ok()??;
-        if line.status != end.status
+        let proof = packet::Evidence::from_bytes(state);
+        if proof != packet::Evidence::from_bytes(last)
+            || !proof.timely()
+            || line.status != end.status
             || line.registration != end.registration
             || line.packet_code != end.packet_code
             || line.packet != end.packet
@@ -874,7 +1226,15 @@ impl Source {
                 line.card,
             ));
         }
-        line.access &= end.access;
+        // The intersection of NR-SA and LTE+NR-NSA is the NR bit, but
+        // neither read would confirm standalone service across the poll.
+        if (line.access == a22x_radio_core::access::NR)
+            != (end.access == a22x_radio_core::access::NR)
+        {
+            line.access = 0;
+        } else {
+            line.access &= end.access;
+        }
         if previous.is_some_and(|prior| prior != current) {
             // state has no SCG generation. Keep the confirmed base RAT
             // until the next complete poll of this replacement card.
@@ -883,23 +1243,33 @@ impl Source {
         Some(line)
     }
 
-    /// Leave SIM2 out of the next sample. The one after it has a new serial,
-    /// and only that can be published again under the same card.
+    /// Leave a line out of the next sample. The one after it has a new
+    /// serial, and only that can be published again under the same card.
     #[cfg(all(feature = "service", not(feature = "guest")))]
-    pub(crate) fn renew_second(&mut self) {
-        self.withhold = true;
+    pub(crate) fn renew(&mut self, slots: [bool; 2]) {
+        for (held, renew) in self.withhold.iter_mut().zip(slots) {
+            *held |= renew;
+        }
     }
 
     pub(crate) fn publication(&mut self) -> Result<Publication> {
         #[cfg(not(feature = "guest"))]
         let previous = self.operator.take();
-        self.state()?;
+        let start = self.state()?;
         let prior_card = self.last_primary;
         let first_a = self.card();
         #[cfg(not(feature = "guest"))]
         let row = self.recovery_row.take();
         let mut window = Patience::default();
         let other_a = self.settled(Node::Secondary, &mut window);
+        #[cfg(not(feature = "guest"))]
+        let restart = restart::Restart::begin(
+            self,
+            &window,
+            &start,
+            prior_card.filter(|p| first_a == Ok(*p)),
+            other_a.as_deref().ok(),
+        );
         let state = self.state()?;
         let metric = other_a.as_ref().ok().and_then(|a| {
             Metric::read(
@@ -923,7 +1293,76 @@ impl Source {
         );
         #[cfg(feature = "guest")]
         let tray = None;
-        let one = Self::primary_at_publish(&state, &last, prior_card, first_a, first_b);
+        let mut one = Self::primary_at_publish(&state, &last, prior_card, first_a, first_b);
+        if std::mem::take(&mut self.withhold[0]) {
+            one = None;
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            {
+                self.shown_first = false;
+            }
+        }
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        if one.is_none() && std::mem::take(&mut self.shown_first) {
+            let why = primary_loss([&state, &last], first_a, first_b);
+            #[cfg(not(test))]
+            eprintln!("a22x-modemd: SIM1 record lost ({why})");
+            #[cfg(test)]
+            let _ = why;
+        }
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        {
+            self.shown_first = one.is_some();
+        }
+        let proof = packet::Evidence::from_bytes(&start);
+        let middle = packet::Evidence::from_bytes(&state);
+        let stable = proof == middle;
+        let prior_history = self.packet_history;
+        // Only a positively published registration may advance the history.
+        let card = first_b
+            .ok()
+            .filter(|_| one.is_some_and(|line| line.packet != 0));
+        if !self.packet_history.observe(proof, card.filter(|_| stable)) || !stable {
+            if let Some(line) = one.as_mut().filter(|r| r.unlock == 1) {
+                *line = Radio::new(line.owner, LineState::Searching, line.unlock, line.card);
+            }
+        }
+        // A restart is a private witness only. The original, interrupted
+        // publication above stays unknown for the UI and all new actions.
+        #[cfg(not(feature = "guest"))]
+        let proof = restart
+            .filter(|_| other_a == other_b)
+            .and_then(|r| r.finish(&window, &state, &last))
+            .unwrap_or(proof);
+        // A later CS indication or a forward step inside this read can
+        // hide the ordinary packet code. Keep the public RAT and all new
+        // actions strict, and retain the high-water mark of the last PS.
+        #[cfg(any(test, all(feature = "service", not(feature = "guest"))))]
+        let mut ps_gap = None;
+        let mut doubtful_ps = None;
+        let continuing_ps = one
+            .filter(|r| r.unlock == 1 && r.packet_code.is_none())
+            .and_then(|_| {
+                let same = prior_card.filter(|p| first_a == Ok(*p) && first_b == Ok(*p));
+                let end = packet::Evidence::from_bytes(&last);
+                let code = prior_history
+                    .continuing([proof, middle, end], same)
+                    .or_else(|| {
+                        packet::withheld(&start)
+                            .then(|| prior_history.unmoved([middle, end], same))
+                            .flatten()
+                    })
+                    .filter(|_| self.packet_history.observe(end, same));
+                if code.is_none() {
+                    doubtful_ps = prior_history.doubtful([&start, &state, &last], same);
+                }
+                #[cfg(any(test, all(feature = "service", not(feature = "guest"))))]
+                if code.is_none() {
+                    let classes = [(proof, &start), (middle, &state), (end, &last)]
+                        .map(|(p, bytes)| p.label(bytes));
+                    ps_gap = Some((classes, same.is_some(), window.tries != 0));
+                }
+                code
+            });
         #[cfg(not(feature = "guest"))]
         if one.is_none() || row != self.recovery_row {
             self.recovery_row = None;
@@ -937,7 +1376,7 @@ impl Source {
             self.profile_sample = None;
         }
         let two = match (other_a, other_b) {
-            _ if std::mem::take(&mut self.withhold) => Err(Fault::Renewed),
+            _ if std::mem::take(&mut self.withhold[1]) => Err(Fault::Renewed),
             (Ok(a), Ok(b)) => self.pair(&a, &b, metric, nr.as_deref()),
             (Err(fault), _) | (_, Err(fault)) => Err(fault),
         }
@@ -952,9 +1391,24 @@ impl Source {
             self.lane_history = None;
             None
         });
+        #[cfg(any(test, all(feature = "service", not(feature = "guest"))))]
+        if let Some(note) = self.order.note(one, &last) {
+            #[cfg(not(test))]
+            eprintln!("a22x-modemd: {note}");
+            #[cfg(test)]
+            let _ = note;
+        }
+        let mut lines = [one, two];
+        for (bars, line) in self.bars.iter_mut().zip(&mut lines) {
+            bars.hold(line);
+        }
         Ok(Publication {
-            lines: [one, two],
+            lines,
             tray,
+            continuing_ps,
+            doubtful_ps,
+            #[cfg(any(test, all(feature = "service", not(feature = "guest"))))]
+            ps_gap,
         })
     }
 }
@@ -1008,6 +1462,20 @@ mod patience_tests {
     }
 
     #[test]
+    #[cfg(not(feature = "guest"))]
+    fn a_busy_card_read_is_distinct_from_a_missing_or_malformed_record() {
+        assert_eq!(witness_fault(Error::InProgress), Fault::Unsettled);
+        for error in [
+            Error::Stale,
+            Error::Aborted,
+            Error::TooMany,
+            Error::Unsupported,
+        ] {
+            assert_eq!(witness_fault(error), Fault::Source);
+        }
+    }
+
+    #[test]
     fn an_unfinished_record_is_read_again_within_one_window() {
         assert_eq!(run(0, Error::InProgress, 0), (Ok(7), vec![], 2));
         assert_eq!(run(3, Error::InProgress, 0), (Ok(7), vec![4, 12, 24], 5));
@@ -1032,11 +1500,183 @@ mod patience_tests {
     }
 }
 
+#[cfg(test)]
+mod bars_tests {
+    use super::*;
+
+    #[test]
+    fn standalone_nr_never_inherits_a_nearby_lte_reading() {
+        use a22x_radio_core::access::{LTE, NR};
+        let mut bars = Bars::default();
+        let mut shown = |access: u32, quality: u32| {
+            let mut r = Radio::new(Witness::Primary(1), LineState::Home, 1, Status::Ready);
+            r.access = access;
+            r.quality = (quality, true);
+            let mut line = Some(r);
+            bars.hold(&mut line);
+            line.unwrap().quality
+        };
+        assert_eq!(shown(LTE, 60), (60, true));
+        assert_eq!(shown(LTE | NR, 62), (60, true));
+        assert_eq!(shown(NR, 65), (65, true));
+        assert_eq!(shown(NR, 68), (65, true));
+        assert_eq!(shown(LTE | NR, 62), (62, true));
+    }
+
+    #[test]
+    fn small_moves_of_the_signal_keep_the_published_bars() {
+        let mut bars = Bars::default();
+        let mut shown = |owner, q: u32, recent| {
+            let mut r = Radio::new(Witness::Primary(owner), LineState::Home, 0, Status::Ready);
+            r.quality = (q, recent);
+            let mut line = Some(r);
+            bars.hold(&mut line);
+            line.unwrap().quality
+        };
+        assert_eq!(shown(1, 60, true), (60, true));
+        assert_eq!(shown(1, 64, true), (60, true));
+        assert_eq!(shown(1, 51, true), (60, true));
+        assert_eq!(shown(1, 50, true), (50, true));
+        assert_eq!(shown(1, 55, true), (50, true));
+        // No signal, a stale reading and a new card always show at once.
+        assert_eq!(shown(1, 0, true), (0, true));
+        assert_eq!(shown(1, 3, true), (3, true));
+        assert_eq!(shown(1, 5, false), (5, false));
+        assert_eq!(shown(2, 7, false), (7, false));
+        let mut none = None;
+        bars.hold(&mut none);
+        assert_eq!(bars.0, None);
+    }
+}
+
 #[cfg(all(test, feature = "service", not(feature = "guest")))]
 mod mark_tests {
-    use super::Mark;
+    use super::{Mark, Primary, Source, Status};
+    use a22x_radio_core::access::{LTE, NR};
+
+    #[test]
+    fn primary_nr_uses_only_nr_signal_and_accepts_absent_scg() {
+        let card = Primary {
+            event: 1,
+            card: Status::Ready,
+        };
+        let sample = |state: &str| super::primary(state.as_bytes(), card);
+        let sa = STATE.replace("act=33", "act=36");
+        let line = sample(&sa).unwrap().unwrap();
+        assert_eq!(line.quality, (0, false));
+        let measured = sa
+            .replace("nr_rsrp=0", "nr_rsrp=-116")
+            .replace("scg=0", "scg=255");
+        let line = sample(&measured).unwrap().unwrap();
+        assert_eq!((line.access, line.quality), (NR, (10, true)));
+        assert!(sample(&measured.replace("scg=255", "scg=2")).is_err());
+        assert!(sample(&STATE.replace("scg=0", "scg=255")).is_err());
+    }
+
+    #[test]
+    fn primary_nr_requires_two_consistent_packet_reports_for_the_same_card() {
+        let card = Primary {
+            event: 1,
+            card: Status::Ready,
+        };
+        let report = |first: &str, last: &str, previous: Primary| {
+            Source::primary_at_publish(
+                first.as_bytes(),
+                last.as_bytes(),
+                Some(previous),
+                Ok(card),
+                Ok(card),
+            )
+            .unwrap()
+            .access
+        };
+        let sa = STATE.replace("act=33", "act=36");
+        let nsa = STATE.replace("scg=0", "scg=1");
+        assert_eq!(report(STATE, STATE, card), LTE);
+        assert_eq!(report(&nsa, &nsa, card), LTE | NR);
+        assert_eq!(report(&sa, &sa, card), NR);
+        let roaming = sa.replace("state=2", "state=6");
+        assert_eq!(report(&roaming, &roaming, card), NR);
+        let cs = sa.replace("domain=3", "domain=2");
+        assert_eq!(report(&cs, &cs, card), 0);
+        let old = Primary { event: 0, ..card };
+        assert_eq!(report(&sa, &sa, old), 0);
+        assert_eq!(report(&nsa, &sa, card), 0);
+        assert_eq!(report(&sa, &nsa, card), 0);
+        assert_eq!(report(&nsa, STATE, card), LTE);
+        assert_eq!(report(STATE, &nsa, card), LTE);
+    }
 
     const STATE: &str = "fs=1895 stop=0 frames=2512 seq=5433 fs_total=1895 finished=0 error=0\nq1=121 blocked=0 sunk=746 rx=20808 tx=7488 recycled=16 moved=0 calls2=0 secs=31\nregistered=12 domain=3 state=2 act=33 scg=0 rsrp=-108 nr_rsrp=0\ncalls=0 call=0x0 irq=2714 irq_rc=0\npdn=5 dpm_ready=1 dpm_rc=0 sms_seen=0 sms_acked=0 sms_in=0 sms_bad=0\nd17q_card0=1\nd17q_card1=2 d17q_reg0=18 d17q_reg1=34\nt_up=65387\nd17e_n=46 d17d_n=46\n";
+
+    #[test]
+    fn registration_candidate_requires_exact_unique_and_valid_counters() {
+        let old = Mark::report(41);
+        let fresh = Mark::report(42);
+        assert_eq!(fresh.secondary_after(&old), Some(42));
+        for key in Mark::KEYS {
+            let prefix = format!("{key}=");
+            let word = fresh
+                .0
+                .split_ascii_whitespace()
+                .find(|w| w.starts_with(&prefix))
+                .unwrap();
+            let missing = fresh.0.replace(word, "");
+            assert!(Mark::parse(missing.as_bytes()).is_none(), "{key}");
+            assert!(
+                Mark::parse(format!("{} {word}", fresh.0).as_bytes()).is_none(),
+                "{key}"
+            );
+            // An extra key cannot disguise a missing one.
+            let extra = if key == "calls2" {
+                "secs=1"
+            } else {
+                "calls2=42"
+            };
+            assert!(
+                Mark::parse(format!("{missing} {extra}").as_bytes()).is_none(),
+                "{key}"
+            );
+            for bad in ["", "+1", "1a", "01", "1=2", "18446744073709551616"] {
+                let text = fresh.0.replace(word, &format!("{prefix}{bad}"));
+                assert!(Mark::parse(text.as_bytes()).is_none(), "{key}");
+            }
+            // Any additional moving key, including either card, SEC, SMS
+            // and the data-path ordinals, forces the full follow-up.
+            let changed = if key == "call" { "0x1" } else { "9" };
+            let text = fresh.0.replace(word, &format!("{prefix}{changed}"));
+            assert!(
+                Mark::parse(text.as_bytes())
+                    .unwrap()
+                    .secondary_after(&old)
+                    .is_none(),
+                "{key}"
+            );
+        }
+        let text = fresh.0.replace("calls2=42", "calls2=4294967296");
+        assert!(Mark::parse(text.as_bytes()).is_none());
+        for (start, end) in [
+            (0, 1),
+            (41, 41),
+            (41, 43),
+            (42, 41),
+            (u32::MAX - 1, u32::MAX),
+            (u32::MAX, 0),
+        ] {
+            assert!(Mark::report(end)
+                .secondary_after(&Mark::report(start))
+                .is_none());
+        }
+        for (from, to) in [
+            ("error=0", "error=-1"),
+            ("blocked=0", "blocked=1"),
+            ("d17q_card1=1", "d17q_card1=0"),
+            ("secs=1", "secs=4294967295"),
+        ] {
+            let change = |m: &Mark| Mark::parse(m.0.replace(from, to).as_bytes()).unwrap();
+            assert!(change(&fresh).secondary_after(&change(&old)).is_none());
+        }
+    }
 
     #[test]
     fn events_change_the_mark_and_signal_reports_do_not() {

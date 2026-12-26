@@ -238,6 +238,9 @@ pub(crate) const UNMATCHED: Status = (481, "Call/Transaction Does Not Exist");
 pub(crate) const BUSY: Status = (486, "Busy Here");
 pub(crate) const TERMINATED: Status = (487, "Request Terminated");
 pub(crate) const UNACCEPTABLE: Status = (488, "Not Acceptable Here");
+pub(crate) const LOOP: Status = (482, "Loop Detected");
+pub(crate) const PENDING: Status = (491, "Request Pending");
+pub(crate) const NOT_NOW: Status = (500, "Server Internal Error");
 pub(crate) const DECLINE: Status = (603, "Decline");
 
 pub(crate) fn reply(
@@ -268,12 +271,36 @@ pub(crate) fn reply(
     text.into()
 }
 
+/// Accept the session timer of an update when the peer refreshes it. This
+/// side never does, so a timer that asks for that is left out: the session
+/// then has no expiry here (RFC 4028 section 9).
+pub(crate) fn session_timer(request: &str) -> String {
+    let Some(value) = one(request, "Session-Expires") else {
+        return String::new();
+    };
+    let refresher = value.split(';').skip(1).find_map(|part| {
+        let (key, value) = part.split_once('=')?;
+        key.trim()
+            .eq_ignore_ascii_case("refresher")
+            .then(|| value.trim())
+    });
+    match refresher {
+        None => format!("Require: timer\r\nSession-Expires: {value};refresher=uac\r\n"),
+        Some(v) if v.eq_ignore_ascii_case("uac") => {
+            format!("Require: timer\r\nSession-Expires: {value}\r\n")
+        }
+        Some(_) => String::new(),
+    }
+}
+
 /// Local termination after answering. The worker supplies the current
 /// transport parameters and a fresh branch/CSeq at dispatch time.
 pub struct Bye {
     pub(crate) invite: Arc<str>,
     pub(crate) tag: String,
     pub(crate) local: Ipv6Addr,
+    /// Contact of the peer's last accepted update (RFC 3261 section 12.2.2).
+    pub(crate) contact: Option<Arc<str>>,
 }
 
 impl Bye {
@@ -286,23 +313,39 @@ impl Bye {
         cseq: u32,
         security_verify: &str,
     ) -> Result<String, Error> {
+        self.request("BYE", port, branch, cseq, security_verify)
+    }
+
+    /// One in-dialog request without a body, sent like the local BYE.
+    fn request(
+        &self,
+        method: &str,
+        port: u16,
+        branch: u64,
+        cseq: u32,
+        security_verify: &str,
+    ) -> Result<String, Error> {
         if port == 0 || branch >= 1 << 48 || cseq >= 1 << 31 || !valid_field(security_verify) {
             return Err(Error::InvalidArgs);
         }
         let r = Request::parse(&self.invite)?;
-        let target = [one(&self.invite, "Contact"), Some(r.from)]
-            .into_iter()
-            .flatten()
-            .find_map(|value| {
-                let (_, tail) = unquoted_split(value, '<')?;
-                let (uri, _) = tail.split_once('>')?;
-                (!uri.is_empty() && !uri.contains(char::is_whitespace) && !uri.contains('<'))
-                    .then_some(uri)
-            })
-            .ok_or(Error::Protocol)?;
+        let target = [
+            self.contact.as_deref(),
+            one(&self.invite, "Contact"),
+            Some(r.from),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|value| {
+            let (_, tail) = unquoted_split(value, '<')?;
+            let (uri, _) = tail.split_once('>')?;
+            (!uri.is_empty() && !uri.contains(char::is_whitespace) && !uri.contains('<'))
+                .then_some(uri)
+        })
+        .ok_or(Error::Protocol)?;
         let mut text = format!(
-            "BYE {target} SIP/2.0\r\nVia: SIP/2.0/UDP [{}]:{port};branch=z9hG4bK{branch:x};rport\r\nMax-Forwards: 70\r\n",
-            self.local,
+            "{method} {target} SIP/2.0\r\nVia: SIP/2.0/UDP {}:{port};branch=z9hG4bK{branch:x};rport\r\nMax-Forwards: 70\r\n",
+            a22x_ims_core::address::host(self.local),
         );
         for value in fields(&self.invite, "Record-Route") {
             let mut quoted = false;
@@ -328,11 +371,41 @@ impl Bye {
         let local = r.to.split_once(";tag=").map_or(r.to, |(prefix, _)| prefix);
         write!(
             text,
-            "From: {local};tag={}\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: {cseq} BYE\r\n\
+            "From: {local};tag={}\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: {cseq} {method}\r\n\
              Security-Verify: {security_verify}\r\nProxy-Require: sec-agree\r\nRequire: sec-agree\r\n\
              Content-Length: 0\r\n\r\n",
             self.tag, r.from, r.cid,
         ).unwrap();
         Ok(text)
     }
+}
+
+/// RFC 5057 probe of an answered call: one in-dialog OPTIONS, routed like
+/// the local BYE, without a body or session timer lines. The worker supplies
+/// the transport parameters and a fresh branch; the call owns the CSeq.
+pub struct Probe {
+    pub(crate) dialog: Bye,
+    pub(crate) cseq: u32,
+}
+
+impl Probe {
+    pub fn cseq(&self) -> u32 {
+        self.cseq
+    }
+
+    pub fn render(&self, port: u16, branch: u64, security_verify: &str) -> Result<String, Error> {
+        self.dialog
+            .request("OPTIONS", port, branch, self.cseq, security_verify)
+    }
+}
+
+/// Status, CSeq number and method of a final or provisional response.
+pub(crate) fn response(text: &str) -> Option<(u16, u32, &str)> {
+    let line = text.split("\r\n").next()?;
+    let mut parts = line.strip_prefix("SIP/2.0 ")?.split(' ');
+    let code = parts.next().filter(|c| c.len() == 3)?.parse().ok()?;
+    let mut cseq = one(text, "CSeq")?.split_ascii_whitespace();
+    let seq = cseq.next()?.parse().ok()?;
+    let method = cseq.next()?;
+    cseq.next().is_none().then_some((code, seq, method))
 }

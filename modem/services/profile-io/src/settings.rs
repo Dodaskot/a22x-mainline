@@ -123,6 +123,11 @@ impl Read {
         Self::with_policy(op, now, ctx, ReadSettings::start_pinned)
     }
 
+    /// The same connections, asked for the attach profile of the card.
+    pub fn new_attach(op: Operation, now: u64, ctx: DevicePolicy<'_>) -> Result<Self> {
+        Self::with_policy(op, now, ctx, ReadSettings::start_attach)
+    }
+
     /// The factory selects a policy implementation before any I/O. Pass a
     /// compatible ReadSettings constructor for the binding's slot.
     pub fn with_policy<'a>(

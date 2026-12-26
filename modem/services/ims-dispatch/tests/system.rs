@@ -1,6 +1,6 @@
 mod support;
 use a22x_ims_dispatch::*;
-use client::{Action, EventKind, Kind, Slot, Voice, SECOND};
+use client::{Action, Event, EventKind, Kind, MediaFlow, Slot, Voice, SECOND};
 use support::*;
 
 const A: Binding = Binding {
@@ -161,6 +161,84 @@ fn no_repeat_after_unknown_late_or_expired_handoff() {
             Err(Error::WrongState)
         ));
         assert_eq!(t.d.uncertain(), None);
+    }
+}
+#[test]
+fn a_late_refusal_is_known_and_leaves_no_doubt() {
+    // The owner never wrote the REGISTER and says so only after the
+    // deadline: the phone slept, or the owner's loop was held.
+    for late in [5 * SECOND, 45 * SECOND] {
+        let mut t = Test::new(A);
+        t.ready();
+        let key = t.begin();
+        t.now = late;
+        assert!(matches!(
+            t.take(Input::Delivery {
+                key,
+                outcome: Outcome::Rejected
+            })
+            .as_slice(),
+            [
+                Output::Declined(Failure {
+                    error: Error::Timeout,
+                    uncertain: false,
+                    ..
+                }),
+                Output::Observe {
+                    value: Feedback::Complete {
+                        result: client::ResultOf::Refused,
+                        ..
+                    },
+                    ..
+                }
+            ]
+        ));
+        assert_eq!(t.d.uncertain(), None);
+        assert!(t.take(Input::Tick).is_empty());
+    }
+}
+#[test]
+fn a_renewal_which_never_left_the_phone_is_no_refusal_of_the_network() {
+    let mut t = Test::new(B);
+    t.online();
+    for (serial, late) in [(3, false), (4, true), (5, false)] {
+        let ticket = t.ticket(serial, Kind::Refresh);
+        let v = t.action(Action::Exchange {
+            ticket,
+            deadline_ns: t.now + 32 * SECOND,
+            requested: 7200,
+            session: session(),
+        });
+        let [Output::Prepare { key, .. }] = v.as_slice() else {
+            panic!("no renewal")
+        };
+        let key = *key;
+        if late {
+            t.now += 31 * SECOND;
+        }
+        assert!(matches!(
+            t.take(Input::Delivery {
+                key,
+                outcome: Outcome::Rejected
+            })
+            .as_slice(),
+            [
+                Output::Declined(Failure {
+                    source: Source::Registration,
+                    uncertain: false,
+                    ..
+                }),
+                Output::Observe {
+                    value: Feedback::Complete {
+                        ticket: done,
+                        result: client::ResultOf::Later,
+                    },
+                    ..
+                }
+            ] if *done == ticket
+        ));
+        assert!(t.d.online() && t.d.uncertain().is_none());
+        t.now += SECOND;
     }
 }
 #[test]
@@ -395,6 +473,7 @@ fn outgoing_to_group_requires_permit_and_matching_receipts() {
             })
             .into();
         let (mut permit, mut invite, mut active, mut group) = (false, false, false, false);
+        let mut sound = vec![];
         for _ in 0..96 {
             if group {
                 break;
@@ -472,11 +551,19 @@ fn outgoing_to_group_requires_permit_and_matching_receipts() {
                     assert_eq!((b, version), (binding, expected));
                     version_seen = true;
                 }
+                Output::Publish(Event {
+                    kind: EventKind::Media(flow),
+                    ..
+                }) => sound.push(flow),
                 Output::Declined(f) => panic!("failed {f:?}"),
                 _ => panic!("unexpected voice output"),
             }
         }
         assert!(invite && permit && active && group);
+        assert!(matches!(
+            sound[..],
+            [MediaFlow::Changing, MediaFlow::Running(Some(8000 | 16000))]
+        ));
         assert_eq!(t.port.acquired, 0);
         let v = t.worker(EventKind::Voice {
             dialog: 1,
@@ -595,6 +682,439 @@ fn mt_packet(method: &str) -> String {
         "Content-Type: application/sdp\r\n"
     };
     format!("{method} sip:test@ims.invalid SIP/2.0\r\nVia: SIP/2.0/UDP peer.invalid;branch=z9hG4bK1\r\nFrom: <sip:456@example.invalid>;tag=peer\r\nTo: <sip:test@ims.invalid>\r\nContact: <sip:contact@example.invalid>\r\nCall-ID: mt@ims.invalid\r\nCSeq: 1 {method}\r\n{content}Content-Length: {}\r\n\r\n{sdp}",sdp.len())
+}
+
+#[test]
+fn both_ims_ports_answer_the_offer_during_reliable_ringing() {
+    use std::collections::VecDeque;
+    for owner in [A, B] {
+        for supported in [false, true] {
+            let mut t = Test::new(owner);
+            t.online();
+            let mut first = mt_packet("INVITE");
+            if supported {
+                first = first.replace("Content-Type:", "Supported: 100rel\r\nContent-Type:");
+            }
+            assert!(matches!(
+                t.take(Input::Packet {
+                    epoch: 1,
+                    text: &first
+                })
+                .as_slice(),
+                [Output::Observe {
+                    value: Feedback::Incoming { epoch: 1 },
+                    ..
+                }]
+            ));
+            let mut queue: VecDeque<_> = t
+                .worker(EventKind::Voice {
+                    dialog: 1,
+                    action: Voice::Incoming { multi: false },
+                })
+                .into();
+            let mut ringing = false;
+            for _ in 0..48 {
+                match queue.pop_front() {
+                    None => {
+                        t.now = t.d.deadline_ns().expect("pending incoming receipt");
+                        queue.extend(t.take(Input::Tick));
+                    }
+                    Some(Output::Cp(i)) => queue.extend(t.accept(i)),
+                    Some(Output::ControlReceipt { .. }) => (),
+                    Some(Output::Send {
+                        key,
+                        source: Source::Voice(1),
+                        transmission: Transmission::Packet { text, epoch: 1, .. },
+                        ..
+                    }) => {
+                        match adapters::sip::status(&text) {
+                            100 => assert!(!text.contains("m=audio")),
+                            180 => {
+                                assert_eq!(text.contains("\r\nm=audio "), supported);
+                                assert_eq!(text.contains("\r\nRequire: 100rel\r\n"), supported);
+                                assert!(!text.contains("a=des:qos"));
+                                ringing = true;
+                                break;
+                            }
+                            _ => panic!("unexpected SIP response"),
+                        }
+                        queue.extend(t.take(Input::Delivery {
+                            key,
+                            outcome: Outcome::Confirmed,
+                        }));
+                    }
+                    _ => panic!("unexpected activity before ringing"),
+                }
+            }
+            assert!(ringing);
+        }
+    }
+}
+
+/// RFC 7090. The mark arrives before the call it belongs to.
+#[test]
+fn a_callback_of_the_emergency_services_is_named_before_it_rings() {
+    for owner in [A, B] {
+        for (priority, marked) in [
+            ("Priority: psap-callback\r\n", true),
+            ("priority: PSAP-Callback \r\n", true),
+            ("Priority: emergency\r\n", false),
+            ("", false),
+        ] {
+            let mut t = Test::new(owner);
+            t.online();
+            let text = mt_packet("INVITE").replace("CSeq:", &format!("{priority}CSeq:"));
+            let out = t.take(Input::Packet {
+                epoch: 1,
+                text: &text,
+            });
+            let named = matches!(
+                &out[0],
+                Output::Publish(Event { kind: EventKind::EmergencyCallback, binding, .. })
+                    if *binding == owner
+            );
+            assert_eq!((named, out.len()), (marked, 1 + usize::from(marked)));
+            assert!(matches!(
+                out.last(),
+                Some(Output::Observe {
+                    value: Feedback::Incoming { epoch: 1 },
+                    ..
+                })
+            ));
+        }
+    }
+}
+
+/// The peer's "add call" of 22.12.2026: an INVITE over TCP in a running
+/// conversation. It got no response at all, and the network ended the call.
+#[test]
+fn each_invite_inside_an_answered_call_gets_its_final_response() {
+    use std::collections::VecDeque;
+    for owner in [A, B] {
+        let mut t = Test::new(owner);
+        t.online();
+        t.take(Input::Packet {
+            epoch: 1,
+            text: &mt_packet("INVITE"),
+        });
+        let mut queue: VecDeque<_> = t
+            .worker(EventKind::Voice {
+                dialog: 1,
+                action: Voice::Incoming { multi: false },
+            })
+            .into();
+        let (mut tag, mut active, mut sent) = (String::new(), false, vec![]);
+        // CP steps settle within this limit; the 200 repeats after 500 ms.
+        let run = |t: &mut Test, mut queue: VecDeque<Output>, limit: u64| {
+            let (mut commands, mut sent, mut holds) = (0, vec![], vec![]);
+            let mut active = false;
+            loop {
+                let Some(output) = queue.pop_front() else {
+                    let Some(at) = t.d.deadline_ns().filter(|at| *at <= t.now + limit) else {
+                        break;
+                    };
+                    t.now = at;
+                    queue.extend(t.take(Input::Tick));
+                    continue;
+                };
+                match output {
+                    Output::Cp(i) => {
+                        commands += 1;
+                        queue.extend(t.accept(i));
+                    }
+                    Output::Send {
+                        key,
+                        transmission: Transmission::Packet { text, .. },
+                        ..
+                    } => {
+                        sent.push(text.to_string());
+                        queue.extend(t.take(Input::Delivery {
+                            key,
+                            outcome: Outcome::Confirmed,
+                        }));
+                    }
+                    Output::Observe {
+                        value: Feedback::Voice { report, .. },
+                        ..
+                    } => {
+                        assert!(!matches!(report, VoiceReport::Ended(_)));
+                        active |= matches!(report, VoiceReport::Active);
+                    }
+                    Output::Publish(Event {
+                        kind: EventKind::PeerHold(on),
+                        serial: None,
+                        binding,
+                    }) => {
+                        assert_eq!(binding, owner);
+                        holds.push(on);
+                    }
+                    Output::Publish(Event {
+                        kind: EventKind::CallerRefused(number),
+                        ..
+                    }) => sent.push(format!("missed {}", number.unwrap_or_default())),
+                    Output::ControlReceipt { report, .. } => assert!(report.all_ok()),
+                    Output::Declined(_) => panic!("declined"),
+                    _ => {}
+                }
+            }
+            (commands, sent, active, holds)
+        };
+        for step in 0..2 {
+            let out;
+            (_, out, active, _) = run(
+                &mut t,
+                std::mem::take(&mut queue),
+                [5 * SECOND, SECOND * 2 / 5][step],
+            );
+            sent.extend(out);
+            if step == 0 {
+                queue = t
+                    .worker(EventKind::Voice {
+                        dialog: 1,
+                        action: Voice::Control(adapters::worker::wire::Control::Answer),
+                    })
+                    .into();
+            }
+        }
+        assert!(active, "{sent:?}");
+        for text in &sent {
+            if let Some((_, tail)) = adapters::sip::header(text, "To").split_once(";tag=") {
+                tag = tail.into();
+            }
+        }
+        let inside = |method: &str, seq: u32, mode: &str| {
+            mt_packet("INVITE")
+                .replace("INVITE", method)
+                .replace("CSeq: 1", &format!("CSeq: {seq}"))
+                .replace("z9hG4bK1", &format!("z9hG4bK{seq}"))
+                .replace("SIP/2.0/UDP", "SIP/2.0/TCP")
+                .replace(
+                    "<sip:test@ims.invalid>\r\n",
+                    &format!("<sip:test@ims.invalid>;tag={tag}\r\n"),
+                )
+                .replace("a=sendrecv", mode)
+        };
+        for (seq, mode, code, answer, told) in [
+            (2, "a=sendonly", 200, "a=recvonly", Some(true)),
+            (3, "a=sendrecv", 200, "a=sendrecv", Some(false)),
+            (4, "a=inactive", 200, "a=inactive", Some(true)),
+            (5, "a=sendonly", 200, "a=recvonly", None),
+            (6, "a=sendrecv", 200, "a=sendrecv", Some(false)),
+            // Same length, but no codec that this side has.
+            (7, "a=sendrecv", 488, "", None),
+        ] {
+            let mut text = inside("INVITE", seq, mode);
+            if code == 488 {
+                text = text.replace("AMR/8000", "EVS/8000");
+            }
+            let queue = t.take(Input::Packet {
+                epoch: 1,
+                text: &text,
+            });
+            let (commands, replies, _, holds) = run(&mut t, queue.into(), 0);
+            let codes: Vec<_> = replies.iter().map(|r| adapters::sip::status(r)).collect();
+            assert_eq!((commands, codes), (0, vec![100, code]));
+            assert_eq!(holds, Vec::from_iter(told));
+            assert!(replies[1].contains(answer) && replies[1].contains("Via: SIP/2.0/TCP "));
+            // Another caller meanwhile: one refusal and one missed call.
+            let other = mt_packet("INVITE")
+                .replace("mt@ims.invalid", &format!("other{seq}@ims.invalid"))
+                .replace("sip:456@", "sip:789@");
+            for expected in [vec!["SIP/2.0 486", "missed 789"], vec!["SIP/2.0 486"]] {
+                let queue = t.take(Input::Packet {
+                    epoch: 1,
+                    text: &other,
+                });
+                let (commands, seen, _, _) = run(&mut t, queue.into(), 0);
+                let seen: Vec<_> = seen.iter().map(|s| &s[..s.len().min(11)]).collect();
+                assert_eq!((commands, seen), (0, expected));
+            }
+            let ack = inside("ACK", seq, mode);
+            let queue = t.take(Input::Packet {
+                epoch: 1,
+                text: &ack,
+            });
+            assert_eq!(run(&mut t, queue.into(), 0).1, Vec::<String>::new());
+        }
+    }
+}
+
+/// Only the rate the modem confirmed is told, once per change. An offer alone
+/// tells nothing.
+#[test]
+fn the_codec_in_use_follows_the_channel_of_the_modem() {
+    use std::collections::VecDeque;
+    let wide = |text: String| {
+        let text = text.replace("AMR/8000", "AMR-WB/16000");
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let head = head.split("Content-Length").next().unwrap();
+        format!("{head}Content-Length: {}\r\n\r\n{body}", body.len())
+    };
+    for (owner, orderly) in [(A, false), (B, false), (A, true), (B, true)] {
+        let mut t = Test::new(owner);
+        t.online();
+        t.take(Input::Packet {
+            epoch: 1,
+            text: &wide(mt_packet("INVITE")),
+        });
+        // In order: "active" and each flow, then the packets sent.
+        let run = |t: &mut Test, out: Vec<Output>, limit: u64| {
+            let (mut queue, mut told, mut sent) = (VecDeque::from(out), vec![], vec![]);
+            loop {
+                let Some(output) = queue.pop_front() else {
+                    let Some(at) = t.d.deadline_ns().filter(|at| *at <= t.now + limit) else {
+                        return (told, sent);
+                    };
+                    t.now = at;
+                    queue.extend(t.take(Input::Tick));
+                    continue;
+                };
+                match output {
+                    Output::Cp(i) => queue.extend(t.accept(i)),
+                    Output::Send {
+                        key,
+                        transmission: Transmission::Packet { text, .. },
+                        ..
+                    } => {
+                        sent.push(text.to_string());
+                        queue.extend(t.take(Input::Delivery {
+                            key,
+                            outcome: Outcome::Confirmed,
+                        }));
+                    }
+                    Output::Observe {
+                        value:
+                            Feedback::Voice {
+                                report: VoiceReport::Active,
+                                ..
+                            },
+                        ..
+                    } => told.push("active".to_owned()),
+                    Output::Publish(Event {
+                        kind: EventKind::Media(flow),
+                        serial: None,
+                        binding,
+                    }) => {
+                        assert_eq!(binding, owner);
+                        told.push(match flow {
+                            MediaFlow::Stopped => "stopped".into(),
+                            MediaFlow::Changing => "changing".into(),
+                            MediaFlow::Running(rate) => format!("{}", rate.unwrap_or_default()),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let out = t.worker(EventKind::Voice {
+            dialog: 1,
+            action: Voice::Incoming { multi: false },
+        });
+        let (told, ringing) = run(&mut t, out, 5 * SECOND);
+        assert!(told.is_empty(), "ringing has no channel: {told:?}");
+        let out = t.worker(EventKind::Voice {
+            dialog: 1,
+            action: Voice::Control(adapters::worker::wire::Control::Answer),
+        });
+        let (told, sent) = run(&mut t, out, SECOND * 2 / 5);
+        assert_eq!(told, ["changing", "16000", "active"]);
+        let tag = sent
+            .iter()
+            .chain(&ringing)
+            .find_map(|p| Some(adapters::sip::header(p, "To").split_once(";tag=")?.1))
+            .unwrap()
+            .to_owned();
+        let inside = |method: &str, seq: u32| {
+            mt_packet(method)
+                .replace("CSeq: 1", &format!("CSeq: {seq}"))
+                .replace("z9hG4bK1", &format!("z9hG4bK{seq}"))
+                .replace(
+                    "<sip:test@ims.invalid>\r\n",
+                    &format!("<sip:test@ims.invalid>;tag={tag}\r\n"),
+                )
+        };
+        // The process can end in order before the modem has confirmed the end
+        // of the channel. The line is closed then: nothing may follow on it.
+        if orderly {
+            let mut out: VecDeque<_> = t
+                .take(Input::Packet {
+                    epoch: 1,
+                    text: &inside("BYE", 2),
+                })
+                .into();
+            let mut plan = None;
+            for _ in 0..24 {
+                match out.pop_front() {
+                    Some(Output::Cp(i)) if i.command == cp::Command::Media => plan = Some(i),
+                    Some(Output::Cp(i)) => out.extend(t.accept(i)),
+                    Some(Output::Send { key, .. }) => out.extend(t.take(Input::Delivery {
+                        key,
+                        outcome: Outcome::Confirmed,
+                    })),
+                    Some(_) => {}
+                    None if plan.is_some() => break,
+                    None => {
+                        t.now = t.d.deadline_ns().expect("the end of the channel");
+                        out.extend(t.take(Input::Tick));
+                    }
+                }
+            }
+            let plan = plan.expect("the channel is being closed");
+            let out = t.worker(EventKind::Exited {
+                code: Some(0),
+                signal: None,
+                planned: true,
+            });
+            assert!(out.iter().any(|o| matches!(
+                o,
+                Output::Publish(Event {
+                    kind: EventKind::Exited { .. },
+                    ..
+                })
+            )));
+            let mut late: VecDeque<_> = t.accept(plan).into();
+            for _ in 0..24 {
+                match late.pop_front() {
+                    Some(Output::Cp(i)) => late.extend(t.accept(i)),
+                    Some(Output::Publish(_)) => panic!("published on a closed line"),
+                    Some(_) => {}
+                    None if t.d.drained() => break,
+                    None => {
+                        t.now = t.d.deadline_ns().expect("the last receipts");
+                        late.extend(t.take(Input::Tick));
+                    }
+                }
+            }
+            assert!(t.d.drained(), "the modem still gets the whole end");
+            continue;
+        }
+        // The same description again, then a narrow codec, then the end.
+        for (text, expected) in [
+            (wide(inside("INVITE", 2)), vec![]),
+            (inside("INVITE", 3), vec!["changing", "8000"]),
+            (inside("BYE", 4), vec!["changing", "stopped"]),
+        ] {
+            let ack = text.contains("INVITE sip").then(|| {
+                inside(
+                    "ACK",
+                    text.split("CSeq: ").nth(1).unwrap()[..1].parse().unwrap(),
+                )
+            });
+            let out = t.take(Input::Packet {
+                epoch: 1,
+                text: &text,
+            });
+            let (mut told, _) = run(&mut t, out, 0);
+            if let Some(ack) = ack {
+                let out = t.take(Input::Packet {
+                    epoch: 1,
+                    text: &ack,
+                });
+                told.extend(run(&mut t, out, 0).0);
+            }
+            assert_eq!(told, expected, "{text}");
+        }
+    }
 }
 
 #[test]
@@ -1093,6 +1613,431 @@ fn stopping_during_removed_binding_drain_only_clears_registration() {
             }
             assert_eq!(commands, expected, "{owner:?} {reason:?}");
             assert!(t.take(Input::Tick).is_empty());
+        }
+    }
+}
+
+fn initial_exchange(t: &Test, deadline_ns: u64) -> Action {
+    Action::Exchange {
+        ticket: t.ticket(1, Kind::Initial),
+        session: session(),
+        requested: 7200,
+        deadline_ns,
+    }
+}
+
+fn issued_start(owner: Binding) -> (Test, cp::Intent) {
+    let mut t = Test::new(owner);
+    t.ready();
+    assert!(t.action(Action::ApplicationStart).is_empty());
+    assert!(t.action(Action::ClearRegistered).is_empty());
+    let mut v = t.take(Input::Tick);
+    let Some(Output::Cp(intent)) = v.pop() else {
+        panic!("missing ApplicationStart")
+    };
+    assert!(v.is_empty());
+    assert_eq!(intent.command, cp::Command::Registration);
+    assert_eq!(intent.token.step, 0);
+    (t, intent)
+}
+
+#[test]
+fn initial_preserves_every_issued_clear_step_and_opens_once() {
+    for owner in [A, B] {
+        for split in 0..5 {
+            let (mut t, opening) = issued_start(owner);
+            assert!(matches!(
+                t.accept(opening).as_slice(),
+                [Output::ControlReceipt { .. }]
+            ));
+            assert_eq!(t.d.epoch(), None);
+            let mut v = t.take(Input::Tick);
+            for expected in 0..5 {
+                let Some(Output::Cp(intent)) = v.pop() else {
+                    panic!("missing ClearRegistered step")
+                };
+                assert!(v.is_empty());
+                assert_eq!(intent.token.step, expected);
+                if expected == split {
+                    assert!(t.action(initial_exchange(&t, 60 * SECOND)).is_empty());
+                }
+                assert_eq!(t.d.epoch(), None);
+                assert!(t.d.active() && !t.d.online());
+                v = t.accept(intent);
+            }
+            assert!(
+                matches!(v.as_slice(), [Output::ControlReceipt { .. }, Output::Prepare { ticket, .. }] if *ticket == t.ticket(1, Kind::Initial))
+            );
+            assert_eq!(t.d.epoch(), Some(1));
+            assert!(t.d.active() && !t.d.online());
+            assert!(t.take(Input::Tick).is_empty());
+        }
+    }
+}
+
+#[test]
+fn no_delay_for_unissued_lifecycle_or_gap_between_plans() {
+    for owner in [A, B] {
+        for issued in [false, true] {
+            let mut t = Test::new(owner);
+            t.ready();
+            assert!(t.action(Action::ApplicationStart).is_empty());
+            assert!(t.action(Action::ClearRegistered).is_empty());
+            if issued {
+                assert!(matches!(t.cp().as_slice(), [Output::ControlReceipt { .. }]));
+            }
+            assert!(t.action(initial_exchange(&t, 60 * SECOND)).is_empty());
+            assert_eq!(t.d.epoch(), Some(1));
+            if !issued {
+                assert!(matches!(t.cp().as_slice(), [Output::ControlReceipt { .. }]));
+            }
+            assert!(
+                matches!(t.cp().as_slice(), [Output::ControlReceipt { .. }, Output::Prepare { ticket, .. }] if *ticket == t.ticket(1, Kind::Initial))
+            );
+        }
+    }
+}
+
+#[test]
+fn initial_may_not_clear_a_missing_or_unknown_start_verdict() {
+    for owner in [A, B] {
+        for written in [false, true] {
+            let (mut t, opening) = issued_start(owner);
+            assert!(t.action(initial_exchange(&t, 60 * SECOND)).is_empty());
+            assert_eq!(t.d.epoch(), None);
+            let token = opening.token;
+            let v = if written {
+                assert!(t
+                    .take(Input::Cp(cp::Event::Sent {
+                        token,
+                        before_seq: 10
+                    }))
+                    .is_empty());
+                t.now = t.d.deadline_ns().unwrap();
+                t.take(Input::Tick)
+            } else {
+                t.take(Input::Cp(cp::Event::SendUnknown(token)))
+            };
+            assert!(matches!(
+                v.as_slice(),
+                [Output::Declined(Failure {
+                    source: Source::Control,
+                    uncertain: true,
+                    ..
+                })]
+            ));
+            assert_eq!(t.d.uncertain(), Some((owner, token.serial)));
+            assert!(t.d.stopped());
+            assert_eq!(t.d.epoch(), None);
+            assert_eq!(t.d.deadline_ns(), None);
+            assert!(t
+                .d
+                .step(
+                    owner,
+                    t.now,
+                    5000,
+                    Input::Cp(cp::Event::Record {
+                        token,
+                        line: &record(&opening, 11, true),
+                    }),
+                    &mut t.port
+                )
+                .is_err());
+            assert_eq!(t.d.uncertain(), Some((owner, token.serial)));
+        }
+    }
+}
+
+#[test]
+fn initial_retains_its_original_deadline_and_exact_cleanup_key() {
+    for owner in [A, B] {
+        for cancel in [false, true] {
+            let (mut t, opening) = issued_start(owner);
+            let ticket = t.ticket(1, Kind::Initial);
+            assert!(t.action(initial_exchange(&t, 11)).is_empty());
+            assert_eq!(t.d.epoch(), None);
+            assert_eq!(t.d.deadline_ns(), Some(11));
+            for epoch in [0, 2] {
+                let bad = Action::Close {
+                    epoch,
+                    stopped: true,
+                };
+                assert!(matches!(
+                    t.d.step(
+                        owner,
+                        0,
+                        5000,
+                        event(owner, EventKind::Registration(bad)),
+                        &mut t.port
+                    ),
+                    Err(Error::Stale)
+                ));
+            }
+            let duplicate = initial_exchange(&t, 60 * SECOND);
+            assert!(matches!(
+                t.d.step(
+                    owner,
+                    0,
+                    5000,
+                    event(owner, EventKind::Registration(duplicate)),
+                    &mut t.port
+                ),
+                Err(Error::Stale)
+            ));
+            if cancel {
+                assert!(
+                    matches!(t.action(Action::CancelExchange { ticket }).as_slice(), [Output::Cancel { ticket: x, .. }] if *x == ticket)
+                );
+            } else {
+                t.now = 11;
+                let v = t.take(Input::Tick);
+                assert!(matches!(
+                    v.as_slice(),
+                    [Output::Declined(Failure {
+                        source: Source::Registration,
+                        error: Error::Timeout,
+                        uncertain: false,
+                        ..
+                    })]
+                ));
+            }
+            assert_eq!(t.d.epoch(), Some(1));
+            assert!(!t.d.online());
+            assert!(t
+                .action(Action::Unregistered {
+                    epoch: 1,
+                    reason: client::Reason::Stopped
+                })
+                .is_empty());
+            assert!(t
+                .action(Action::Close {
+                    epoch: 1,
+                    stopped: true
+                })
+                .is_empty());
+            assert_eq!(t.d.epoch(), None);
+            t.d.interrupt(owner).unwrap();
+            assert_eq!(t.d.uncertain(), Some((owner, opening.token.serial)));
+        }
+    }
+}
+
+#[test]
+fn recovery_initial_cannot_invalidate_issued_clear_or_reuse_a_closing_plan() {
+    for owner in [A, B] {
+        for closing in [false, true] {
+            let mut t = Test::new(owner);
+            t.ready();
+            let key = t.exchange();
+            let failed = t.take(Input::Delivery {
+                key,
+                outcome: Outcome::Rejected,
+            });
+            assert!(failed.iter().any(|o| matches!(
+                o,
+                Output::Observe {
+                    value: Feedback::Complete {
+                        result: client::ResultOf::Refused,
+                        ..
+                    },
+                    ..
+                }
+            )));
+            t.worker(EventKind::ResetUssi {
+                epoch: 1,
+                withdraw: false,
+            });
+            t.action(Action::Unregistered {
+                epoch: 1,
+                reason: client::Reason::Stopped,
+            });
+            t.action(Action::Close {
+                epoch: 1,
+                stopped: false,
+            });
+            assert_eq!(t.d.epoch(), None);
+            if !closing {
+                assert!(matches!(t.cp().as_slice(), [Output::ControlReceipt { .. }]));
+                t.now += 30 * SECOND;
+                assert!(t.action(Action::ClearRegistered).is_empty());
+            }
+            let mut v = t.take(Input::Tick);
+            let Some(Output::Cp(intent)) = v.pop() else {
+                panic!("no lifecycle action")
+            };
+            assert!(v.is_empty());
+            assert_eq!(
+                intent.command,
+                if closing {
+                    cp::Command::Registration
+                } else {
+                    cp::Command::Network
+                }
+            );
+            let ticket = t.ticket(2, Kind::Initial);
+            assert!(t
+                .action(Action::Exchange {
+                    ticket,
+                    session: session(),
+                    requested: 7200,
+                    deadline_ns: t.now + 60 * SECOND
+                })
+                .is_empty());
+            if closing {
+                // A teardown is not the opening sequence of the next epoch.
+                assert_eq!(t.d.epoch(), Some(ticket.serial));
+                t.d.interrupt(owner).unwrap();
+                assert_eq!(t.d.uncertain(), Some((owner, intent.token.serial)));
+                continue;
+            }
+            assert_eq!(t.d.epoch(), None);
+            let mut v = t.accept(intent);
+            for _ in 1..5 {
+                let Some(Output::Cp(next)) = v.pop() else {
+                    panic!("missing clear step")
+                };
+                assert!(v.is_empty());
+                assert_eq!(t.d.epoch(), None);
+                v = t.accept(next);
+            }
+            assert!(
+                matches!(v.as_slice(), [Output::ControlReceipt { .. }, Output::Prepare { ticket: next, .. }] if *next == ticket)
+            );
+            assert_eq!(t.d.epoch(), Some(ticket.serial));
+            assert!(!t.d.online());
+        }
+    }
+}
+
+#[test]
+fn two_silent_routes_need_a_timely_terminal_result_for_definite_refusal() {
+    for slot in Slot::ALL {
+        let owner = Binding {
+            slot,
+            generation: 1,
+        };
+        for timely in [true, false] {
+            let mut t = Test::new(owner);
+            t.ready();
+            let second = "2001:db8::3".parse().unwrap();
+            let ticket = t.ticket(1, Kind::Initial);
+            let session =
+                client::Session::new(LOCAL.parse().unwrap(), PEER.parse().unwrap(), Some(second))
+                    .unwrap();
+            let v = t.action(Action::Exchange {
+                ticket,
+                session,
+                requested: 7200,
+                deadline_ns: 64 * SECOND,
+            });
+            let [Output::Prepare { key, .. }] = v.as_slice() else {
+                panic!("no preparation")
+            };
+            let mut next = t.take(Input::Begin {
+                key: *key,
+                paths: &[1, 2],
+                metadata: &metadata(1, 7200),
+            });
+            for path in [1, 2] {
+                for attempt in 1..=3 {
+                    let [Output::Send {
+                        key,
+                        transmission:
+                            Transmission::Registration {
+                                path: p,
+                                attempt: a,
+                                ..
+                            },
+                        ..
+                    }] = next.as_slice()
+                    else {
+                        panic!("no pending offer")
+                    };
+                    assert_eq!((*p, *a), (path, attempt));
+                    assert!(t
+                        .take(Input::Delivery {
+                            key: *key,
+                            outcome: Outcome::Confirmed
+                        })
+                        .is_empty());
+                    t.now = t.d.deadline_ns().unwrap();
+                    if path == 2 && attempt == 3 && timely {
+                        t.now -= SECOND / 4;
+                        let refusal = register("SIP/2.0 408 Request Timeout", 1, "");
+                        let Input::Response { mut response, .. } = response(ticket, path, &refusal)
+                        else {
+                            unreachable!()
+                        };
+                        response.peer = second;
+                        next = t.take(Input::Response { ticket, response });
+                    } else {
+                        next = t.take(Input::Tick);
+                    }
+                }
+            }
+            assert_eq!(t.now, 24 * SECOND - if timely { SECOND / 4 } else { 0 });
+            if timely {
+                assert!(
+                    matches!(next.as_slice(), [Output::Observe { value: Feedback::Complete { ticket: actual, result: client::ResultOf::Refused }, .. }] if *actual == ticket)
+                );
+                assert_eq!(t.d.uncertain(), None);
+            } else {
+                assert!(next.iter().any(|o| matches!(
+                    o,
+                    Output::Declined(Failure {
+                        source: Source::Registration,
+                        uncertain: true,
+                        ..
+                    })
+                )));
+                assert!(t.d.stopped() && t.d.uncertain().is_some());
+            }
+            assert_eq!(t.d.deadline_ns(), None);
+        }
+    }
+}
+
+#[test]
+fn unplanned_exit_cannot_turn_an_unconfirmed_start_into_a_clean_restart() {
+    for slot in Slot::ALL {
+        let owner = Binding {
+            slot,
+            generation: 1,
+        };
+        for waiting in [false, true] {
+            let mut t = Test::new(owner);
+            t.ready();
+            assert!(t.action(Action::ApplicationStart).is_empty());
+            let mut v = t.take(Input::Tick);
+            let Some(Output::Cp(intent)) = v.pop() else {
+                panic!("no opening")
+            };
+            let token = intent.token;
+            if waiting {
+                assert!(t
+                    .take(Input::Cp(cp::Event::Sent {
+                        token,
+                        before_seq: 71
+                    }))
+                    .is_empty());
+            } else {
+                assert!(matches!(
+                    t.accept(intent).as_slice(),
+                    [Output::ControlReceipt { .. }]
+                ));
+            }
+            let _ = t.worker(client::EventKind::Exited {
+                code: Some(1),
+                signal: None,
+                planned: false,
+            });
+            assert!(t.d.stopped());
+            assert_eq!(t.d.uncertain(), waiting.then_some((owner, token.serial)));
+            assert_eq!(t.d.deadline_ns(), None);
+            assert!(t
+                .d
+                .step(owner, t.now, 5000, Input::Tick, &mut t.port)
+                .is_err());
         }
     }
 }

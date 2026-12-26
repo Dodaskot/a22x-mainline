@@ -14,6 +14,8 @@ pub(super) struct Policy {
     service: u32,
     client: u32,
     clients: RefCell<BTreeSet<String>>,
+    // Invalidation only. No message content, authorization or child adoption.
+    display_children: RefCell<Children>,
     prepared: Option<service::Admission>,
     trial: Option<(service::Selection, Duration)>,
 }
@@ -25,6 +27,7 @@ impl Policy {
             service,
             client,
             clients: RefCell::new(BTreeSet::new()),
+            display_children: RefCell::default(),
             prepared: None,
             trial: None,
         }
@@ -196,9 +199,55 @@ fn settled_sms(flags: u32, pending: bool) -> bool {
     flags & SMS_AVAILABLE != 0 && flags & SMS_UNCERTAIN == 0 && !pending
 }
 
+// A display-only update cannot grant a capability or retire a child.
+// Any generation, busy flag, new child or changed right needs a full view.
+fn same_idle_pair(
+    radios: &Radios,
+    lines: &Lines,
+    children: &Children,
+    previous: &Children,
+) -> bool {
+    // Received messages can remain in MM indefinitely. Compare their
+    // complete path -> (slot, generation, pending) map, not just its size.
+    children == previous
+        && children.iter().all(|(path, (_, _, pending))| {
+            !*pending && path.starts_with("/org/freedesktop/ModemManager1/SMS/")
+        })
+        && published_pair(radios, lines)
+        && radios.values().all(|r| {
+            let fields = &r.view.properties;
+            let visible = [
+                (VOICE_AVAILABLE, fields.contains_key(OF_VOICE)),
+                (SMS_AVAILABLE, fields.contains_key(OF_MSG)),
+                (USSD_AVAILABLE, fields.contains_key(OF_USSD)),
+                (RELEASE_AFTER_ANSWER, r.release_after_answer),
+            ]
+            .into_iter()
+            .fold(
+                0,
+                |mask, (bit, shown)| if shown { mask | bit } else { mask },
+            );
+            lines.get(&r.view.modem).is_some_and(|l| l.3 == visible)
+                && fields.get(OF_USSD).is_none_or(
+                    |u| matches!(u.get("State"), Some(model::Field::Text(s)) if s == "idle"),
+                )
+        })
+}
+
 impl Bridge<'_> {
+    pub(super) fn idle_pair(&self) -> Result<bool> {
+        self.peer.verify(self.bus).map_err(|_| Fail::Owner)?;
+        let (lines, children) = snapshot(self.bus, &self.peer)?;
+        Ok(same_idle_pair(
+            &self.radios,
+            &lines,
+            &children,
+            &self.bus.policy.display_children.borrow(),
+        ))
+    }
+
     pub(super) fn grants(&self) -> Result<HashMap<ObjectPath, Grant>> {
-        let (lines, _) = snapshot(self.bus, &self.peer)?;
+        let (lines, children) = snapshot(self.bus, &self.peer)?;
         let mut grants = HashMap::new();
         for (modem, (sim, slot, generation, flags)) in lines {
             let key = binding(slot, generation)?;
@@ -233,6 +282,9 @@ impl Bridge<'_> {
                 },
             );
         }
+        // Called only by the two reads bracketing the full view. If the
+        // read never settles, view_unsettled forces the next full refresh.
+        self.bus.policy.display_children.replace(children);
         Ok(grants)
     }
 
@@ -581,6 +633,81 @@ mod tests {
         assert!(!settled_sms(SMS_AVAILABLE, true));
         assert!(!settled_sms(SMS_AVAILABLE | SMS_UNCERTAIN, false));
         assert!(!settled_sms(VOICE_AVAILABLE, false));
+    }
+
+    #[test]
+    fn only_a_matching_pair_and_unchanged_settled_messages_can_keep_the_display() {
+        let mut current = provider::tests::roster([Some(1), Some(2)]);
+        let mut lines = Lines::new();
+        for r in current.values_mut() {
+            let fields = &mut r.view.properties;
+            fields.insert(OF_VOICE, Default::default());
+            fields.insert(OF_MSG, Default::default());
+            fields.insert(
+                OF_USSD,
+                model::Fields::from([("State", model::Field::Text("idle".into()))]),
+            );
+            lines.insert(
+                r.view.modem.clone(),
+                (
+                    r.view.sim.clone(),
+                    u32::from(r.key.slot.number()),
+                    r.key.generation,
+                    VOICE_AVAILABLE | SMS_AVAILABLE | USSD_AVAILABLE | RELEASE_AFTER_ANSWER,
+                ),
+            );
+        }
+        let empty = Children::new();
+        assert!(same_idle_pair(&current, &lines, &empty, &empty));
+        for r in current.values() {
+            for bit in [
+                VOICE_AVAILABLE,
+                SMS_AVAILABLE,
+                USSD_AVAILABLE,
+                RELEASE_AFTER_ANSWER,
+                USSD_BOUND,
+                SMS_BUSY,
+                SMS_UNCERTAIN,
+            ] {
+                let mut changed = lines.clone();
+                changed.get_mut(&r.view.modem).unwrap().3 ^= bit;
+                assert!(!same_idle_pair(&current, &changed, &empty, &empty));
+            }
+            let mut swapped = lines.clone();
+            swapped.get_mut(&r.view.modem).unwrap().2 += 1;
+            assert!(!same_idle_pair(&current, &swapped, &empty, &empty));
+            let mut missing = lines.clone();
+            missing.remove(&r.view.modem);
+            assert!(!same_idle_pair(&current, &missing, &empty, &empty));
+            for kind in ["Call", "SMS"] {
+                let child = format!("/org/freedesktop/ModemManager1/{kind}/7");
+                let children = Children::from([(
+                    child.into(),
+                    (u32::from(r.key.slot.number()), r.key.generation, false),
+                )]);
+                assert!(!same_idle_pair(&current, &lines, &children, &empty));
+                assert!(!same_idle_pair(&current, &lines, &empty, &children));
+                assert_eq!(
+                    same_idle_pair(&current, &lines, &children, &children),
+                    kind == "SMS"
+                );
+                let mut pending = children.clone();
+                pending.values_mut().next().unwrap().2 = true;
+                assert!(!same_idle_pair(&current, &lines, &pending, &pending));
+                let mut replaced = children.clone();
+                replaced.values_mut().next().unwrap().1 += 1;
+                assert!(!same_idle_pair(&current, &lines, &replaced, &children));
+            }
+        }
+        current
+            .get_mut(&Slot::One)
+            .unwrap()
+            .view
+            .properties
+            .get_mut(OF_USSD)
+            .unwrap()
+            .insert("State", model::Field::Text("active".into()));
+        assert!(!same_idle_pair(&current, &lines, &empty, &empty));
     }
 
     #[test]

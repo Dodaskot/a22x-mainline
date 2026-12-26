@@ -81,7 +81,8 @@ fn legacy(kind: &N) -> Option<String> {
         N::Publish(E::Registered) => "registered".into(),
         N::Publish(E::MultiReady) => "multi ready".into(),
         N::Withdraw(E::Unregistered(reason)) => format!("unregistered {}", reason.as_str()),
-        N::Withdraw(E::Exited { .. }) => return None,
+        // The Python service does not know the codec in use.
+        N::Withdraw(E::Exited { .. }) | N::Publish(E::Media(_)) => return None,
         N::Voice(E::Leg { key, state, detail }) => {
             let verb = format!("{state:?}").to_lowercase();
             let suffix = detail.as_ref().map(|d| format!(" {d}")).unwrap_or_default();
@@ -521,6 +522,8 @@ impl Owner {
             N::Publish(E::Ready) => self.ready = true,
             N::Publish(E::Registered) => self.registered = true,
             N::Publish(E::MultiReady) => self.enabled = true,
+            // Only while the line is open: the service refuses it later.
+            N::Publish(E::Media(_)) => assert!(self.ready),
             N::Withdraw(E::Unregistered(_)) => self.registered = false,
             N::Withdraw(E::Exited { planned: true, .. }) => self.ready = false,
             N::Voice(E::Leg { key, .. }) => {
@@ -927,6 +930,9 @@ fn exercise_incoming(early: bool) {
                     o.until(|o| o.r.state(id) == Phase::Active && (!multi || !o.legs.is_empty()));
                     assert_eq!(o.r.why(id), Reason::Accepted);
                     assert!(!o.r.s.action_pending(id));
+                    if !multi {
+                        o.until(|o| o.r.s.audio_rate(&o.r.b, id).is_some());
+                    }
                 }
             }
             o.submit(R::Hangup(id).into());

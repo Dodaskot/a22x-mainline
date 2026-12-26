@@ -536,3 +536,139 @@ fn multiline_exception_excludes_data_lane_and_ifalias() {
     f.write("interface/ifalias", ALIAS.replacen(' ', "\n", 1));
     assert_eq!(files.snapshot(BOOT, MONO).err(), Some(Error::Protocol));
 }
+
+// A 150 ms modes probe can land inside a directed settings read.
+// The generation, underlying records and both slots are unchanged.
+#[test]
+fn replacing_the_controllers_snapshot_during_settings_read_refuses_store() {
+    let f = Fixture::new();
+    f.write("settings/data-sim", "2\n");
+    f.write("sms/data_lane", LANE.replace("lane=0", "lane=1"));
+    let mut files = open(&f);
+    let initial = read(&mut files);
+    assert_eq!(initial.owner, Some(Slot::Two));
+    let mut later = files
+        .snapshot(BOOT + 150_000_000, MONO + 150_000_000)
+        .unwrap();
+    later.now_ns = initial.now_ns;
+    later.monotonic_ms = initial.monotonic_ms;
+    assert!(later == initial);
+    assert_eq!(
+        files.apply(
+            B,
+            1,
+            BOOT + 250_000_000,
+            MONO + 250_000_000,
+            store(B, 1, Slot::One),
+            &initial
+        ),
+        Err(Error::Stale)
+    );
+    assert!(fs::read(f.0.join("settings/data-sim")).unwrap() == b"2\n");
+    assert!(files.uncertain().is_none());
+}
+
+#[test]
+fn passive_mode_reads_preserve_the_original_store_and_never_grant_a_new_one() {
+    for case in ["original", "passive", "none", "clock", "late"] {
+        let f = Fixture::new();
+        f.write("settings/data-sim", "2\n");
+        f.write("sms/data_lane", LANE.replace("lane=0", "lane=1"));
+        let mut files = open(&f);
+        let prior = (case != "none").then(|| read(&mut files));
+        for n in 1..=3 {
+            let at = n * 150_000_000;
+            let v = files.inspect(BOOT + at, MONO + at).unwrap();
+            assert_eq!(v.now_ns, BOOT + at);
+            assert_eq!(v.monotonic_ms, (MONO + at) / 1_000_000);
+            assert_eq!(v.owner, Some(Slot::Two));
+        }
+        let current = files
+            .inspect(BOOT + 460_000_000, MONO + 460_000_000)
+            .unwrap();
+        let authority = if case == "passive" {
+            current
+        } else {
+            prior.unwrap_or(current)
+        };
+        if case == "late" {
+            f.write("markers/a22x-data-off", "");
+        }
+        let time = if case == "clock" {
+            400_000_000
+        } else {
+            500_000_000
+        };
+        let result = files.apply(
+            B,
+            1,
+            BOOT + time,
+            MONO + time,
+            store(B, 1, Slot::One),
+            &authority,
+        );
+        assert_eq!(
+            result,
+            match case {
+                "original" => Ok(Outcome::Confirmed),
+                "clock" => Err(Error::Clock),
+                "late" => Err(Error::Changed),
+                _ => Err(Error::Stale),
+            },
+            "{case}"
+        );
+        let after = fs::read(f.0.join("settings/data-sim")).unwrap();
+        assert!(after == if case == "original" { b"1\n" } else { b"2\n" });
+        assert!(files.uncertain().is_none());
+    }
+}
+
+#[test]
+fn any_intervening_drift_or_error_during_mode_reads_revokes_the_original_store() {
+    for case in [
+        "lane", "marker", "state", "epoch", "identity", "failure", "clock", "binding",
+    ] {
+        let f = Fixture::new();
+        f.write("settings/data-sim", "2\n");
+        let mut files = open(&f);
+        let original = read(&mut files);
+        match case {
+            "lane" => f.write("sms/data_lane", LANE.replace("switches=7", "switches=8")),
+            "marker" => f.write("markers/a22x-data-off", ""),
+            "state" => f.write("sms/state", STATE.replace("registered=12", "registered=13")),
+            "epoch" => f.write("sms/state", STATE.replace("t_ra=8", "t_ra=9")),
+            "identity" => {
+                f.write("settings/replacement", "2\n");
+                fs::rename(
+                    f.0.join("settings/replacement"),
+                    f.0.join("settings/data-sim"),
+                )
+                .unwrap();
+            }
+            "failure" => f.write("sms/state", "invalid\n"),
+            "binding" => files.interrupt(A).unwrap(),
+            _ => {}
+        }
+        let now = if case == "clock" { BOOT - 1 } else { BOOT + 1 };
+        let observed = files.inspect(now, MONO);
+        assert_eq!(
+            observed.is_err(),
+            matches!(case, "failure" | "clock"),
+            "{case}"
+        );
+        match case {
+            "marker" => fs::remove_file(f.0.join("markers/a22x-data-off")).unwrap(),
+            "state" | "epoch" | "failure" => f.write("sms/state", STATE),
+            "lane" => f.write("sms/data_lane", LANE),
+            _ => {}
+        }
+        files.inspect(BOOT + 2, MONO + 2).unwrap();
+        assert_eq!(
+            files.apply(B, 1, BOOT + 3, MONO + 3, store(B, 1, Slot::One), &original),
+            Err(Error::Stale),
+            "{case}"
+        );
+        assert!(fs::read(f.0.join("settings/data-sim")).unwrap() == b"2\n");
+        assert!(files.uncertain().is_none());
+    }
+}

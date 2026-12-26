@@ -492,8 +492,12 @@ bow_proc:
 			ASSERT(!(u2StatusCode == STATUS_CODE_SUCCESSFUL));
 		}
 
+		/* With WPA2 and WPA3 at once a WPA2 client comes with an open
+		 * authentication. Answer it here, as without WPA3.
+		 */
 		if (prBssInfo->u4RsnSelectedAKMSuite ==
-			RSN_AKM_SUITE_SAE) {
+			RSN_AKM_SUITE_SAE &&
+			prAuthFrame->u2AuthAlgNum == AUTH_ALGORITHM_NUM_SAE) {
 			kalP2PIndicateRxMgmtFrame(prAdapter,
 				prAdapter->prGlueInfo,
 				prSwRfb,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! t2-powerd's hooks around a sleep: deep sleep on and off, and one line each
 //! in the sleep log with the fuel gauge's counter.
-use crate::{Result, files::Files, registers, sleep};
+use crate::{Result, files::Files, registers, sleep, wowlan};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,6 +11,13 @@ const LOG: &str = "/var/log/a22x-sleep.log";
 const REPORTS: &str = "/sys/kernel/debug/a22x_sms/reports";
 /// A test asks for a sleep that the computer on the cable does not end.
 const USB_OFF: &str = "/run/a22x-usb-off";
+/// Between the two hooks: failed suspends so far, and how many of the last
+/// ones in a row failed at Wi-Fi.
+const STATE: &str = "/run/a22x-sleep.state";
+const IDLE: &str = "/sys/devices/platform/c55fce0.power-controller/s2idle_counters";
+const STATS: &str = "/sys/power/suspend_stats";
+/// So many times in a row Wi-Fi may refuse before one sleep goes without it.
+const WIFI_TRIES: u32 = 3;
 
 fn battery(files: &Files) -> String {
     ["charge_now", "voltage_now", "status"]
@@ -35,8 +42,26 @@ fn log(files: &Files, line: &str) -> Result<()> {
         .map_err(|e| format!("sleep log: {e}"))
 }
 
+fn state(files: &Files) -> (u32, u32) {
+    let text = files.text(STATE);
+    let mut words = text.split(' ').map(|w| w.parse().unwrap_or(0));
+    (words.next().unwrap_or(0), words.next().unwrap_or(0))
+}
+
+fn failures(files: &Files) -> u32 {
+    files.text(&format!("{STATS}/fail")).parse().unwrap_or(0)
+}
+
+fn keep(files: &Files, refusals: u32) {
+    let text = format!("{} {refusals}\n", failures(files));
+    if let Err(e) = std::fs::write(files.path(STATE), text) {
+        eprintln!("a22x-system: {STATE}: {e}");
+    }
+}
+
 pub fn before_sleep(files: &Files) -> Result<()> {
     let battery = battery(files);
+    let mut refusals = state(files).1;
     let deep = match sleep::on(files, files.exists(USB_OFF)) {
         Ok(()) => "deep",
         Err(e) => {
@@ -44,7 +69,34 @@ pub fn before_sleep(files: &Files) -> Result<()> {
             "ordinary"
         }
     };
-    log(files, &format!("sleep {} {battery} {deep}", stamp()))
+    // A chip that will not be handed over makes the kernel give up the whole
+    // sleep. A shallow one is better than none; the next one asks again.
+    if refusals >= WIFI_TRIES {
+        eprintln!(
+            "a22x-system: Wi-Fi refused {refusals} sleeps, this one leaves it alone and is not deep"
+        );
+        sleep::keep_wifi(files);
+        refusals = 0;
+    }
+    keep(files, refusals);
+    let wifi = if wowlan::before_sleep(files) {
+        " wifi"
+    } else {
+        ""
+    };
+    log(files, &format!("sleep {} {battery} {deep}{wifi}", stamp()))
+}
+
+/// How often the processors have come out of the deep idle state since the
+/// start, and what woke the SoC last. A quiet sleep adds one per processor.
+fn exits(files: &Files, spm: &str) -> String {
+    let text = files.text(IDLE);
+    let counts = text
+        .split_whitespace()
+        .filter_map(|w| w.strip_prefix("resumes="));
+    let sum: u64 = counts.filter_map(|n| n.parse::<u64>().ok()).sum();
+    let wake = spm.split_whitespace().find(|w| w.starts_with("bk_wake="));
+    format!("{} idle_exits={sum}", wake.unwrap_or("bk_wake=?"))
 }
 
 pub fn after_sleep(files: &Files) -> Result<()> {
@@ -64,7 +116,21 @@ fn wake(
     let dpm = read("dpm");
     let reports = files.text(REPORTS);
     sleep::off(files);
+    let (failed, refusals) = state(files);
+    let at_wifi = failures(files) > failed
+        && files
+            .text(&format!("{STATS}/last_failed_dev"))
+            .ends_with(".wifi");
+    if at_wifi {
+        let error = files.text(&format!("{STATS}/last_failed_errno"));
+        eprintln!(
+            "a22x-system: no sleep, Wi-Fi did not hand over its chip (error {error}, {} in a row)",
+            refusals + 1
+        );
+    }
+    keep(files, if at_wifi { refusals + 1 } else { 0 });
 
+    let exits = exits(files, &spm);
     let spm = spm.lines().last().unwrap_or_default();
     let downlink = dpm.lines().find(|l| l.starts_with("ao-dl"));
     let downlink: String = downlink.unwrap_or_default().chars().take(200).collect();
@@ -81,7 +147,7 @@ fn wake(
     log(
         files,
         &format!(
-            "wake {stamp} {battery} {class} {sources} | {spm}\n  {} | {}",
+            "wake {stamp} {battery} {class} {sources} | {spm} | {exits}\n  {} | {}",
             rows.join("\n"),
             downlink
         ),
@@ -129,15 +195,52 @@ mod tests {
     }
 
     #[test]
+    fn a_wifi_that_refuses_does_not_keep_the_phone_awake() {
+        const WIFI: &str = "/sys/module/wlan_6833_axi/parameters/suspend_fw_own";
+        let tree = phone(true);
+        tree.add("/run/x", "");
+        let files = tree.files();
+        let round = |fail: u32, device: &str| {
+            before_sleep(&files).unwrap();
+            let handed = files.text(WIFI);
+            tree.add(&format!("{STATS}/fail"), format!("{fail}\n"));
+            tree.add(&format!("{STATS}/last_failed_dev"), format!("{device}\n"));
+            wake(&files, |_| String::new(), |_| None).unwrap();
+            handed
+        };
+        // Older failures, then three at Wi-Fi: the fourth sleep goes without.
+        tree.add(&format!("{STATS}/fail"), "7\n");
+        assert_eq!(round(8, "18000000.wifi"), "Y");
+        assert_eq!(round(9, "18000000.wifi"), "Y");
+        assert_eq!(round(10, "18000000.wifi"), "Y");
+        assert_eq!(round(10, "18000000.wifi"), "N");
+        // After it Wi-Fi is asked again.
+        assert_eq!(round(11, "18000000.wifi"), "Y");
+        // A sleep that worked, or another device, starts the count over.
+        assert_eq!(round(11, "18000000.wifi"), "Y");
+        assert_eq!(round(12, "18000000.wifi"), "Y");
+        assert_eq!(round(13, "11200000.usb"), "Y");
+        assert_eq!(round(14, "18000000.wifi"), "Y");
+        assert_eq!(round(15, "18000000.wifi"), "Y");
+        assert_eq!(round(15, "18000000.wifi"), "Y");
+        assert_eq!(state(&files), (15, 0));
+    }
+
+    #[test]
     fn a_wake_is_measured_before_the_controls_are_restored() {
         let tree = phone(true);
         tree.add(REPORTS, "other 1\ndpm rx=896 bad=0\nxdpm\n");
+        tree.add(
+            IDLE,
+            "cpu0 attempts=3 resumes=2 errors=1\ncpu7 attempts=9 resumes=40 errors=0\n",
+        );
         let files = tree.files();
         sleep::on(&files, false).unwrap();
         let read = |set: &str| {
             assert_eq!(files.text(sleep::USB), "disabled");
             match set {
-                "spm" => "pwr=0x1\nlast sleep 54.5 s, 26 MHz off 0.00 %\n".into(),
+                "spm" => "pwr=0x1 bk_wake=0x60 bk_misc=0x0\nlast sleep 54.5 s, 26 MHz off 0.00 %\n"
+                    .into(),
                 _ => "ao-ul 000=1\nao-dl 400=000104ff\npd-ul\n".to_owned(),
             }
         };
@@ -155,7 +258,7 @@ mod tests {
         assert_eq!(files.text(sleep::USB), "enabled");
         assert_eq!(
             logged(&files),
-            "wake 4834353 4273750 Not charging other irq133:x | last sleep 54.5 s, 26 MHz off 0.00 %\n  dpm rx=896 bad=0 | ao-dl 400=000104ff"
+            "wake 4834353 4273750 Not charging other irq133:x | last sleep 54.5 s, 26 MHz off 0.00 % | bk_wake=0x60 idle_exits=42\n  dpm rx=896 bad=0 | ao-dl 400=000104ff"
         );
     }
 
@@ -169,7 +272,7 @@ mod tests {
             assert_eq!(files.text(sleep::USB), "enabled");
             assert_eq!(
                 logged(&files),
-                "wake 4834353 4273750 Not charging -  | \n   |"
+                "wake 4834353 4273750 Not charging -  |  | bk_wake=? idle_exits=0\n   |"
             );
         }
     }

@@ -1,6 +1,24 @@
 use super::*;
 
+/// The position of the worker's dialog with a conference server.
+pub(super) const FOCUS: u8 = 3;
+/// Detail of an active leg whose other side holds it.
+const PEER_HOLD: &str = "held-by-peer";
+
 impl Service {
+    /// Only a live conversation can be held by its other side.
+    pub fn held_by_peer(&self, b: &Backend, id: Id) -> bool {
+        self.dialog.as_ref().is_some_and(|d| match d.leg(id) {
+            Some(leg) => leg.peer_hold && !leg.closing,
+            None => d.peer_hold && !d.grouped() && d.primary == id,
+        }) && phase(b, id) == Ok(Phase::Active)
+    }
+
+    /// The line of the current IMS dialog, also while its last leg closes.
+    pub fn dialog_lane(&self) -> Option<Binding> {
+        self.dialog.as_ref().map(|d| d.owner)
+    }
+
     /// Profile capability for Modem.Voice.A22xCallManagement. The worker's
     /// current registration and the live call pair only affect can_hold.
     /// This property is not an admission check for either bearer.
@@ -62,15 +80,32 @@ impl Service {
         match event {
             EventKind::MultiDone if d.grouped() => Ok(Some(d.primary)),
             EventKind::MultiDone => Err(Error::Stale),
+            EventKind::MultiRefused(_) => self
+                .added_target(owner, n.serial)
+                .or_else(|| self.join_target(owner, n.serial))
+                .map(Some)
+                .ok_or(Error::Stale),
             EventKind::Leg { key, state, .. } => {
                 if !key.valid() {
                     return Err(Error::Protocol);
+                }
+                if key.position == FOCUS {
+                    return self.focus_target(owner, *key, *state, n.serial);
                 }
                 if let Some(leg) = d.key(*key) {
                     if n.serial.is_some() && n.serial != leg.control {
                         return Err(Error::Stale);
                     }
                     return Ok(Some(leg.id));
+                }
+                if *state == LegState::Dialing
+                    && key.serial > lane.last_leg
+                    && d.group[usize::from(key.position - 1)].is_none()
+                {
+                    return self
+                        .added_target(owner, n.serial)
+                        .map(Some)
+                        .ok_or(Error::Stale);
                 }
                 if n.serial.is_some()
                     || d.draining
@@ -95,7 +130,7 @@ impl Service {
     pub(super) fn check_group_flight(&self, token: Token) -> Result<(), Error> {
         if !matches!(
             token.operation,
-            Operation::Multi { .. } | Operation::DropAll
+            Operation::Multi { .. } | Operation::Join { .. } | Operation::DropAll
         ) {
             return Ok(());
         }
@@ -157,12 +192,50 @@ impl Service {
                 .map(|l| Some((d.primary, l.id)))
                 .ok_or(Error::Stale),
             Operation::DropAll => Ok(Some((d.primary, d.primary))),
+            Operation::Join { id } if d.leg(id).is_some() => Ok(Some((d.primary, id))),
+            Operation::Add { id } if self.addition_reserved(token) => Ok(Some((d.primary, id))),
             _ => Err(Error::Stale),
         }
     }
 
+    /// Readiness for changing this leg's hold state now. Use the same
+    /// answer target as SetHeld on IMS. Even a request on the active leg
+    /// resumes its held peer when both are present.
+    pub fn can_change_hold(
+        &self,
+        b: &Backend,
+        id: Id,
+        local_audio_ready: bool,
+        tone_on: bool,
+    ) -> bool {
+        if self.action_pending(id)
+            || self.can_issue(b).is_err()
+            || self.voice_lane(b, id).is_err()
+            || !self.can_hold(b, id)
+        {
+            return false;
+        }
+        match &self.dialog {
+            Some(d) => local_audio_ready || d.target(b, &[Phase::Held]).is_none(),
+            None => self.cs.can_change_hold(id, local_audio_ready, tone_on),
+        }
+    }
+
+    /// The conversation of this line is an emergency call. No client and no
+    /// other caller can put it aside; only its own end changes it.
+    pub(super) fn emergency_talk(&self, b: &Backend, owner: Binding) -> bool {
+        b.objects().any(|o| {
+            o.owner == owner
+                && matches!(o.state, Object::Call(Phase::Active, _))
+                && emergency(b, owner, &o.number)
+        })
+    }
+
     pub fn can_hold(&self, b: &Backend, id: Id) -> bool {
         let Ok(o) = b.object(id) else { return false };
+        if self.emergency_talk(b, o.owner) {
+            return false;
+        }
         if !self.visible(b, o.owner, id) || !self.available() || self.uncertain().is_some() {
             return false;
         }
@@ -183,6 +256,7 @@ impl Service {
             || !l.registered
             || l.stopped
             || d.pending.is_some()
+            || d.joining.is_some()
             || d.draining
             || d.group.iter().flatten().any(|leg| leg.closing)
         {
@@ -190,7 +264,12 @@ impl Service {
         }
         let mut active = 0;
         let mut held = 0;
+        let mut conference = false;
         for leg in d.group.iter().flatten() {
+            // All members are one conversation and change together.
+            if leg.member && std::mem::replace(&mut conference, true) {
+                continue;
+            }
             match phase(b, leg.id) {
                 Ok(Phase::Active) => active += 1,
                 Ok(Phase::Held) => held += 1,
@@ -199,12 +278,95 @@ impl Service {
         }
         active <= 1 && held <= 1
     }
+
+    /// Return the peer of an answerable waiter, if one is still present.
+    /// Ok(None) is a lone IMS waiter. A CS waiter needs a confirmed active
+    /// peer until a fresh inventory promotes it to an ordinary incoming call.
+    /// A snapshot does not take a serial, issue a command or grant authority.
+    pub fn waiting_peer(
+        &self,
+        b: &Backend,
+        owner: Binding,
+        id: Id,
+        gate: Gate,
+        worker_epoch: Option<u64>,
+    ) -> Result<Option<(Id, Phase)>, Error> {
+        if self.voice_lane(b, id)? != owner
+            || !b.line(owner.slot).state.registered()
+            || b.object(id)?.direction != a22x_telephony::backend::Direction::Incoming
+            || phase(b, id)? != Phase::Waiting
+            || self.emergency_talk(b, owner)
+            || !gate.owns_bus_name
+            || !gate.present
+            || gate.blocked
+            || gate.tone_on
+            || self.action_pending(id)
+            || self.candidate.is_some()
+        {
+            return Err(Error::WrongState);
+        }
+        self.can_issue(b)?;
+        let peer = if let Some(d) = &self.dialog {
+            let lane = self.group_lane(owner, worker_epoch.ok_or(Error::Stale)?)?;
+            let leg = d.leg(id).ok_or(Error::Stale)?;
+            if d.owner != owner || !lane.usable {
+                return Err(Error::WrongState);
+            }
+            self.check_multi_at(
+                b,
+                lane,
+                leg.key,
+                MultiAction::Accept,
+                gate.local_audio_ready,
+            )?;
+            d.group.iter().flatten().find(|l| l.id != id).map(|l| l.id)
+        } else {
+            if worker_epoch.is_some() {
+                return Err(Error::Stale);
+            }
+            Some(
+                self.cs
+                    .waiting_peer(owner, id, gate)
+                    .ok_or(Error::WrongState)?,
+            )
+        };
+        let roster = self.current_calls(b, owner)?;
+        if !roster.contains(id)
+            || roster.is_ims_call(id) != worker_epoch.is_some()
+            || roster.multiple() != peer.is_some()
+        {
+            return Err(Error::Stale);
+        }
+        let Some(peer) = peer else { return Ok(None) };
+        let state = phase(b, peer)?;
+        if self.voice_lane(b, peer)? != owner
+            || !roster.contains(peer)
+            || roster.is_ims_call(peer) != worker_epoch.is_some()
+            || self.action_pending(peer)
+            || !(state == Phase::Active || state == Phase::Held && worker_epoch.is_some())
+        {
+            return Err(Error::WrongState);
+        }
+        Ok(Some((peer, state)))
+    }
+
     pub(super) fn check_multi(
         &self,
         b: &Backend,
         l: Lane,
         key: LegKey,
         action: MultiAction,
+    ) -> Result<(), Error> {
+        self.check_multi_at(b, l, key, action, self.gate.local_audio_ready)
+    }
+
+    fn check_multi_at(
+        &self,
+        b: &Backend,
+        l: Lane,
+        key: LegKey,
+        action: MultiAction,
+        local_audio_ready: bool,
     ) -> Result<(), Error> {
         let d = self.dialog.as_ref().ok_or(Error::Stale)?;
         let leg = d.key(key).ok_or(Error::Stale)?;
@@ -218,6 +380,9 @@ impl Service {
             return Err(Error::WrongState);
         }
         let state = phase(b, leg.id)?;
+        if action != MultiAction::Drop && self.emergency_talk(b, d.owner) {
+            return Err(Error::WrongState);
+        }
         match action {
             MultiAction::Hold if !self.can_hold(b, leg.id) || state != Phase::Active => {
                 Err(Error::WrongState)
@@ -226,7 +391,7 @@ impl Service {
                 if d.pending.is_some()
                     || !l.registered
                     || !matches!(state, Phase::Waiting | Phase::Held)
-                    || !self.gate.local_audio_ready =>
+                    || !local_audio_ready =>
             {
                 Err(Error::WrongState)
             }
@@ -275,6 +440,9 @@ impl Service {
             }
             Delete(id) | Hangup(id) => {
                 let leg = get(id)?;
+                if d.joining.is_some() {
+                    return Err(Error::InProgress);
+                }
                 if leg.closing {
                     let mut u = Update::done(owner, serial);
                     if matches!(req, Delete(_)) {
@@ -293,6 +461,10 @@ impl Service {
             HangupAll => {
                 if d.draining {
                     return Ok(Update::done(owner, serial));
+                }
+                if d.joining.is_some() && d.focus.is_none() {
+                    // The worker answers the request to join at once.
+                    return Err(Error::InProgress);
                 }
                 self.can_issue(b)?;
                 let t = self.token(owner, serial, Operation::DropAll)?;
@@ -368,6 +540,10 @@ impl Service {
                 d.draining = true;
                 u.cancel_tones = active;
             }
+            Operation::Join { id } => {
+                d.begin_join(p.token.serial, id);
+                u.cancel_tones = active;
+            }
             _ => return Err(Error::Protocol),
         }
         u.audio_changed = true;
@@ -390,6 +566,10 @@ impl Service {
         if !key.valid() {
             return Err(Error::Protocol);
         }
+        if key.position == FOCUS {
+            u.audio_changed = self.focus_event(owner, key, state);
+            return Ok(u);
+        }
         let Some(d) = self.dialog.as_mut().filter(|d| d.owner == owner) else {
             return Ok(u);
         };
@@ -406,9 +586,24 @@ impl Service {
                 LegState::Active if !d.grouped() && phase(b, d.primary)? == Phase::Active => {
                     d.primary
                 }
+                LegState::Dialing if d.adding.is_some_and(|a| a.serial.is_some()) => {
+                    let add = d.adding.take().ok_or(Error::Stale)?;
+                    d.volte_path = Some(add.id);
+                    add.id
+                }
                 LegState::Waiting
                     if lane.registered && d.target(b, &[Phase::Active, Phase::Held]).is_some() =>
                 {
+                    // An incoming call goes before a number being chosen. A
+                    // dial that already left keeps the second place, and the
+                    // worker itself refuses the caller then.
+                    if let Some(add) = d.adding {
+                        if add.serial.is_some() {
+                            return Ok(u);
+                        }
+                        b.call_observed(owner, add.id, Phase::Ended, Reason::Failed)?;
+                        d.adding = None;
+                    }
                     let id = b.incoming_waiting(owner, lane.next()?, incoming_number(detail))?;
                     u.announce[0] = Some(id);
                     id
@@ -421,8 +616,11 @@ impl Service {
                 id,
                 control: None,
                 manual: false,
+                peer_hold: state == LegState::Active && detail == Some(PEER_HOLD),
+                calling: state == LegState::Dialing,
                 closing: false,
                 hidden: false,
+                member: false,
             });
             d.attempt = None;
             u.audio_changed = true;
@@ -437,9 +635,11 @@ impl Service {
                 } else {
                     Reason::Ended
                 };
-                b.call_observed(owner, leg.id, Phase::Ended, why)?;
+                let refused = adding::unanswered(b, leg.id, current, detail)?;
+                b.call_observed(owner, leg.id, Phase::Ended, refused.unwrap_or(why))?;
                 let cause = match detail {
                     Some("busy") => mm::Finish::Declined,
+                    _ if refused.is_some() => mm::Finish::Declined,
                     _ if why == Reason::Failed => mm::Finish::Failed,
                     _ => mm::Finish::Ended,
                 };
@@ -448,6 +648,7 @@ impl Service {
                     b.delete(owner, leg.id)?
                 }
                 d.group[index] = None;
+                d.settle(key);
                 u.cancel_tones = Some(leg.id);
                 if d.pending == Some(key) {
                     d.pending = None
@@ -458,14 +659,50 @@ impl Service {
                 d.volte_path = d.path(b);
                 if let Some(left) = d
                     .target(b, &[Phase::Held])
-                    .filter(|l| !l.manual && !d.draining)
+                    .filter(|l| !l.manual && !l.member && !d.draining)
                 {
                     d.pending = Some(left.key)
                 }
             }
+            LegState::Joined if !leg.member => {
+                if current != Phase::Active {
+                    b.call_observed(owner, leg.id, Phase::Active, Reason::Accepted)?;
+                }
+                let own = d.key_mut(key).ok_or(Error::Stale)?;
+                (own.member, own.manual, own.peer_hold) = (true, false, false);
+                d.settle(key);
+                d.volte_path = d.speaker();
+            }
+            // The server did not take the call over, or did not let it go.
+            LegState::Failed if d.joining.is_some() => d.settle(key),
+            LegState::Failed if leg.member && leg.closing => {
+                let own = d.key_mut(key).ok_or(Error::Stale)?;
+                (own.closing, own.control) = (false, None);
+            }
             LegState::Failed if d.pending == Some(key) => {
                 d.key_mut(key).ok_or(Error::Stale)?.control = None;
                 d.pending = None;
+            }
+            LegState::Active if current == Phase::Active && !leg.closing => {
+                let holds = detail == Some(PEER_HOLD);
+                if holds == leg.peer_hold {
+                    return Ok(u);
+                }
+                d.key_mut(key).ok_or(Error::Stale)?.peer_hold = holds;
+                u.audio_changed = true;
+                return Ok(u);
+            }
+            LegState::Alerting if current == Phase::Dialing => {
+                b.call_observed(owner, leg.id, Phase::Alerting, Reason::Started)?;
+                d.volte_path = Some(leg.id);
+            }
+            // After the other side ended the conversation the worker leaves
+            // the return to the user.
+            LegState::Held if current == Phase::Held && detail == Some("kept") => {
+                d.key_mut(key).ok_or(Error::Stale)?.manual = true;
+                if d.pending == Some(key) {
+                    d.pending = None;
+                }
             }
             LegState::Held if current == Phase::Active => {
                 b.call_observed(owner, leg.id, Phase::Held, Reason::Accepted)?;
@@ -486,15 +723,24 @@ impl Service {
                 }
             }
             LegState::Active
-                if matches!(current, Phase::Held | Phase::Waiting)
-                    && !d.draining
+                if matches!(
+                    current,
+                    Phase::Held | Phase::Waiting | Phase::Dialing | Phase::Alerting
+                ) && !d.draining
                     && !leg.closing
-                    && d.target(b, &[Phase::Active]).is_none() =>
+                    && (leg.member || d.target(b, &[Phase::Active]).is_none()) =>
             {
                 b.call_observed(owner, leg.id, Phase::Active, Reason::Accepted)?;
                 d.volte_path = Some(leg.id);
-                d.key_mut(key).ok_or(Error::Stale)?.control = None;
-                d.key_mut(key).ok_or(Error::Stale)?.manual = false;
+                let own = d.key_mut(key).ok_or(Error::Stale)?;
+                own.control = None;
+                own.calling = false;
+                own.peer_hold = detail == Some(PEER_HOLD);
+                // The next end of a conversation returns to the call that was
+                // kept, also when the user had put it aside by hand.
+                for leg in d.group.iter_mut().flatten() {
+                    leg.manual = false;
+                }
                 d.pending = None;
             }
             _ => return Ok(u),
@@ -507,6 +753,7 @@ impl Service {
         b: &mut Backend,
         owner: Binding,
     ) -> Result<Update<'static>, Error> {
+        self.end_added(b, owner)?;
         let Some(d) = self
             .dialog
             .as_ref()

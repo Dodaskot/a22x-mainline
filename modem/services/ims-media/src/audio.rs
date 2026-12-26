@@ -1,15 +1,10 @@
-//! A borrowed view of the single IPv6 AMR stream accepted for group calls.
+//! A borrowed view of the single AMR stream accepted for group calls.
 //! Endpoint and codec selection use the same helpers as the CP plan builder.
-use crate::{cp, Error};
+use crate::{cp, cp::address, Error};
 use std::fmt::Write;
 use std::net::Ipv6Addr;
 
-pub(crate) fn unicast(addr: Ipv6Addr) -> bool {
-    !addr.is_unspecified()
-        && !addr.is_multicast()
-        && !addr.is_loopback()
-        && addr.to_ipv4_mapped().is_none()
-}
+pub(crate) use address::usable as unicast;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {

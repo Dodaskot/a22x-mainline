@@ -44,6 +44,15 @@ const UP: Operation = Operation {
     serial: 18,
 };
 
+thread_local! {
+    /// No card is in the slot of SIM2.
+    static ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn paired() -> bool {
+    !ALONE.get()
+}
+
 fn files(now_ns: u64, pdn: bool) -> files::Snapshot {
     files::Snapshot {
         now_ns,
@@ -86,7 +95,7 @@ fn views(connected: bool) -> Views {
     };
     [
         Some(primary),
-        Some(View {
+        paired().then(|| View {
             owner: PEER,
             state: 8,
             config: Default::default(),
@@ -98,6 +107,9 @@ fn observed(now: u64, connected: bool, revision: u64) -> Evidence<'static> {
     let mut core = Backend::new(NonZeroU32::new(1).unwrap());
     let card = a22x_profile_service::Observation::parse(b"version=2 run_ns=1000000000 channel=195 boundary=1 card_event=3 cs_event=4 ps_event=5 epoch=1 events=5 status=READY cs=2 ps=2 cs_act=3 ps_act=3\n").unwrap().key();
     let lines = [B, PEER].map(|owner| {
+        if owner == PEER && !paired() {
+            return None;
+        }
         core.update_line(Line {
             owner,
             state: LineState::Home,
@@ -116,6 +128,7 @@ fn observed(now: u64, connected: bool, revision: u64) -> Evidence<'static> {
             access: 1 << 14,
             packet: 2,
             packet_code: Some(2),
+            packet_act: None,
             circuit: true,
             quality: (0, false),
             modem_state: None,
@@ -147,7 +160,9 @@ fn seal(e: &Evidence<'_>) -> Seal {
 fn start() -> Controller {
     let mut c = Controller::default();
     c.bind(B).unwrap();
-    c.bind(PEER).unwrap();
+    if paired() {
+        c.bind(PEER).unwrap();
+    }
     let up = views(true)[0].unwrap();
     assert_eq!(c.publication(Some(up)).unwrap(), 1);
     assert!(matches!(c.next_mode(up, NOW), Ok(Some(Mode::Watch))));
@@ -777,7 +792,10 @@ impl Bus {
                     ("interface-name".into(), arg(net::PORTS[0].to_owned())),
                 ]);
                 let gsm = PropMap::from([("device-id".into(), arg(net::DEVICE_IDS[0].to_owned()))]);
-                let ipv4 = PropMap::from([("route-metric".into(), arg(1040i64))]);
+                let ipv4 = PropMap::from([
+                    ("method".into(), arg("auto".to_string())),
+                    ("route-metric".into(), arg(1040i64)),
+                ]);
                 return reply.append1(HashMap::from([
                     ("connection", connection),
                     ("gsm", gsm),
@@ -1233,6 +1251,7 @@ fn data_cut(now: u64, pdn: bool) -> a22x_data_service::Snapshot {
             lane: f.lane,
             selected: f.selected,
             explicit: f.explicit,
+            stand_in: f.stand_in,
             owner: f.owner,
             radio_on: f.radio_on,
             mobile_enabled: f.mobile_enabled,
@@ -1243,6 +1262,9 @@ fn data_cut(now: u64, pdn: bool) -> a22x_data_service::Snapshot {
             now_ns: f.now_ns,
         },
         lines: [B, PEER].map(|binding| {
+            if binding == PEER && !paired() {
+                return None;
+            }
             let mut l = data::Line::new(binding);
             l.ready = true;
             l.present = true;
@@ -1263,11 +1285,24 @@ fn data_cut(now: u64, pdn: bool) -> a22x_data_service::Snapshot {
 
 #[test]
 fn genuine_bearer_withdrawal_then_independent_session_yields_only_a_directed_intent() {
+    withdrawn_and_resumed();
+}
+
+/// SIM1 without a second card: every step of the watch, of the loss and of
+/// the one activation is the same.
+#[test]
+fn the_only_card_gets_its_connection_back_in_the_same_way() {
+    ALONE.set(true);
+    withdrawn_and_resumed();
+}
+
+fn withdrawn_and_resumed() {
     use a22x_data_service::{Effect, Service};
     let bus = Bus::new();
     let mut service = Service::default();
-    for owner in [B, PEER] {
-        let _ = service.bind(owner).unwrap();
+    let _ = service.bind(B).unwrap();
+    if paired() {
+        let _ = service.bind(PEER).unwrap();
     }
     let mut t = NOW - SECOND;
     let u = service.observe(B, t, data_cut(t, true)).unwrap();

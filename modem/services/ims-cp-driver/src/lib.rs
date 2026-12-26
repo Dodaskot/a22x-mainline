@@ -57,6 +57,7 @@ fn translate(error: cp::Error) -> Error {
         cp::Error::InvalidSdp
         | cp::Error::InvalidProfile
         | cp::Error::InvalidPort
+        | cp::Error::InvalidAddress
         | cp::Error::InvalidNumber
         | cp::Error::InvalidTimestamp => Error::InvalidArgs,
     }
@@ -163,6 +164,20 @@ impl Driver {
         self.state.media()
     }
 
+    /// See [cp::ChannelState].
+    pub fn channel(&self) -> cp::ChannelState {
+        self.state.channel()
+    }
+
+    /// See [cp::State::settle].
+    pub fn settle(&self) -> Option<cp::Plan> {
+        self.state.settle()
+    }
+
+    pub fn inherit(&mut self, channel: cp::ChannelState) {
+        self.state.inherit(channel);
+    }
+
     /// Resolve only the outstanding operation. A late outcome does not
     /// fabricate a CP report, resume an unsent tail or reissue the operation.
     pub fn reconcile(
@@ -198,6 +213,28 @@ impl Driver {
             item.plan = None;
         }
         Ok(())
+    }
+
+    /// The rest of the plan which has just ended at a step that was never
+    /// written. See [cp::State::take_unsent].
+    pub fn take_unsent(&mut self) -> Option<cp::Plan> {
+        self.state.take_unsent()
+    }
+
+    /// Take back every plan which has not started, in its order. The owner
+    /// has never seen any of them. Nothing while an operation is open.
+    pub fn withdraw(&mut self) -> Vec<(u64, cp::Plan)> {
+        if self.flight.is_some()
+            || self.blocked.is_some()
+            || self.cancelled.is_some()
+            || self.queue.iter().any(|q| q.plan.is_none())
+        {
+            return Vec::new();
+        }
+        self.queue
+            .drain(..)
+            .filter_map(|q| Some((q.serial, q.plan?)))
+            .collect()
     }
 
     fn drain_cancelled(&mut self) -> Vec<Output> {
@@ -314,6 +351,21 @@ impl Driver {
         let token = flight.token;
         let due = now_ns >= flight.deadline_ns;
         let event = match (flight.phase, event) {
+            // The owner proves that nothing was written, only too late: the
+            // system slept or its loop was held past the deadline. The
+            // operation is known and fails as a whole; its tail is dropped
+            // as for any other failure, and the queue goes on. The end of a
+            // channel is not dropped: the modem still has it.
+            (Phase::Sending(_), Some(cp::Event::SendFailed(_))) if due && !self.state.closing() => {
+                self.state.interrupt(self.binding).map_err(translate)?;
+                self.flight = None;
+                return Ok(vec![Output::Failed {
+                    serial: token.serial,
+                    error: Error::Timeout,
+                    uncertain: false,
+                }]);
+            }
+            (Phase::Sending(_), Some(e @ cp::Event::SendFailed(_))) if due => e,
             (Phase::Sending(_) | Phase::Verdict, _) if due => return self.unknown(token),
             (Phase::Sending(_), Some(cp::Event::SendUnknown(_))) => return self.unknown(token),
             (Phase::Sending(_), Some(e @ (cp::Event::Sent { .. } | cp::Event::SendFailed(_)))) => e,

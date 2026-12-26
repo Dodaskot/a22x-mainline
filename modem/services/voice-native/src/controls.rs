@@ -197,6 +197,24 @@ impl Request {
     }
 }
 
+/// The headset the person chose, named next to the request it belongs to.
+/// The desktop's selector gets exactly this text and checks it again.
+pub fn headset(text: &str) -> Option<&str> {
+    let line = |key: &str| {
+        text.lines()
+            .filter_map(|row| row.trim().split_once('='))
+            .find_map(|(name, value)| (name == key).then_some(value))
+    };
+    line("bt")?;
+    line("headset").filter(|a| {
+        a.len() == 17
+            && a.bytes().enumerate().all(|(i, c)| match i % 3 {
+                2 => c == b':',
+                _ => c.is_ascii_hexdigit(),
+            })
+    })
+}
+
 fn switch_value(line: &str) -> Option<bool> {
     match line.trim().strip_prefix(':')?.trim() {
         "values=on" | "values=1" => Some(true),
@@ -268,4 +286,101 @@ pub fn jack_value(text: &str) -> (bool, bool) {
         .any(|s| matches!(*s, ": values=on" | ": values=1"));
     let clear = matches!(values.as_slice(), [": values=off" | ": values=0"]);
     (present, clear)
+}
+
+/// Script for `amixer -s`: one `cset` line per row, in order. The single quotes
+/// keep spaces inside the name and the value, as alsa-utils split_line() reads
+/// them. None if any text could be read differently (quote, backslash, line
+/// break or comment start), so the caller keeps the exact per-row path.
+pub fn mixer_script(rows: &[(&str, &str)]) -> Option<String> {
+    let plain = |s: &str| {
+        !s.is_empty()
+            && !s
+                .chars()
+                .any(|c| matches!(c, '\'' | '"' | '\\' | '\n' | '\r' | '\0'))
+    };
+    let mut out = String::new();
+    for (key, value) in rows {
+        if !plain(key) || !plain(value) {
+            return None;
+        }
+        out.push_str(&format!("cset name='{key}' '{value}'\n"));
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod script_tests {
+    use super::*;
+
+    /// Port of alsa-utils amixer.c split_line(), the reader of `amixer -s`.
+    fn split_line(line: &str) -> Vec<String> {
+        let b: Vec<char> = line.chars().collect();
+        let (mut i, mut out) = (0, Vec::new());
+        loop {
+            while i < b.len() && b[i].is_whitespace() {
+                i += 1;
+            }
+            if i >= b.len() || b[i] == '#' || b[i] == '!' {
+                return out;
+            }
+            let (mut esc, mut quote, mut tok) = (false, None, String::new());
+            while i < b.len() && b[i] != '\n' {
+                let c = b[i];
+                i += 1;
+                if esc {
+                    esc = false;
+                } else if c.is_whitespace() && quote.is_none() {
+                    break;
+                } else if c == '\\' {
+                    esc = true;
+                    continue;
+                } else if c == '\'' || c == '"' {
+                    if quote.is_none() {
+                        quote = Some(c);
+                        continue;
+                    } else if quote == Some(c) {
+                        quote = None;
+                        continue;
+                    }
+                }
+                tok.push(c);
+            }
+            out.push(tok);
+        }
+    }
+
+    #[test]
+    fn every_shipped_row_reads_back_as_the_per_row_arguments() {
+        let mut all: Vec<Row> = Vec::new();
+        for set in [MIC, OFF, OUT_OFF] {
+            all.extend_from_slice(set);
+        }
+        for l in [Local::Earpiece, Local::Speaker, Local::Headset] {
+            all.extend_from_slice(l.rows());
+        }
+        for r in [
+            Route::new(Local::Headset, true),
+            Route::new(Local::Earpiece, false),
+        ] {
+            all.extend_from_slice(r.mic());
+        }
+        assert!(all.len() > 30);
+        let script = mixer_script(&all).unwrap();
+        assert_eq!(script.lines().count(), all.len());
+        for (line, (key, value)) in script.lines().zip(&all) {
+            // The per-row path runs: amixer -q cset "name='KEY'" VALUE, so the
+            // control reaches alsa as name=KEY after the shell-free argv split.
+            assert_eq!(split_line(line), ["cset", &format!("name={key}"), value]);
+        }
+    }
+
+    #[test]
+    fn ambiguous_text_is_refused() {
+        for bad in ["a'b", "a\"b", "a\\b", "a\nb", ""] {
+            assert!(mixer_script(&[(bad, "on")]).is_none());
+            assert!(mixer_script(&[("PCM", bad)]).is_none());
+        }
+        assert_eq!(mixer_script(&[]).as_deref(), Some(""));
+    }
 }

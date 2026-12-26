@@ -25,7 +25,7 @@ pub use a22x_profile_service::{
 };
 pub use codec::Stamp as SettingsStamp;
 use dbus::{blocking::Connection, Message};
-pub use inputs::{Config, ExplicitApn, Storage};
+pub use inputs::{CardUse, Config, ExplicitApn, Storage};
 pub use records::{open_records, HomeBinding};
 pub use settings::Read;
 
@@ -66,11 +66,50 @@ pub struct Ready<'a> {
     pub result: Completion<'a>,
 }
 
+// Never include the cut or any of its values in a refusal. Keep the
+// full structural comparison in same_secondary_start when Cut gains fields.
+fn counter_change(previous: home::Cut, fresh: home::Cut) -> &'static str {
+    match () {
+        _ if previous.run != fresh.run => "counters: run",
+        _ if previous.source != fresh.source => "counters: source",
+        _ if previous.control != fresh.control => "counters: control",
+        _ if previous.cards[0] != fresh.cards[0] => "counters: first card",
+        _ if previous.cards[1] != fresh.cards[1] => "counters: second card",
+        _ if previous.receipts[0] != fresh.receipts[0] => "counters: first receipt",
+        _ if previous.receipts[1] != fresh.receipts[1] => "counters: second receipt",
+        _ if previous.ps != fresh.ps => "counters: PS state",
+        _ if previous.ps_event != fresh.ps_event => "counters: PS event",
+        _ if previous.head != fresh.head => "counters: head",
+        _ => "counters: other",
+    }
+}
+
+/// A card can disambiguate a catalogue prefix, but cannot supply a missing
+/// modem receipt or introduce a network absent from the trusted catalogues.
+#[derive(Clone, Copy, Default)]
+enum CardHome {
+    #[default]
+    Unknown,
+    Exact(Home),
+    Conflict,
+}
+
+impl CardHome {
+    fn allows(self, candidate: &str) -> bool {
+        match self {
+            Self::Unknown => true,
+            Self::Exact(home) => home.as_str() == candidate,
+            Self::Conflict => false,
+        }
+    }
+}
+
 pub struct Files {
     storage: Storage,
     binding: Option<Binding>,
     generation: u64,
     card: Option<CardKey>,
+    card_home: CardHome,
     serial: u64,
     clocks: Clocks,
     settings: Option<(Ticket, Read)>,
@@ -94,6 +133,7 @@ impl Files {
             storage: Storage::open_as(config, owner)?,
             binding: None,
             card: None,
+            card_home: CardHome::Unknown,
             generation: 0,
             serial: 0,
             clocks: Clocks::default(),
@@ -137,6 +177,24 @@ impl Files {
         Ok(())
     }
 
+    /// Constrain a still outstanding SIM2 HOME resolution with an independent
+    /// exact PLMN from this card's own files. Do not accept a guessed length.
+    /// Late evidence never replaces a resolved pair or starts another lookup.
+    pub fn constrain_home(&mut self, owner: Binding, card: CardKey, home: Home) -> Result<()> {
+        if self.binding != Some(owner) || self.card != Some(card) || self.resolved.is_some() {
+            return Err(Error::Stale);
+        }
+        match self.card_home {
+            CardHome::Unknown => self.card_home = CardHome::Exact(home),
+            CardHome::Exact(previous) if previous == home => (),
+            _ => {
+                self.card_home = CardHome::Conflict;
+                return Err(Error::Stale);
+            }
+        }
+        Ok(())
+    }
+
     pub fn interrupt(&mut self, binding: Binding) -> Result<()> {
         if self.binding != Some(binding) {
             return Err(Error::Stale);
@@ -148,6 +206,7 @@ impl Files {
         self.paired = None;
         self.binding = None;
         self.card = None;
+        self.card_home = CardHome::Unknown;
         Ok(())
     }
 
@@ -308,7 +367,7 @@ impl Files {
                 if self.check_pair(ticket)? != home {
                     return Err(Error::Stale);
                 }
-                let mut read = Read::new_pinned(
+                let mut read = Read::new_attach(
                     operation(ticket),
                     ticket.issued_ns(),
                     DevicePolicy {
@@ -411,14 +470,22 @@ impl Files {
         if ticket.effect() != Effect::Inspect {
             return Err(Error::InvalidArgs);
         }
+        self.refusal = Some("files");
         self.consume(ticket, now)?;
         let snap = self.snapshot(ticket.binding(), now)?;
         snap.inputs.networks()?;
         let lookup = snap.lookup;
-        let inspected = home::inspect(source, Slot::Two).map_err(|e| match e {
-            home::Error::Stale => Error::Stale,
-            _ => Error::Protocol,
+        // The kernel gives no record while the modem is writing. That passes
+        // by itself and says nothing against the record.
+        let inspected = home::inspect_named(source, Slot::Two).map_err(|(error, name)| {
+            self.refusal = Some(name);
+            match error {
+                home::Error::Stale => Error::Stale,
+                home::Error::Unavailable => Error::Rejected,
+                _ => Error::Protocol,
+            }
         })?;
+        self.refusal = Some("card");
         let cut = inspected.cut();
         if !source.current(&cut)
             || cut.run != ticket.card().run_ns
@@ -430,8 +497,15 @@ impl Files {
         let lookup = match lookup {
             Lookup::Absent => lookup,
             Lookup::Existing(pair) if pair.matches(cut) => lookup,
-            _ if self.paired.is_none() && self.claimed.is_none() && cut.can_start() => {
+            // The answer behind an own pair leaves the kernel's short ring as
+            // well. Without this the card waited for the next start.
+            _ if self.claimed.is_none()
+                && cut.can_start()
+                && (self.paired.is_none() || matches!(lookup, Lookup::Existing(_))) =>
+            {
                 journal::forget(&self.storage.run, ticket.card())?;
+                self.paired = None;
+                self.resolved = None;
                 Lookup::Absent
             }
             _ => lookup,
@@ -464,7 +538,9 @@ impl Files {
         let (inputs, _) = self.storage.snapshot()?;
         let known = inputs.networks()?;
         let home = inspection
-            .restore(source, pair, |name| known.known(name))
+            .restore(source, pair, |name| {
+                self.card_home.allows(name) && known.known(name)
+            })
             .map_err(|_| Error::Stale)?;
         self.resolved = Some((home, pair));
         self.paired = Some(paired);
@@ -505,31 +581,30 @@ impl Files {
             ticket,
             now,
             source,
-            service,
-            evidence,
+            (service, evidence),
             || Ok(submit),
             |submit, packet| submit(packet),
         )
     }
 
-    /// Reserve once and authorize before asking the owner for a handle.
-    /// The HOME reader checks the live observation again after acquisition.
-    /// On loss the handle is dropped without calling the owner's sender.
-    #[allow(clippy::too_many_arguments)]
+    /// Last refusal reason, without any information about the card.
     pub fn refusal(&self) -> Option<&'static str> {
         self.refusal
     }
 
+    /// Reserve once and authorize before asking the owner for a handle.
+    /// The HOME reader checks the live observation again after acquisition.
+    /// On loss the handle is dropped without calling the owner's sender.
     pub fn begin_with<P>(
         &mut self,
         ticket: Ticket,
         now: Clocks,
         source: &mut impl Source,
-        service: &mut Service,
-        evidence: Observation,
+        (service, evidence): (&mut Service, Observation),
         open: impl FnOnce() -> home::Result<P>,
         submit: impl FnOnce(P, &[u8; PACKET_BYTES]) -> Delivery,
     ) -> Result<Ready<'static>> {
+        self.refusal = None;
         if ticket.effect() != Effect::Begin {
             return Err(Error::InvalidArgs);
         }
@@ -547,19 +622,27 @@ impl Files {
             }
             refusal = Some("inspect");
             let fresh = home::inspect(source, Slot::Two).map_err(|_| Error::Stale)?;
-            refusal = Some("counters");
-            if fresh.cut() != previous.cut() || !source.current(&fresh.cut()) {
+            let (before, current) = (previous.cut(), fresh.cut());
+            let checked = home::CheckedBegin::second(previous, fresh).map_err(|why| {
+                refusal = Some(match why {
+                    home::Error::Expired => "counters: clock",
+                    _ => counter_change(before, current),
+                });
+                Error::Stale
+            })?;
+            if !source.current(&current) {
+                refusal = Some("counters: secondary witness");
                 return Err(Error::Stale);
             }
             refusal = Some("authorize");
             if !matches!(
-                service.authorize(ticket, now, evidence, Recheck::Begin(fresh.cut()))?,
+                service.authorize(ticket, now, evidence, Recheck::FreshBegin(&checked))?,
                 Permit::Begin
             ) {
                 return Err(Error::Stale);
             }
             self.uncertain = Some(ticket);
-            let sent = previous.begin_with(source, open, submit);
+            let sent = checked.begin_with(source, open, submit);
             refusal = match &sent {
                 Ok(_) => None,
                 Err(home::Error::Invalid) => Some("packet"),
@@ -597,12 +680,15 @@ impl Files {
         if ticket.effect() != Effect::Poll {
             return Err(Error::InvalidArgs);
         }
+        self.refusal = None;
         self.consume(ticket, now)?;
         let (begin, flight) = self.flight.take().ok_or(Error::Stale)?;
         self.uncertain = Some(begin);
         let (inputs, _) = self.storage.snapshot()?;
         let known = inputs.networks()?;
-        let result = match flight.poll(source, |name| known.known(name)) {
+        let result = match flight.poll_diagnosed(source, |name| {
+            self.card_home.allows(name) && known.known(name)
+        }) {
             Ok(home::Poll::Waiting(next)) => {
                 self.flight = Some((begin, next));
                 Completion::Waiting
@@ -621,11 +707,12 @@ impl Files {
                 Completion::Resolved { cut, home, inputs }
             }
             Ok(home::Poll::Unsent) => Completion::Unsent,
-            Err(_) => {
+            Err((_, reason)) => {
+                self.refusal = Some(reason);
                 return Ok(Ready {
                     ticket,
                     result: Completion::Failed,
-                })
+                });
             }
         };
         self.uncertain = None;

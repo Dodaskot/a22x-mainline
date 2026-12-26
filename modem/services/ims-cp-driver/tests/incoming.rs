@@ -4,6 +4,79 @@ use a22x_ims_cp_driver::{cp, Error, Outcome, Output};
 use common::*;
 use cp::{Command, Registration, Verdict, Wait};
 
+fn armed_receive(owner: cp::Binding) -> (Link, cp::Intent) {
+    let mut t = Link::new(owner);
+    let (setup, activate) = cp::media_start(&profile(owner), LOCAL, PEER, Some(WB), true, true)
+        .unwrap()
+        .stage_answer()
+        .unwrap();
+    let Output::Complete { report, .. } = t.run(setup, |_| Verdict::Accepted) else {
+        panic!()
+    };
+    assert!(report.all_ok());
+    let i = t.begin(activate);
+    assert!(i.awaits_first_rtp());
+    assert!(t.sent(i.token).is_empty());
+    (t, i)
+}
+
+#[test]
+fn the_first_rtp_and_both_verdicts_share_the_original_answer_deadline() {
+    for (owner, own, peer) in [
+        (ONE, "ipc0 1605/3 0600", "ipc1 1605/3 0608"),
+        (TWO, "ipc1 1605/3 0608", "ipc0 1605/3 0600"),
+    ] {
+        // The first packet has 5 s: its voice helper starts with this command.
+        for wait in [1_500_000_000, 4_999_999_999, 5_000_000_000, 6_999_999_999] {
+            for result in [Verdict::FirstRtp, Verdict::Accepted, Verdict::Refused] {
+                let (mut t, i) = armed_receive(owner);
+                let token = i.token;
+                let until = t.now + 5_000_000_000;
+                assert_eq!(t.driver.deadline_ns(), Some(until));
+                let foreign = format!("80 123 {peer}");
+                let stale = format!("{} 125 {own}", t.seq);
+                for line in [&foreign, &stale] {
+                    assert!(t.pump(Some(cp::Event::Record { token, line })).is_empty());
+                    assert_eq!(t.driver.deadline_ns(), Some(until));
+                }
+                t.now += wait;
+                let out = if result == Verdict::FirstRtp {
+                    let line = format!("81 126 {own}");
+                    t.pump(Some(cp::Event::Record { token, line: &line }))
+                } else {
+                    t.receipt(&i, result == Verdict::Accepted)
+                };
+                if t.now < until {
+                    let r = report(out, 2);
+                    assert_eq!(r.results().next().unwrap().verdict, result);
+                    assert_eq!(r.all_ok(), result != Verdict::Refused);
+                    assert_eq!(t.driver.uncertain(), None);
+                } else {
+                    assert!(matches!(
+                        one(out),
+                        Output::Failed {
+                            serial: 2,
+                            error: Error::Timeout,
+                            uncertain: true
+                        }
+                    ));
+                    assert_eq!(t.driver.uncertain_step(), Some(token));
+                }
+            }
+        }
+        let (mut t, i) = armed_receive(owner);
+        assert!(matches!(
+            one(t.due()),
+            Output::Failed {
+                serial: 2,
+                error: Error::Timeout,
+                uncertain: true
+            }
+        ));
+        assert_eq!(t.driver.uncertain_step(), Some(i.token));
+    }
+}
+
 fn preceding(p: &cp::Profile) -> [(cp::Plan, u8); 7] {
     [
         (cp::ims_state(Registration::ApplicationStart, 0).unwrap(), 1),

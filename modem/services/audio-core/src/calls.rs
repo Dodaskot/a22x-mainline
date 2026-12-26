@@ -59,17 +59,26 @@ pub struct Calls<'a> {
     pub multi_pending: Option<Id>,
     pub multi_closing: bool,
     pub multi_draining: bool,
+    /// The other side holds the active call and must not hear the user.
+    pub peer_hold: bool,
 }
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct View {
     pub active: Option<Call>,
+    /// The only call, and a headset may have it: answered, or the other side
+    /// is ringing. Its sound is there before the first word.
+    pub lead: Option<Id>,
+    /// Picked up, but awaiting a line-bound media receipt.
+    pub receiving: Option<Id>,
+    pub volte: bool,
     pub awake: bool,
     pub talk: bool,
     pub ringback: bool,
     pub solo: bool,
     pub busy: bool,
     pub switching: bool,
+    pub peer_hold: bool,
 }
 
 impl Calls<'_> {
@@ -124,6 +133,8 @@ impl Calls<'_> {
                 }
                 _ => false,
             });
+        let ringing = current.filter(|c| c.phase == RingingOut);
+        let lead = active.or(ringing).filter(|_| count == 1).map(|c| c.id);
         let switching = active.is_some_and(|c| match c.bearer {
             Bearer::Cs => self.cs_action || self.cs_closing || c.closing,
             Bearer::Ims => self.cs_action || c.closing,
@@ -131,10 +142,13 @@ impl Calls<'_> {
         });
         Ok(View {
             active,
+            lead,
+            receiving: None,
+            volte,
             awake: count != 0,
             talk,
             ringback,
-            solo: count == 1 && active.is_some(),
+            solo: lead.is_some(),
             busy: self.cs_action
                 || self.cs_closing
                 || self.multi_pending.is_some()
@@ -142,6 +156,7 @@ impl Calls<'_> {
                 || self.multi_draining
                 || closing,
             switching,
+            peer_hold: self.peer_hold && active.is_some(),
         })
     }
 }

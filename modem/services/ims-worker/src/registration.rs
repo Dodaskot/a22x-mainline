@@ -9,7 +9,14 @@ use crate::{
 use std::net::Ipv6Addr;
 
 pub const EXPIRES: u32 = 7200;
+/// Leave a full half-range for the lifetime of one worker, including
+/// confirmations, refreshes and withdrawal. Reject an exhausted binding.
+pub const MAX_TICKET_FLOOR: u64 = u64::MAX / 2;
 pub const RETRY: [u64; 6] = [30, 60, 120, 300, 600, 900];
+/// A card which the network has never accepted since the start of this
+/// owner has these tries and then one an hour. Its operator may have no IMS
+/// at all, or not for this card. A new bearer still starts at once.
+pub const UNKNOWN_CARD: u64 = 3600;
 pub const CHECK: u64 = 10 * SECOND;
 pub const READY_RADIO_RECHECK: u64 = SECOND / 10;
 const GRACE: u64 = 45;
@@ -96,6 +103,9 @@ pub enum ResultOf {
     Confirmed,
     Withdrawn,
     Refused,
+    /// This phone could not do it just now, and nothing has left it. What
+    /// the network granted before still stands.
+    Later,
     /// Ambiguous execution. Do not retry on the same bearer.
     Unknown,
 }
@@ -176,11 +186,17 @@ pub struct State<S> {
     first: bool,
     until: u64,
     refresh: u64,
+    /// How often in a row this phone itself has put the renewal off.
+    put_off: u32,
+    /// When a sleeping phone may be woken for it all the same.
+    rouse: u64,
     cs_until: Option<u64>,
     radio_check: Option<u64>,
     marker_check: u64,
     lease: Option<Lease>,
     failures: usize,
+    /// The network has accepted this card at least once.
+    accepted: bool,
     retry: u64,
     checked: Option<u64>,
     hold: Option<Session>,
@@ -195,14 +211,23 @@ pub struct State<S> {
 
 impl<S: Store> State<S> {
     pub fn new(owner: Binding, clock: Clock, store: S) -> std::io::Result<Self> {
-        if owner.generation == 0 {
+        Self::after_ticket(owner, clock, store, 0)
+    }
+
+    pub(crate) fn after_ticket(
+        owner: Binding,
+        clock: Clock,
+        store: S,
+        floor: u64,
+    ) -> std::io::Result<Self> {
+        if owner.generation == 0 || floor > MAX_TICKET_FLOOR {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         Ok(Self {
             owner,
             marker: Marker::new(store, owner.slot, clock.boot_ns)?,
             phase: Phase::Idle,
-            serial: 0,
+            serial: floor,
             epoch: 0,
             last: clock,
             network: Network::default(),
@@ -213,11 +238,14 @@ impl<S: Store> State<S> {
             first: true,
             until: 0,
             refresh: 0,
+            put_off: 0,
+            rouse: 0,
             cs_until: None,
             radio_check: None,
             marker_check: 0,
             lease: None,
             failures: 0,
+            accepted: false,
             retry: 0,
             checked: None,
             hold: None,
@@ -271,8 +299,13 @@ impl<S: Store> State<S> {
             }
             None => self.online(),
         };
-        (granted && self.refresh < self.until && self.refresh > self.last.boot_ns)
-            .then_some(self.refresh)
+        // The short pauses after a "not now" are for a phone which is awake.
+        let at = if self.put_off > 0 {
+            self.rouse
+        } else {
+            self.refresh
+        };
+        (granted && at < self.until && at > self.last.boot_ns).then_some(at)
     }
 
     fn same(&self) -> bool {
@@ -405,7 +438,13 @@ impl<S: Store> State<S> {
                 reason,
                 Reason::SessionChanged | Reason::Expired | Reason::Stopped
             ) {
-                self.retry = self.last.after(RETRY[self.failures.min(RETRY.len() - 1)]);
+                let last = if self.accepted {
+                    RETRY[RETRY.len() - 1]
+                } else {
+                    UNKNOWN_CARD
+                };
+                let delay = RETRY.get(self.failures).copied().unwrap_or(last);
+                self.retry = self.last.after(delay);
             }
             self.failures = self.failures.saturating_add(1);
         }
@@ -524,6 +563,7 @@ impl<S: Store> State<S> {
                     self.failed(ticket.kind, true, out);
                     return Ok(());
                 }
+                self.put_off = 0;
                 let keep_idle = ticket.kind == Kind::Refresh
                     && !voice
                     && self.same()
@@ -566,6 +606,7 @@ impl<S: Store> State<S> {
                 if self.same() && self.network.lte {
                     self.phase = Phase::Online;
                     self.failures = 0;
+                    self.accepted = true;
                     out.push(Action::Registered { epoch: self.epoch });
                 } else {
                     self.lost(Reason::SessionChanged, out);
@@ -576,7 +617,29 @@ impl<S: Store> State<S> {
                 self.finish_marker(true, out);
                 self.close(out);
             }
-            (_, ResultOf::Unknown | ResultOf::Refused) => {
+            // On 24.12. such a refusal of our own service ended a sound
+            // registration, one hour old. It lasts until its own end, and
+            // there is half of its time left for the renewal.
+            (Kind::Refresh, ResultOf::Later) if clock.boot_ns < self.until => {
+                self.pending = None;
+                if self.marker.confirmed(clock.boot_ns, self.until).is_err() {
+                    out.push(Action::MarkerFault);
+                    self.failed(ticket.kind, false, out);
+                    return Ok(());
+                }
+                self.wake(None, out);
+                self.refresh = clock.after(1 << self.put_off.min(5));
+                self.put_off = self.put_off.saturating_add(1);
+                // Asleep, it waits for half of the time which is left. That
+                // is a handful of wakes until the end of the grant.
+                let left = self.until - clock.boot_ns;
+                self.rouse = if left > 120 * SECOND {
+                    clock.boot_ns + left / 2
+                } else {
+                    0
+                };
+            }
+            (_, ResultOf::Unknown | ResultOf::Refused | ResultOf::Later) => {
                 self.pending = None;
                 self.failed(ticket.kind, matches!(result, ResultOf::Unknown), out);
             }

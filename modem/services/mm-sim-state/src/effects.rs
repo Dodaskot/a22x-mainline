@@ -195,6 +195,24 @@ impl State {
         }
     }
 
+    /// Withdraw only a finished SIM1 inspection whose peer is no longer
+    /// current. No Begin may be pending, dispatched or in doubt. Keep the
+    /// attempted witness so the owner alone decides whether to rearm it.
+    pub fn discard_primary_inspection(&mut self, owner: Binding) -> bool {
+        if owner.slot != Slot::One
+            || !self.idle(Slot::One)
+            || !self.current(owner).is_ok_and(|v| !v.identity.received)
+        {
+            return false;
+        }
+        let lane = &mut self.lanes[Slot::One as usize];
+        if !matches!(lane.lookup, Lookup::Inspected(..)) {
+            return false;
+        }
+        lane.lookup = Lookup::Done;
+        true
+    }
+
     /// Look at the same card again. Only for a caller that knows that its
     /// lookup never handed a request to the modem. An open ticket, a running
     /// read, an unknown result or a received identity stays as it is.
@@ -526,6 +544,51 @@ impl State {
             return Ok(None);
         }
         self.schedule(v, ussd_waiting, now_ns)
+    }
+
+    /// The home network of the primary card, as an earlier MM owner of the
+    /// same modem run read it for the same card event. The kernel answers
+    /// one lookup per card and modem run, so after a restart of MM alone
+    /// this is the only way back to it. Nothing is sent. False if the line
+    /// already knows its home, belongs to another run or card, or has a
+    /// lookup of its own open.
+    pub fn restore_home(
+        &mut self,
+        owner: Binding,
+        run_ns: u64,
+        witness: Witness,
+        home: Home,
+    ) -> Result<bool> {
+        if owner.slot != Slot::One {
+            return Err(Error::InvalidArgs);
+        }
+        let v = self.current(owner)?;
+        let slot = Slot::One as usize;
+        if v.identity.received
+            || v.run_ns != run_ns
+            || v.witness != witness
+            || !v.unlocked()
+            // Only an open lookup of this card stands in the way; an export
+            // of its SIM object or another action does not.
+            || [self.lanes[slot].uncertain, self.lanes[slot].pending, self.lanes[slot].dispatched]
+                .iter()
+                .flatten()
+                .any(|t| t.effect.lookup())
+            || !matches!(self.lanes[slot].lookup, Lookup::Idle | Lookup::Done)
+        {
+            return Ok(false);
+        }
+        let lane = &mut self.lanes[slot];
+        lane.view = Some(View {
+            identity: Identity {
+                received: true,
+                home: Some(home),
+            },
+            ..v
+        });
+        lane.lookup = Lookup::Done;
+        lane.attempted = Some(witness);
+        Ok(true)
     }
 
     pub fn sim2_home_fallback(

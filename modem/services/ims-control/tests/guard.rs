@@ -441,3 +441,46 @@ fn reservation_interrupted_before_issue_still_matches_service_decline() {
     c.reconcile(step, Outcome::Rejected).unwrap();
     assert!(c.drained());
 }
+
+/// A channel which runs already is stopped first, in the same plan.
+#[test]
+fn every_step_of_a_restarted_channel_passes() {
+    let mut c = Control::new(ONE).unwrap();
+    let mut state = cp::State::new(ONE);
+    let mut seq = 10;
+    for (serial, count) in [(1, 7), (2, 12)] {
+        let mut intent = state.prepare(ONE, serial, 0, started(ONE)).unwrap();
+        let mut steps = 0;
+        let report = loop {
+            let step = reserve(&mut c, 0, action(ONE, Output::Cp(intent)));
+            let issued = c.authorize(step, 0, 0, seq).unwrap().intent;
+            let Ok(Input::Cp(sent)) = c.submitted(step, 0, Outcome::Confirmed) else {
+                panic!()
+            };
+            assert!(matches!(
+                state.observe(ONE, 0, sent),
+                Ok(cp::Update::Pending)
+            ));
+            seq += 1;
+            steps += 1;
+            let line = ack(&issued, seq, true);
+            let Ok(Input::Cp(answer)) = c.record(step, 0, &line) else {
+                panic!()
+            };
+            match state.observe(ONE, 0, answer).unwrap() {
+                cp::Update::Next(next) => intent = next,
+                cp::Update::Complete(report) => break report,
+                cp::Update::Pending => panic!(),
+            }
+        };
+        assert!(report.all_ok());
+        assert_eq!(steps, count);
+        let key = Key {
+            binding: ONE,
+            serial,
+        };
+        let done = action(ONE, Output::ControlReceipt { key, report });
+        assert!(matches!(c.accept(0, done), Ok(Effect::Receipt(_))));
+        assert!(c.drained());
+    }
+}

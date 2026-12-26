@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! ESP in transport mode without encryption (RFC 4303, TS 33.203 Annex H).
+//! ESP in transport mode (RFC 4303, TS 33.203 Annex H), with AES-CBC or
+//! without encryption.
 //! The kernel of this phone has no ESP, so the security associations of a
 //! registration live here. No socket, clock or entropy is used.
 use crate::{
+    aes::{Aes, BLOCK},
     hash::{hmac, Md5, Sha1},
     secret::Secret,
 };
-use std::{collections::HashMap, net::Ipv6Addr};
+use std::{borrow::Cow, collections::HashMap, net::Ipv6Addr};
 
 pub(crate) const TCP: u8 = 6;
 pub(crate) const UDP: u8 = 17;
@@ -19,7 +21,7 @@ pub enum Integrity {
     Md5,
 }
 
-fn checksum(parts: &[&[u8]]) -> u16 {
+pub(crate) fn checksum(parts: &[&[u8]]) -> u16 {
     let (mut sum, mut high) = (0u64, true);
     for &b in parts.iter().copied().flatten() {
         sum += u64::from(b) << if high { 8 } else { 0 };
@@ -31,7 +33,8 @@ fn checksum(parts: &[&[u8]]) -> u16 {
     !(sum as u16)
 }
 
-/// One UDP datagram with its IPv6 pseudo header checksum.
+/// One UDP datagram with its pseudo header checksum. The one of IPv4 is the
+/// same: a mapped address only adds 0xffff, which is zero in this sum.
 pub(crate) fn udp(
     from: Ipv6Addr,
     to: Ipv6Addr,
@@ -86,8 +89,8 @@ impl Window {
 
 /// A verified payload. Nothing outside the integrity check is exposed.
 pub(crate) enum Payload<'a> {
-    Udp(&'a [u8]),
-    Tcp(&'a [u8]),
+    Udp(Cow<'a, [u8]>),
+    Tcp(Cow<'a, [u8]>),
 }
 
 /// All associations of one registration share the integrity key. Inbound
@@ -95,6 +98,7 @@ pub(crate) enum Payload<'a> {
 pub(crate) struct Esp {
     integrity: Integrity,
     key: Secret<20>,
+    cipher: Option<Aes>,
     inbound: [(u32, Window); 2],
     sent: HashMap<u32, u32>,
 }
@@ -108,11 +112,18 @@ impl Esp {
         let this = Self {
             integrity,
             key: Secret::new(&key),
+            cipher: None,
             inbound: inbound.map(|spi| (spi, Window::default())),
             sent: HashMap::new(),
         };
         crate::secret::wipe(&mut key);
         this
+    }
+
+    /// AES-CBC with CK as its key (TS 33.203 Annex I).
+    pub(crate) fn encrypted(mut self, ck: &[u8; 16]) -> Self {
+        self.cipher = Aes::new(ck);
+        self
     }
 
     fn tag(&self, data: &[u8]) -> [u8; ICV] {
@@ -135,13 +146,26 @@ impl Esp {
     pub(crate) fn seal(&mut self, spi: u32, protocol: u8, inner: &[u8]) -> Option<Vec<u8>> {
         let sequence = self.sent.entry(spi).or_default();
         *sequence = sequence.checked_add(1)?;
-        let pad = (inner.len() + 2).wrapping_neg() % 4;
-        let mut out = Vec::with_capacity(8 + inner.len() + pad + 2 + ICV);
+        let align = if self.cipher.is_some() { BLOCK } else { 4 };
+        let pad = (inner.len() + 2).wrapping_neg() % align;
+        let mut out = Vec::with_capacity(8 + BLOCK + inner.len() + pad + 2 + ICV);
         out.extend_from_slice(&spi.to_be_bytes());
         out.extend_from_slice(&sequence.to_be_bytes());
+        let mut iv = [0; BLOCK];
+        if let Some(aes) = &self.cipher {
+            // Unpredictable and never repeated: the encrypted number of the
+            // packet (NIST SP 800-38A, appendix C).
+            iv[..8].copy_from_slice(&out);
+            aes.seal(&[0; BLOCK], &mut iv);
+            out.extend_from_slice(&iv);
+        }
+        let start = out.len();
         out.extend_from_slice(inner);
         out.extend((1..=pad).map(|n| n as u8));
         out.extend_from_slice(&[pad as u8, protocol]);
+        if let Some(aes) = &self.cipher {
+            aes.seal(&iv, &mut out[start..]);
+        }
         let tag = self.tag(&out);
         out.extend_from_slice(&tag);
         Some(out)
@@ -168,9 +192,21 @@ impl Esp {
         if std::hint::black_box(differs) != 0 {
             return None;
         }
+        let body = match &self.cipher {
+            None => Cow::Borrowed(&body[8..]),
+            Some(aes) => {
+                let (iv, text) = body[8..].split_first_chunk::<BLOCK>()?;
+                if text.is_empty() || text.len() % BLOCK != 0 {
+                    return None;
+                }
+                let mut text = text.to_vec();
+                aes.open(iv, &mut text);
+                Cow::Owned(text)
+            }
+        };
         let (pad, protocol) = (usize::from(body[body.len() - 2]), body[body.len() - 1]);
         let end = (body.len() - 2).checked_sub(pad)?;
-        if end < 16
+        if end < 8
             || !body[end..body.len() - 2]
                 .iter()
                 .zip(1..)
@@ -179,14 +215,21 @@ impl Esp {
             return None;
         }
         let payload = match protocol {
-            UDP if usize::from(u16::from_be_bytes([body[12], body[13]])) == end - 8 => {
-                Payload::Udp(&body[16..end])
+            UDP if usize::from(u16::from_be_bytes([body[4], body[5]])) == end => {
+                Payload::Udp(part(body, 8..end))
             }
-            TCP if tcp(spi, &body[8..end]) => Payload::Tcp(&body[8..end]),
+            TCP if tcp(spi, &body[..end]) => Payload::Tcp(part(body, 0..end)),
             _ => return None,
         };
         let window = self.inbound.iter_mut().find(|s| s.0 == spi)?;
         window.1.accept(sequence).then_some(payload)
+    }
+}
+
+fn part(body: Cow<'_, [u8]>, range: std::ops::Range<usize>) -> Cow<'_, [u8]> {
+    match body {
+        Cow::Borrowed(b) => Cow::Borrowed(&b[range]),
+        Cow::Owned(b) => Cow::Owned(b[range].to_vec()),
     }
 }
 
@@ -198,6 +241,36 @@ mod tests {
 
     fn any(_: u32, _: &[u8]) -> bool {
         true
+    }
+
+    #[test]
+    fn encrypted_packets_open_only_with_both_keys_and_unchanged() {
+        const CK: [u8; 16] = *b"synthetic-ck-001";
+        let new = |ck: &[u8; 16], spi| Esp::new(Integrity::Sha1, &IK, spi).encrypted(ck);
+        let (mut ours, mut peer) = (new(&CK, [10, 20]), new(&CK, [30, 40]));
+        let ip = "2001:db8::1".parse().unwrap();
+        let mut ivs = std::collections::HashSet::new();
+        for n in 0..40 {
+            let payload = vec![b'x'; n];
+            let inner = udp(ip, ip, (5, 6), &payload).unwrap();
+            let packet = peer.seal(20, UDP, &inner).unwrap();
+            // SPI, number, IV, whole blocks, ICV; and nothing in the clear.
+            assert_eq!((packet.len() - 8 - ICV) % BLOCK, 0);
+            assert!(!packet.windows(inner.len()).any(|w| w == inner));
+            assert!(ivs.insert(packet[8..24].to_vec()));
+            for i in 0..packet.len() {
+                let mut bad = packet.clone();
+                bad[i] ^= 1;
+                assert!(ours.open(&bad, any).is_none());
+                assert!(ours.open(&packet[..i], any).is_none());
+            }
+            // Another CK gives no valid padding, null no valid header.
+            assert!(new(&IK, [10, 20]).open(&packet, any).is_none());
+            let mut null = Esp::new(Integrity::Sha1, &IK, [10, 20]);
+            assert!(null.open(&packet, any).is_none());
+            assert!(matches!(ours.open(&packet, any), Some(Payload::Udp(p)) if p == payload));
+            assert!(ours.open(&packet, any).is_none());
+        }
     }
 
     #[test]
@@ -289,6 +362,18 @@ mod tests {
             Some(Payload::Tcp(_))
         ));
         assert!(ours.open(&packet, any).is_none());
+    }
+
+    #[test]
+    fn a_mapped_address_gives_the_checksum_of_ipv4() {
+        let (a, b) = ([192, 0, 2, 1], [198, 51, 100, 7]);
+        let ip = |v: [u8; 4]| std::net::Ipv4Addr::from(v).to_ipv6_mapped();
+        for payload in [&b""[..], b"x", b"REGISTER", &[0xff; 1199]] {
+            let inner = udp(ip(a), ip(b), (5061, 5062), payload).unwrap();
+            // RFC 768: the pseudo header, then the datagram with its sum.
+            let length = (inner.len() as u16).to_be_bytes();
+            assert_eq!(checksum(&[&a, &b, &[0, UDP], &length, &inner]), 0);
+        }
     }
 
     #[test]

@@ -147,6 +147,16 @@ def dialog_case(scope, lane, name, invite, commands):
     def clock():
         return now / 1000
 
+    # The one deliberate difference: Python answered a peer's hold with
+    # sendrecv. An answered call now mirrors the direction (RFC 3264 6.1).
+    def answered(ims, offer, ready):
+        body = scope["answer_sdp"](ims, offer, ready)
+        if name == "held":
+            for ours, theirs in (("sendonly", "recvonly"), ("inactive", "inactive")):
+                if f"a={ours}\r\n" in offer:
+                    body = body.replace("a=sendrecv\r\n", f"a={theirs}\r\n")
+        return body
+
     def prepare(_):
         transcript.append("prepare")
         if name == "cancel-prepare":
@@ -219,7 +229,7 @@ def dialog_case(scope, lane, name, invite, commands):
         log=noop, mt_clock=clock, elapsed=clock, say=lambda text: transcript.append("say " + text),
         report_offer=noop, report_mt_timing=noop, arrival=noop,
         cancel_codes=lambda request: (None, None), cancel_relation=noop, RING_MAX=120,
-        vi=SimpleNamespace(answer_sdp=scope["answer_sdp"]),
+        vi=SimpleNamespace(answer_sdp=answered),
         I_=SimpleNamespace(header=scope["header"], headers=scope["headers"]),
     )
     service = type("Service", (), {k: scope[k] for k in ("reply", "bye", "incoming")})()

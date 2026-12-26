@@ -6,8 +6,14 @@
 //! Identity, media and SIP values must stay on the private control path.
 #![forbid(unsafe_code)]
 
+// The one address type of the service, see there.
+#[allow(dead_code)]
+#[path = "../../ims-core/src/address.rs"]
+mod address;
 mod audio;
 mod commands;
+mod conference;
+mod dialing;
 mod inbound;
 mod leg;
 mod sip;
@@ -23,6 +29,9 @@ use std::net::Ipv6Addr;
 use std::sync::Arc;
 
 pub use a22x_telephony::{subscription::Binding, Error};
+use conference::Conference;
+pub use dialing::DialEvent;
+use dialing::Dialing;
 use leg::{Dialog, Leg, Phase};
 use timers::{Cache, Change, Repeat, Retry};
 
@@ -43,6 +52,17 @@ pub struct Config {
     pub contact: String,
     pub server: String,
     pub ringing_ns: u64,
+}
+
+/// The path of this state's own requests.
+struct Path {
+    me: Ipv6Addr,
+    port: u16,
+    contact: String,
+    server: String,
+    ringing_ns: u64,
+    /// Choose TCP for a request that would not fit into one datagram.
+    adaptive: bool,
 }
 
 /// Only an already confirmed primary call can be handed off. Its media is
@@ -90,6 +110,16 @@ impl Delivery {
     }
 }
 
+/// Outcome of a media start. Pending is for an owner that queues the plan
+/// and later gives the final result to [State::media_result]. Until then the
+/// state admits no further input except a stop.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Acquired {
+    Ready,
+    Refused,
+    Pending,
+}
+
 /// The SDP is the negotiated answer, regardless of which side called first.
 pub struct Media<'a> {
     pub number: &'a str,
@@ -106,12 +136,31 @@ pub trait Control {
     fn random(&mut self) -> u64;
     /// Use the incoming-call SDP implementation with version 1 and ready=true.
     fn answer_sdp(&mut self, me: Ipv6Addr, sdp_id: u64, offer: &str) -> Result<String>;
+    /// Answer an offer inside a conversation with the codec of `current`. An
+    /// owner without this keeps to the formats of the first answer.
+    fn answer_update(
+        &mut self,
+        _me: Ipv6Addr,
+        _origin: (u64, u64),
+        _offer: &str,
+        _current: &str,
+    ) -> Result<String> {
+        Err(Error::Unsupported)
+    }
     fn send(&mut self, packet: &str) -> Delivery;
     fn answer(&mut self, packet: &str) -> Delivery;
     fn replay(&mut self, packet: &str) -> Delivery;
     /// Strict prepare, start and call-list update. A false result still
     /// requires release, so the adapter must not attempt cleanup twice.
     fn acquire(&mut self, media: Media<'_>) -> bool;
+    /// A synchronous owner keeps this default.
+    fn acquire_media(&mut self, media: Media<'_>) -> Acquired {
+        if self.acquire(media) {
+            Acquired::Ready
+        } else {
+            Acquired::Refused
+        }
+    }
     /// Strict release. False permanently fences this state from new media.
     fn release(&mut self) -> bool;
     fn clear_call_list(&mut self);
@@ -124,6 +173,8 @@ pub trait Control {
     /// Private control line without a trailing newline. Never log this value.
     fn line(&mut self, line: &str);
     fn idle_request(&mut self, message: &str);
+    /// This INVITE of a new caller got 486 without becoming a call here.
+    fn caller_refused(&mut self, _invite: &str) {}
     fn binding_loss(&self) -> bool;
     fn dialog_rejected(&self, identity: &str) -> bool;
     /// Only a CANCEL already queued for this INVITE may be returned.
@@ -150,6 +201,7 @@ impl Key {
         let position = match position {
             "1" => 1,
             "2" => 2,
+            "3" => 3,
             _ => return None,
         };
         // Exact spelling is significant. In particular 1-01 is not 1-1.
@@ -169,6 +221,11 @@ impl std::fmt::Display for Key {
     }
 }
 
+/// The caller's number, or an empty string if it is withheld or unusable.
+pub fn caller(invite: &str) -> &str {
+    sip::display_number(invite)
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Action {
     Accept,
@@ -177,11 +234,28 @@ enum Action {
     Hold,
 }
 
+/// What the end of a queued media start continues.
+#[derive(Clone, Copy)]
+enum Start {
+    Answer(Key),
+    Resume(Key),
+    /// The peer moved the stream of the call that already has the audio.
+    Renew(Key),
+}
+
+impl Start {
+    fn key(self) -> Key {
+        match self {
+            Self::Answer(key) | Self::Resume(key) | Self::Renew(key) => key,
+        }
+    }
+}
+
 /// A single worker owns this state for the lifetime of a single binding.
 /// Create a new state when the binding changes. Preserve [State::serial].
 pub struct State {
     owner: Binding,
-    config: Config,
+    config: Path,
     serial: u64,
     now: u64,
     running: bool,
@@ -198,6 +272,18 @@ pub struct State {
     byes: Vec<Repeat>,
     /// In-dialog probe interval; 0 turns the probe off.
     probe_ns: u64,
+    starting: Option<Start>,
+    dialing: Option<Dialing>,
+    conference: Option<Conference>,
+    /// The address of the server which the owner gave with the last join.
+    server: String,
+    /// The conversation that a refused conference returns to.
+    back: Option<Key>,
+    /// The accepted or requested call that follows a peer which left while
+    /// it was being put on hold.
+    follow: Option<Key>,
+    auto_return: bool,
+    legacy: bool,
 }
 
 impl State {
@@ -212,7 +298,14 @@ impl State {
         }
         Ok(Self {
             owner: binding,
-            config,
+            config: Path {
+                me: config.me,
+                port: config.pc,
+                contact: config.contact,
+                server: config.server,
+                ringing_ns: config.ringing_ns,
+                adaptive: false,
+            },
             serial: last_serial,
             now: 0,
             running: false,
@@ -228,6 +321,14 @@ impl State {
             ended: Cache::new(),
             byes: Vec::new(),
             probe_ns: PROBE,
+            starting: None,
+            dialing: None,
+            conference: None,
+            server: String::new(),
+            back: None,
+            follow: None,
+            auto_return: false,
+            legacy: false,
         })
     }
 
@@ -240,6 +341,35 @@ impl State {
                 .probe
                 .and((interval_ns > 0).then(|| self.now.saturating_add(interval_ns)));
         }
+    }
+
+    /// Requests inside a dialog name the protected server port in Via, where
+    /// the proxy sends its responses (TS 24.229 5.1.2A.1.1), and use TCP
+    /// when they are too long for a datagram (RFC 3261 18.1.1). Config.pc
+    /// alone keeps the client port of the original worker.
+    pub fn protected_server(&mut self, port: u16) -> Result {
+        if port == 0 {
+            return Err(Error::InvalidArgs);
+        }
+        self.config.port = port;
+        self.config.adaptive = true;
+        Ok(())
+    }
+
+    /// After the other side ends the conversation, the held call normally
+    /// waits for the user (Telecom with CAPABILITY_SUPPORT_HOLD). An owner
+    /// without a resume control has to ask for the automatic return.
+    pub fn return_after_remote(&mut self, automatic: bool) {
+        self.auto_return = automatic;
+    }
+
+    /// The exact rules of the original Python worker. Only its parity replay
+    /// needs them: no probe, a return after every end, and no negotiation of
+    /// a hold that the other side requests.
+    pub fn legacy_rules(&mut self) {
+        self.probe_interval(0);
+        self.auto_return = true;
+        self.legacy = true;
     }
 
     pub fn active(&self) -> bool {
@@ -297,7 +427,7 @@ impl State {
     }
 
     fn alive(&self, key: Option<Key>) -> Option<Key> {
-        key.filter(|key| self.leg(*key).is_some())
+        key.filter(|key| self.leg(*key).is_some() || self.calling(*key))
     }
 
     fn add(&mut self, mut leg: Leg) {
@@ -372,7 +502,7 @@ impl State {
             Err(_) => self.shutdown("failed-service", false, io),
             Ok(()) => {}
         }
-        if self.legs.is_empty() {
+        if self.legs.is_empty() && self.dialing.is_none() {
             self.finish(io);
         }
         result
@@ -389,7 +519,11 @@ impl State {
         io: &mut dyn Control,
         step: impl FnOnce(&mut Self, &mut dyn Control) -> Result,
     ) -> Result {
-        self.transition(binding, now_ns, io, |state, io| {
+        if self.starting.is_some() {
+            return Err(Error::InProgress);
+        }
+        let mut blocked = false;
+        let result = self.transition(binding, now_ns, io, |state, io| {
             if state.deadline_ns().is_some_and(|due| due <= state.now)
                 || state
                     .legs
@@ -397,12 +531,21 @@ impl State {
                     .any(|leg| io.dialog_rejected(&leg.identity))
             {
                 state.advance(io)?;
-                if state.legs.is_empty() {
+                if state.starting.is_some() {
+                    // The input itself was not consumed.
+                    blocked = true;
+                    return Ok(());
+                }
+                if state.legs.is_empty() && state.dialing.is_none() {
                     return Ok(());
                 }
             }
             step(state, io)
-        })
+        });
+        if blocked {
+            return Err(Error::InProgress);
+        }
+        result
     }
 
     /// Value is the exact remainder after the controller's "multi " prefix.
@@ -435,7 +578,34 @@ impl State {
         self.input(binding, now_ns, io, |state, io| state.receive(message, io))
     }
 
+    /// The final result of a Pending [Control::acquire_media].
+    pub fn media_result(
+        &mut self,
+        binding: Binding,
+        now_ns: u64,
+        started: bool,
+        io: &mut dyn Control,
+    ) -> Result {
+        if self.starting.is_none() {
+            return Err(Error::Stale);
+        }
+        self.transition(binding, now_ns, io, |state, io| {
+            let start = state.starting.take().ok_or(Error::Stale)?;
+            state.started(start, started, io)
+        })
+    }
+
+    /// A queued release was refused. Two calls could share the channel, so
+    /// this state never starts audio again and ends its calls.
+    pub fn media_lost(&mut self, binding: Binding, now_ns: u64, io: &mut dyn Control) -> Result {
+        self.starting = None;
+        self.transition(binding, now_ns, io, |_, _| Err(Error::Rejected))
+    }
+
     pub fn tick(&mut self, binding: Binding, now_ns: u64, io: &mut dyn Control) -> Result {
+        if self.starting.is_some() {
+            return Err(Error::InProgress);
+        }
         self.transition(binding, now_ns, io, Self::advance)
     }
 
@@ -475,6 +645,9 @@ impl State {
         self.change = None;
         self.retry = None;
         self.playing = None;
+        self.follow = None;
+        self.conference = None;
+        self.back = None;
         self.replies.clear();
         self.acks.clear();
         self.ended.clear();

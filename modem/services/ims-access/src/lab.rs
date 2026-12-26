@@ -2,19 +2,19 @@
 //! A registrar with its own ESP and a SIM, in memory. Only for tests of the
 //! service which embeds this crate. Never part of a service build.
 use crate::{
-    digest::Digest,
+    digest::{Digest, Version},
     esp::{self, Esp, Integrity, Payload, UDP},
     hash::base64_encode,
     sip, Entropy, EquipmentError, Error, Fault, Modem, Net, Opening, Query, RadioGeneration,
-    Receipt, Reply, Result, Sensitive, Socket,
+    Receipt, Reply, Result, Sensitive, Socket, Stream, Tunnel,
 };
 use std::{
     cell::RefCell,
-    io::{self, ErrorKind},
-    net::Ipv6Addr,
+    io::{self, ErrorKind, Read, Write},
+    net::{Ipv6Addr, SocketAddrV6},
     os::{
         fd::{AsRawFd, RawFd},
-        unix::net::UnixDatagram,
+        unix::net::{UnixDatagram, UnixStream},
     },
     rc::Rc,
 };
@@ -42,6 +42,46 @@ impl Socket for Wire {
 struct Ends {
     offer: Option<(Ipv6Addr, Ipv6Addr, UnixDatagram)>,
     esp: Option<(Ipv6Addr, Ipv6Addr, UnixDatagram)>,
+    plain: Option<UnixDatagram>,
+    /// Connections of the phone, each with what has not been read as a whole
+    /// message yet.
+    clients: Vec<(UnixStream, Vec<u8>)>,
+}
+
+/// The phone's end of a connection. The far one does its own TCP.
+struct Dial(UnixStream);
+
+impl Opening for Dial {
+    fn poll(&mut self) -> Option<io::Result<Box<dyn Tunnel>>> {
+        let stream = self.0.try_clone();
+        Some(stream.map(|s| Box::new(Dial(s)) as Box<dyn Tunnel>))
+    }
+}
+
+impl Tunnel for Dial {
+    fn fds(&self) -> [RawFd; 2] {
+        [self.0.as_raw_fd(); 2]
+    }
+    fn recv(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> {
+        Ok(None)
+    }
+    fn send(&mut self, _: &[u8]) -> io::Result<()> {
+        Err(ErrorKind::Unsupported.into())
+    }
+    fn accept(&mut self) -> io::Result<Option<(Box<dyn Stream>, SocketAddrV6)>> {
+        Ok(None)
+    }
+    fn client(&mut self) -> io::Result<Option<&mut dyn Stream>> {
+        Ok(Some(&mut self.0))
+    }
+}
+
+/// The first whole message of a stream, if it is there.
+fn message(read: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let head = read.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+    let text = std::str::from_utf8(&read[..head]).expect("text");
+    let body: usize = sip::header(text, "Content-Length").parse().expect("length");
+    (read.len() >= head + body).then(|| read.drain(..head + body).collect())
 }
 
 struct Network(Rc<RefCell<Ends>>);
@@ -64,6 +104,19 @@ impl Net for Network {
         self.0.borrow_mut().esp = Some((local, peer, b));
         Ok(a)
     }
+    fn plain(&mut self, _: Ipv6Addr, _: Ipv6Addr, port: u16) -> io::Result<Box<dyn Socket>> {
+        assert_eq!(port, 5062);
+        let (a, b) = pair()?;
+        self.0.borrow_mut().plain = Some(b);
+        Ok(a)
+    }
+    fn connect(&mut self, _: Ipv6Addr, _: Ipv6Addr, _: (u16, u16)) -> io::Result<Box<dyn Opening>> {
+        let (a, b) = UnixStream::pair()?;
+        a.set_nonblocking(true)?;
+        b.set_nonblocking(true)?;
+        self.0.borrow_mut().clients.push((b, Vec::new()));
+        Ok(Box::new(Dial(a)))
+    }
     fn stream(&mut self, _: Ipv6Addr, _: Ipv6Addr, _: u16) -> io::Result<Box<dyn Opening>> {
         Err(ErrorKind::Unsupported.into())
     }
@@ -82,6 +135,8 @@ struct Guard {
 pub struct Registrar {
     ends: Rc<RefCell<Ends>>,
     guards: Vec<Guard>,
+    /// Of the last challenge without associations.
+    nonce: String,
     challenges: u8,
     pub lifetime: u32,
     /// Answer the next protected REGISTER with this status instead.
@@ -90,14 +145,34 @@ pub struct Registrar {
     pub lose: u32,
     /// Method or REGISTER expiry of everything which was accepted.
     pub log: Vec<String>,
+    /// Answers requests of a call. None leaves one without an answer.
+    pub peer: Option<fn(&str) -> Option<String>>,
+    /// P-Access-Network-Info of the last accepted REGISTER.
+    pub access: String,
     /// Requests without REGISTER, as they were received.
+    /// The body of an SMS is hexadecimal here, see `octets`.
     pub requests: Vec<String>,
+    /// The same requests as octets on the wire.
+    pub octets: Vec<Vec<u8>>,
+    /// Grant without the tag of SMS over IMS.
+    pub forget_sms: bool,
+    /// Answers of the device to our own requests.
+    pub responses: Vec<String>,
+    /// The description with which a called person picks up at once.
+    pub description: Option<String>,
 }
 
 fn field(text: &str, name: &str) -> u32 {
     let at = text.find(name).expect("offer field") + name.len();
     let value = text[at..].split(';').next().unwrap_or_default();
     value.parse().expect("offer number")
+}
+
+fn domain(request: &str) -> &str {
+    request
+        .strip_prefix("REGISTER sip:")
+        .and_then(|s| s.split(' ').next())
+        .expect("request line")
 }
 
 fn reply(request: &str, status: &str, extra: &str) -> String {
@@ -125,12 +200,19 @@ impl Registrar {
         let this = Self {
             ends,
             guards: Vec::new(),
+            nonce: String::new(),
             challenges: 0,
             lifetime,
             refuse: None,
             lose: 0,
             log: Vec::new(),
+            peer: None,
+            access: String::new(),
             requests: Vec::new(),
+            octets: Vec::new(),
+            forget_sms: false,
+            responses: Vec::new(),
+            description: None,
         };
         (this, net)
     }
@@ -145,6 +227,19 @@ impl Registrar {
         let k = self.challenges;
         let nonce = base64_encode(&[[k; 16], [k ^ 0xff; 16]].concat());
         let offer = sip::header(request, "Security-Client");
+        if offer.is_empty() {
+            assert!(!request.contains("sec-agree"));
+            self.nonce = nonce.clone();
+            let domain = domain(request);
+            return reply(
+                request,
+                "401 Unauthorized",
+                &format!(
+                    "WWW-Authenticate: Digest realm=\"{domain}\",nonce=\"{nonce}\",\
+                     algorithm=AKAv1-MD5,qop=\"auth\"\r\n"
+                ),
+            );
+        }
         let spi = 0x9000 + u32::from(k) * 2;
         self.guards.push(Guard {
             esp: Esp::new(Integrity::Sha1, &[k; 16], [spi, spi + 1]),
@@ -153,10 +248,7 @@ impl Registrar {
             port_c: field(offer, "port-c=") as u16,
             nonce: nonce.clone(),
         });
-        let domain = request
-            .strip_prefix("REGISTER sip:")
-            .and_then(|s| s.split(' ').next())
-            .expect("request line");
+        let domain = domain(request);
         reply(
             request,
             "401 Unauthorized",
@@ -170,7 +262,7 @@ impl Registrar {
     }
 
     /// None for a nonce of an older challenge, which needs a new one.
-    fn authorized(&self, guard: usize, request: &str) -> bool {
+    fn authorized(&self, nonce: &str, request: &str) -> bool {
         let value = sip::header(request, "Authorization");
         let part = |name: &str| {
             let at = value.find(name).expect("credentials") + name.len();
@@ -180,10 +272,11 @@ impl Registrar {
         let expected = Digest {
             user: part("username=\""),
             realm: part("realm=\""),
-            nonce: &self.guards[guard].nonce,
+            nonce,
             uri,
             count: u32::from_str_radix(part("nc="), 16).expect("count"),
             client: u64::from_str_radix(part("cnonce=\""), 16).expect("client nonce"),
+            version: Version::One,
         }
         .register(RES, None);
         assert_eq!(value, expected, "wrong credentials");
@@ -191,8 +284,8 @@ impl Registrar {
         part("nc=") == "00000001"
     }
 
-    fn register(&mut self, guard: usize, request: &str) -> String {
-        let first = self.authorized(guard, request);
+    fn register(&mut self, nonce: &str, request: &str) -> String {
+        let first = self.authorized(nonce, request);
         if let Some(code) = self.refuse.take() {
             return reply(request, &format!("{code} Lab"), "");
         }
@@ -201,7 +294,11 @@ impl Registrar {
         }
         let expires = sip::header(request, "Expires");
         self.log.push(format!("REGISTER {expires}"));
-        let contact = sip::header(request, "Contact");
+        self.access = sip::header(request, "P-Access-Network-Info").into();
+        let mut contact = sip::header(request, "Contact").to_owned();
+        if self.forget_sms {
+            contact = contact.replace(";+g.3gpp.smsip", "");
+        }
         let extra = if expires == "0" {
             String::new()
         } else {
@@ -214,8 +311,38 @@ impl Registrar {
         reply(request, "200 OK", &extra)
     }
 
+    fn poll_clients(&mut self) {
+        let count = self.ends.borrow().clients.len();
+        for i in 0..count {
+            loop {
+                let mut buffer = [0; 4096];
+                let got = self.ends.borrow_mut().clients[i].0.read(&mut buffer);
+                match got {
+                    Ok(n) if n > 0 => {
+                        let read = &mut self.ends.borrow_mut().clients[i].1;
+                        read.extend_from_slice(&buffer[..n]);
+                    }
+                    _ => break,
+                }
+            }
+            loop {
+                let next = message(&mut self.ends.borrow_mut().clients[i].1);
+                let Some(raw) = next else { break };
+                let request = self.read(&raw);
+                if request.starts_with("SIP/2.0 ") {
+                    continue;
+                }
+                if let Some(answer) = self.answer("", request) {
+                    let stream = &mut self.ends.borrow_mut().clients[i].0;
+                    let _ = stream.write_all(answer.as_bytes());
+                }
+            }
+        }
+    }
+
     /// Read and answer everything that has arrived.
     pub fn poll(&mut self) {
+        self.poll_clients();
         let mut buffer = vec![0; 65_536];
         loop {
             let offer = {
@@ -229,6 +356,25 @@ impl Registrar {
                 }
                 let answer = self.challenge(&request);
                 if let Some((_, _, socket)) = &self.ends.borrow().offer {
+                    let _ = socket.send(answer.as_bytes());
+                }
+                continue;
+            }
+            let plain = {
+                let ends = self.ends.borrow();
+                ends.plain.as_ref().and_then(|e| e.recv(&mut buffer).ok())
+            };
+            if let Some(n) = plain {
+                let request = self.read(&buffer[..n]);
+                assert!(!request.contains("sec-agree") && !request.contains("Security-"));
+                if self.lost() {
+                    continue;
+                }
+                let nonce = self.nonce.clone();
+                let Some(answer) = self.answer(&nonce, request) else {
+                    continue;
+                };
+                if let Some(socket) = &self.ends.borrow().plain {
                     let _ = socket.send(answer.as_bytes());
                 }
                 continue;
@@ -252,21 +398,47 @@ impl Registrar {
             else {
                 panic!("unprotected packet")
             };
-            let request = String::from_utf8(text.to_vec()).expect("text");
-            if request.starts_with("SIP/2.0 ") {
-                continue;
+            let request = self.read(&text);
+            let nonce = self.guards[guard].nonce.clone();
+            if let Some(answer) = self.answer(&nonce, request) {
+                self.send(guard, false, &answer);
             }
-            let answer = if request.starts_with("REGISTER ") {
-                self.register(guard, &request)
-            } else {
-                let method = request.split(' ').next().unwrap_or_default().to_owned();
-                self.log.push(method);
-                let answer = reply(&request, "200 OK", "Expires: 600000\r\n");
-                self.requests.push(request);
-                answer
-            };
-            self.send(guard, false, &answer);
         }
+    }
+
+    /// Keeps what a body looked like on the wire.
+    fn read(&mut self, raw: &[u8]) -> String {
+        if raw.starts_with(b"MESSAGE ") {
+            self.octets.push(raw.to_vec());
+        }
+        sip::body::from_network(raw)
+    }
+
+    fn answer(&mut self, nonce: &str, request: String) -> Option<String> {
+        if request.starts_with("SIP/2.0 ") {
+            self.responses.push(request);
+            return None;
+        }
+        if request.starts_with("REGISTER ") {
+            return Some(self.register(nonce, &request));
+        }
+        let method = request.split(' ').next().unwrap_or_default().to_owned();
+        let peer = self.peer.filter(|_| method != "SUBSCRIBE");
+        let answer = match (method.as_str(), &self.description) {
+            _ if peer.is_some() => peer.and_then(|p| p(&request)),
+            ("ACK", _) => None,
+            ("INVITE", Some(body)) => {
+                let extra =
+                    "Contact: <sip:peer@example.invalid>\r\nContent-Type: application/sdp\r\n";
+                let head = reply(&request, "200 OK", extra);
+                let size = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+                Some(head.replace("Content-Length: 0\r\n\r\n", &size))
+            }
+            _ => Some(reply(&request, "200 OK", "Expires: 600000\r\n")),
+        };
+        self.log.push(method);
+        self.requests.push(request);
+        answer
     }
 
     fn lost(&mut self) -> bool {
@@ -276,6 +448,10 @@ impl Registrar {
     }
 
     fn send(&mut self, guard: usize, server: bool, text: &str) {
+        self.send_octets(guard, server, text.as_bytes());
+    }
+
+    fn send_octets(&mut self, guard: usize, server: bool, text: &[u8]) {
         let ends = self.ends.borrow();
         let Some((local, peer, socket)) = &ends.esp else {
             return;
@@ -286,15 +462,39 @@ impl Registrar {
         } else {
             (g.spi_c, (9900, g.port_c))
         };
-        let inner = esp::udp(*peer, *local, ports, text.as_bytes()).expect("size");
+        let inner = esp::udp(*peer, *local, ports, text).expect("size");
         let packet = g.esp.seal(spi, UDP, &inner).expect("sequence");
         let _ = socket.send(&packet);
     }
 
+    /// The other side of the first call ends it.
+    pub fn hang_up(&mut self) {
+        let invite = self.requests.iter().find(|r| r.starts_with("INVITE "));
+        let invite = invite.expect("a call");
+        let h = |name| sip::header(invite, name);
+        let text = format!(
+            "BYE sip:line@example.invalid SIP/2.0\r\nVia: SIP/2.0/UDP [2001:db8::2];branch=z9hG4bKend\r\n\
+             From: {};tag=remote\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: 1 BYE\r\nContent-Length: 0\r\n\r\n",
+            h("To"),
+            h("From"),
+            h("Call-ID")
+        );
+        self.request(&text);
+    }
+
     /// A request of the network on the newest association.
     pub fn request(&mut self, text: &str) {
+        self.request_octets(text.as_bytes());
+    }
+
+    /// The same for a body which is no text.
+    pub fn request_octets(&mut self, text: &[u8]) {
+        if let Some(socket) = &self.ends.borrow().plain {
+            let _ = socket.send(text);
+            return;
+        }
         let newest = self.guards.len() - 1;
-        self.send(newest, true, text);
+        self.send_octets(newest, true, text);
     }
 }
 

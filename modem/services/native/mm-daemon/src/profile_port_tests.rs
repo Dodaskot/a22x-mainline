@@ -29,6 +29,28 @@ impl Port {
     }
 }
 
+/// 23.12., 25 s to 49 s of a start: SIM2 waits for an answer of its operator.
+/// SIM1 has its session and no client yet.
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[test]
+fn a_registration_under_way_does_not_unsettle_the_other_line() {
+    for slot in Slot::ALL {
+        let owner = |slot| Binding {
+            slot,
+            generation: 3,
+        };
+        let other = owner(Slot::ALL[1 - slot as usize]);
+        let mut waiting = Port::fixture(other, 5, None);
+        waiting.pending = true;
+        let mut ports = [Port::default(); 2];
+        ports[other.slot as usize] = waiting;
+        let lines = Slot::ALL.map(|s| (owner(s), true));
+        assert!(!settled(ports, lines));
+        assert!(ports[slot as usize].quiet(owner(slot), true));
+        assert!(!ports[other.slot as usize].quiet(other, true));
+    }
+}
+
 #[test]
 fn profile_gate_distinguishes_voice_use_from_registration_on_both_lines() {
     for slot in Slot::ALL {

@@ -218,6 +218,7 @@ impl Run {
                 dialog, version, ..
             } => assert!(dialog > 0 && version >= 2),
             Output::Cancel { .. } => panic!("unexpected cancellation"),
+            Output::Sms(_) => panic!("no message was offered"),
         }
     }
     fn until(&mut self, predicate: impl Fn(&Self) -> bool) {

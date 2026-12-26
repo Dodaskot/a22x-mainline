@@ -1,0 +1,23 @@
+[package]
+name = "a22x-wifi-line"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "GPL-2.0-or-later"
+description = "The Wi-Fi uplink, its name service and the cards which may use it for IMS"
+
+[features]
+# Replies of NetworkManager, for tests of the embedding service.
+lab = []
+
+[dependencies]
+dbus = "=0.9.12"
+libc = "=0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

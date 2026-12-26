@@ -136,6 +136,7 @@ fn owner_fault_seals_an_empty_controller_without_permitting_a_new_attach() {
         Err(Error::Aborted)
     );
     assert!(scheduler.fault() && !scheduler.idle(&work));
+    assert!(!work.failed_ims_reaped(old));
     assert!(matches!(work.ims_process(), Err(Error::Aborted)));
     for slot in Slot::ALL {
         let next = Binding {
@@ -401,6 +402,9 @@ fn real_worker_retires_across_ready_and_reap_without_notifying_a_successor() {
             }
             let p = work.ims_process().unwrap().unwrap();
             assert!(p.closing() && !p.ready && !p.accepts(old, 1));
+            if slot == Slot::Two {
+                assert!(work.ims2_interface_busy());
+            }
             let result = drive(&mut work, &mut b, &mut scheduler, &mut log, false);
             let reaped = work.ims_process().unwrap().is_none()
                 && work.ims_drained()
@@ -408,6 +412,13 @@ fn real_worker_retires_across_ready_and_reap_without_notifying_a_successor() {
             assert_eq!(work.ims.wait_status(old, epoch), Some((0, true)));
             assert_eq!(work.ims.wait_status(next, epoch), None);
             assert_eq!(work.ims.wait_status(old, epoch + 1), None);
+            if slot == Slot::Two && cut == 4 && reaped {
+                // The old record must survive for attribution. This worker
+                // no longer uses the interface and has no pending result.
+                assert_eq!(work.ims.binding(slot), Some(old));
+                assert!(work.ims.profile_ports()[slot as usize].stopped());
+                assert!(!work.ims2_interface_busy());
+            }
             println!(
                 "REAP|{}|{cut}|{result:?}|{reaped}|{}|{}|{}",
                 slot.number(),
@@ -548,6 +559,8 @@ fn failed_queue_or_unconfirmed_control_only_drains_the_original_worker() {
             assert_eq!(work.ims.phase(old), Some(Phase::Exited));
             assert_eq!(work.ims.wait_status(old, epoch), Some((0, true)));
             assert_eq!(work.ims.wait_status(next, epoch), None);
+            assert_eq!(work.failed_ims_reaped(old), pending);
+            assert!(!work.failed_ims_reaped(next));
             assert_eq!(b.line(slot).owner, if case == 8 { next } else { old });
             assert!(matches!(work.ims_process(), Err(Error::Aborted)));
             assert_ne!(work.ims.decision(next, demand), Ok(rt::Decision::Start));

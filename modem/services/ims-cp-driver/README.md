@@ -30,7 +30,10 @@ happens synchronously on the caller's thread, without I/O or waiting.
   `confirmation` function. The next plan starts on a subsequent pump.
 - An unknown send or an elapsed send or verdict deadline yields
   `Failed { uncertain: true, .. }` and pauses the queue. The deadline is
-  exclusive. A late reply cannot resolve the operation. Only `reconcile` for
+  exclusive. A late reply cannot resolve the operation, except a late
+  `SendFailed`: it proves that nothing was written, so the plan fails as a
+  whole with `Failed { error: Timeout, uncertain: false }` and the queue goes
+  on (a resumed system or a held loop answers after the deadline). Only `reconcile` for
   the exact binding and serial, with a known outcome, clears the pause.
   It never restarts the partially issued plan or invents a CP receipt.
   Previously queued plans remain pending. Call `interrupt` to cancel them

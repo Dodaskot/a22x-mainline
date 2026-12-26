@@ -119,6 +119,10 @@ struct Lab {
 }
 impl Lab {
     fn new(source: Source) -> Self {
+        Self::sized(source, 0)
+    }
+    /// The manager padded to at least `size` bytes.
+    fn sized(source: Source, size: usize) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("r1-files-{}-{id}", std::process::id()));
@@ -150,7 +154,10 @@ impl Lab {
         put(&dst.join("runtime.json"), &runtime, 0o644);
         let mut components = vec![];
         for (i, role) in [Role::Manager, Role::Adapter].into_iter().enumerate() {
-            let elf = inert(role.entry(), 10 + i as u8);
+            let mut elf = inert(role.entry(), 10 + i as u8);
+            if i == 0 {
+                elf.resize(size.max(elf.len()), 0);
+            }
             let descriptor = role.encode(&elf, &"1".repeat(64), &"2".repeat(40)).unwrap();
             put(&dst.join(role.entry()), &elf, 0o755);
             put(&dst.join(role.descriptor()), &descriptor, 0o644);
@@ -414,8 +421,9 @@ fn extra_missing_and_malformed_members_block_the_exact_tree() {
     assert_eq!(lab.collect(None).err(), Some("wrong-selected-bytes"));
     let lab = Lab::boot();
     let f = File::options().write(true).open(lab.path.join(MM)).unwrap();
-    f.set_len((4 << 20) + 1).unwrap();
+    f.set_len((6 << 20) + 1).unwrap();
     assert_eq!(lab.collect(None).err(), Some("snapshot-file-size"));
+    Lab::sized(Source::Boot, 6 << 20).collect(None).unwrap();
 }
 
 #[test]
@@ -609,4 +617,72 @@ fn shared_inventory_matches_the_independent_r1_contract() {
         assert_eq!(component, (role.descriptor(), role.entry()));
     }
     assert_eq!(a22x_mm_launch_native::REQUIRES, native_r::REQUIRES);
+}
+
+/// The whole way of a finished image on the PC: the selector publishes its
+/// release from A22X_TREE (the unpacked runtime, private and writable), the
+/// launcher collects it and accepts the manager. No program is started.
+#[test]
+#[ignore = "needs A22X_TREE"]
+fn a_finished_image_is_selected_and_launched() {
+    use a22x_selector::native_r::{Action, Admission, Phase, Record, Runtime};
+    struct Yes;
+    impl Admission for Yes {
+        fn check(&self, _: Phase, _: &Record<'_>) -> a22x_selector::Result<[u8; 32]> {
+            Ok([4; 32])
+        }
+    }
+    let path = PathBuf::from(std::env::var_os("A22X_TREE").unwrap());
+    let catalog = disk::read(path.join(CATALOG)).unwrap();
+    let media = ["a22x-volte", "a22x-volte2"].map(|lane| {
+        sha256(disk::read(path.join(format!("run/a22x/lib/{lane}/media-stock.json"))).unwrap())
+    });
+    let uid = disk::metadata(&path).unwrap().uid();
+    let root = a22x_selector::Dir::open(&path, uid).unwrap();
+    let runtime = Runtime {
+        root: &root,
+        pins: sha256(catalog.clone()),
+        media,
+        admission: &Yes,
+    };
+    let receipt = runtime.execute(Action::Select).unwrap();
+    assert_eq!(runtime.execute(Action::Verify).unwrap(), receipt);
+    let expected = disk::read(std::env::var_os("A22X_RECEIPT").unwrap()).unwrap();
+    assert_eq!(receipt, expected);
+    let lab = Lab {
+        path,
+        catalog: catalog.clone(),
+        receipt,
+    };
+    let authority = || Authority {
+        pins: sha256(catalog.clone()),
+        media,
+    };
+    let snapshot =
+        Snapshot::collect(&lab.folder(), None, &authority(), &lab.receipt, || {}).unwrap();
+    // The rest of the host is the synthetic one, with the tools of this image.
+    let tool = |name: &str| -> &'static str {
+        Box::leak(hex(&disk::read(lab.path.join(name)).unwrap()).into_boxed_str())
+    };
+    let mut host = support::r1(true);
+    host.manager.dispatch_hash = tool(&pins::MANAGER_LAUNCH[1..]);
+    host.adapter.ready_hash = tool(&pins::ADAPTER_READY[1..]);
+    let boundary = Boundary {
+        ordinal: 1,
+        context: Context {
+            pid: support::MM.pid,
+            uid: 0,
+            euid: 0,
+            root: "/",
+            run_is_mount: true,
+            runtime: ROOT,
+            argv: &[LAUNCHER],
+        },
+        host,
+        journal: snapshot.journal(),
+        image: snapshot.image(),
+    };
+    prepare(authority(), &boundary).map(|_| ()).unwrap();
+    let manager = snapshot.executable().unwrap().metadata().unwrap().len();
+    eprintln!("selected and accepted, manager of {manager} bytes");
 }

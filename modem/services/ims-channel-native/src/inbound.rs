@@ -6,6 +6,7 @@ use crate::{
         inbound::{self as wire, ImsInbound, Poll, Port, Reader},
         timing::Arrival,
     },
+    sip,
     socket::Socket,
     Arrived, Error, Key, Native, Outcome, Registration, Route, Session,
 };
@@ -183,6 +184,14 @@ impl Native {
     pub fn close_inbound(&mut self, scope: Scope) -> Result<(), Error> {
         self.check_inbound(scope)?;
         self.channels.close_inbound(scope)
+    }
+
+    /// Everything the streams of this registration noted since the last call,
+    /// with the class of a framing error. The owner writes the journal.
+    pub fn take_notes(&mut self) -> Vec<(Note, Option<sip::Error>)> {
+        let mut out = Vec::new();
+        self.channels.notes(&mut out);
+        out
     }
 
     pub fn inbound_note(&mut self, scope: Scope) -> Result<Option<Note>, Error> {
@@ -413,6 +422,12 @@ impl Bridge {
 
     pub(super) fn scope(&self) -> Scope {
         self.io.scope
+    }
+    pub(super) fn notes(&mut self, out: &mut Vec<(Note, Option<sip::Error>)>) {
+        for note in self.io.notes.drain(..) {
+            let why = self.state.framing_error();
+            out.push((note, why.filter(|_| note == Note::FramingError)));
+        }
     }
     pub(super) fn uncertain(&self) -> bool {
         self.io.uncertain || self.state.uncertain()

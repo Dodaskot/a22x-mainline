@@ -140,7 +140,7 @@ mod private {
                 lines: [
                     Some(Line {
                         owner: OWNER,
-                        witness: Witness::Primary(2),
+                        witness: Some(Witness::Primary(2)),
                         sec: 0,
                     }),
                     None,
@@ -149,6 +149,7 @@ mod private {
                 sec: 0,
                 initial_sec: InitialSec(Some(0)),
                 sms: None,
+                sms_open: None,
                 events: VecDeque::new(),
             }
         }
@@ -182,7 +183,7 @@ mod private {
                 ..OWNER
             })
             .is_err());
-        wire.lines[0].as_mut().unwrap().witness = Witness::Primary(3);
+        wire.lines[0].as_mut().unwrap().witness = Some(Witness::Primary(3));
         assert!(wire.apn_control(OWNER).is_err());
         f.unchanged();
     }

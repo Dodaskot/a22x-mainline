@@ -405,3 +405,110 @@ fn outstanding_or_resolved_holds_do_not_plan_again() {
     assert!(out.ticket.is_none());
     assert_eq!((state.gate(), state.work()), (Gate::Held, Work::Held));
 }
+
+/// The answer is there, but the registration moved before the pair was
+/// written. A short pause and one more look, not a hold.
+#[test]
+fn a_pair_written_for_an_older_registration_is_looked_at_again() {
+    let mut state = State::new(true);
+    let _ = begin(&mut state);
+    let now = START + FIRST_POLL_NS;
+    let poll = state
+        .track(CARD, clock(now), ready())
+        .unwrap()
+        .ticket
+        .unwrap();
+    let claim = state
+        .complete(
+            poll,
+            clock(now),
+            ready(),
+            Completion::Resolved {
+                cut: reply(),
+                home: home(),
+                allowed: true,
+            },
+        )
+        .unwrap()
+        .ticket
+        .unwrap();
+    assert!(matches!(claim.effect(), Effect::ClaimPair(_)));
+    let out = state
+        .complete(
+            claim,
+            clock(now),
+            moved(),
+            Completion::Claimed(Outcome::Confirmed),
+        )
+        .unwrap();
+    assert!(out.ticket.is_none() && out.home == HomeChange::None);
+    assert_eq!((state.gate(), state.work()), (Gate::Next, Work::Idle));
+    let again = state
+        .track(CARD, clock(now + SEC), moved())
+        .unwrap()
+        .ticket
+        .unwrap();
+    assert!(again.effect() == Effect::Inspect);
+}
+
+/// SIM1 asked for its own network, a registration moved or the time went by
+/// while the answer was on its way. The request has only read the card.
+#[test]
+fn a_lookup_whose_answer_is_lost_is_given_up_and_asked_again() {
+    let mut state = State::new(true);
+    let begin = begin(&mut state);
+    let late = START + HOME_TIMEOUT_NS;
+    let out = state.track(CARD, clock(late), ready()).unwrap();
+    assert!(out.close_reader && state.unresolved() == Some(begin));
+    // Another ticket gives up nothing.
+    let mut other = State::new(true);
+    let foreign = inspect(&mut other);
+    assert!(state.give_up(foreign).is_err());
+    let out = state.give_up(begin).unwrap();
+    assert!(out.ticket.is_none() && out.home == HomeChange::None);
+    assert_eq!((state.gate(), state.work()), (Gate::Next, Work::Idle));
+    assert!(state.give_up(begin).is_err());
+    let t = state
+        .track(CARD, clock(late + SEC), ready())
+        .unwrap()
+        .ticket
+        .unwrap();
+    // The kernel still waits for the answer: no second request beside it.
+    let mut open = touched(5);
+    open.receipts[1].phase = 2;
+    let at = late + SEC;
+    let out = inspected(&mut state, t, at, ready(), open, Lookup::Unpaired);
+    assert!(out.ticket.is_none());
+    let t = state
+        .track(CARD, clock(at + 2 * SEC), ready())
+        .unwrap()
+        .ticket
+        .unwrap();
+    let out = inspected(
+        &mut state,
+        t,
+        at + 2 * SEC,
+        ready(),
+        touched(5),
+        Lookup::Absent,
+    );
+    assert!(out.ticket.unwrap().effect() == Effect::ClaimLookup);
+}
+
+/// What may have changed something in the modem is never given up.
+#[test]
+fn a_write_in_doubt_is_not_given_up() {
+    let mut state = State::new(true);
+    let t = lookup(&mut state);
+    let _ = state
+        .complete(
+            t,
+            clock(START),
+            ready(),
+            Completion::Claimed(Outcome::Unknown),
+        )
+        .unwrap();
+    assert!(state.unresolved() == Some(t));
+    assert!(state.give_up(t).is_err());
+    assert_eq!(state.work(), Work::Uncertain);
+}

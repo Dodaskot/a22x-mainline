@@ -1,5 +1,40 @@
 use a22x_ims_core::*;
 
+#[test]
+fn client_stream_only_frames_responses_and_counts_body_octets() {
+    let request = packet("INVITE", "z9hG4bK-1").replace("SIP/2.0/UDP", "SIP/2.0/TCP");
+    let final_reply = ok(&request).replace("Content-Length: 0\r\n\r\n", "l: 4\r\n\r\nті");
+    let trying = ok(&request).replace("200 OK", "100 Trying");
+    let stream = format!("\r\n{trying}{final_reply}");
+    for split in 0..=stream.len() {
+        let mut reader = SipRecords::responses();
+        let mut seen = reader.feed(&stream.as_bytes()[..split]).unwrap();
+        seen.extend(reader.feed(&stream.as_bytes()[split..]).unwrap());
+        assert!(reader.is_empty());
+        assert_eq!(
+            seen,
+            [
+                trying.clone(),
+                final_reply.replace("\r\nl:", "\r\nContent-Length:")
+            ]
+        );
+    }
+    assert!(SipRecords::new().feed(trying.as_bytes()).is_err());
+    for bad in [
+        request,
+        trying.replace("100", "6000"),
+        trying.replace("100", "700"),
+        trying.replace("100", "20A"),
+        trying.replace("Trying", "Bad\0"),
+        trying.replace("Content-Length: 0", "l: 0\r\nContent-Length: 0"),
+        trying.replace("Content-Length: 0\r\n", ""),
+    ] {
+        let mut reader = SipRecords::responses();
+        assert!(reader.feed(bad.as_bytes()).is_err());
+        assert!(reader.feed(trying.as_bytes()).is_err());
+    }
+}
+
 fn packet(method: &str, branch: &str) -> String {
     format!("{method} sip:b@example.invalid SIP/2.0\r\nVia: SIP/2.0/UDP host;branch={branch}\r\nFrom: a\r\nTo: b\r\nCall-ID: synthetic\r\nCSeq: 7 {method}\r\nContent-Length: 0\r\n\r\n")
 }
@@ -223,4 +258,44 @@ fn public_profile_validation_and_access_observation_quarantine() {
         .observe(true, 32, 260_000_001, &packet)
         .is_some());
     assert!(observation.deadline_ns().is_none());
+}
+
+/// A proxy may send its requests on the connection the UE opened.
+#[test]
+fn a_client_stream_can_carry_both_directions() {
+    let request = packet("INVITE", "z9hG4bK-9").replace("SIP/2.0/UDP", "SIP/2.0/TCP");
+    let reply = ok(&packet("BYE", "z9hG4bK-1").replace("SIP/2.0/UDP", "SIP/2.0/TCP"));
+    let stream = format!("{reply}\r\n{request}{reply}");
+    for split in 0..=stream.len() {
+        let mut reader = SipRecords::both();
+        let mut seen = reader.feed(&stream.as_bytes()[..split]).unwrap();
+        seen.extend(reader.feed(&stream.as_bytes()[split..]).unwrap());
+        assert_eq!(seen, [reply.clone(), request.clone(), reply.clone()]);
+    }
+    for bad in [
+        request.replace("INVITE sip:b", "INVITE  sip:b"),
+        request.replacen(" SIP/2.0\r\n", " SIP/3.0\r\n", 1),
+        reply.replace("200", "700"),
+        request.replace("Content-Length: 0\r\n", ""),
+    ] {
+        assert!(SipRecords::both().feed(bad.as_bytes()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_request_on_our_own_connection_can_be_answered_there() {
+    let mut routes = Routes::new(1, 10);
+    let request = packet("INVITE", "own").replace("/UDP", "/TCP");
+    let other = packet("INVITE", "other").replace("/UDP", "/TCP");
+    let path = Route::datagram(10);
+    assert_eq!(
+        routes.answer(1, 0, &ok(&request), None),
+        Err(Error::InvalidPath)
+    );
+    assert!(routes.inbound(1, 1, path, &request).unwrap());
+    assert_eq!(routes.answer(1, 2, &ok(&request), None), Ok(path));
+    assert_eq!(
+        routes.answer(1, 2, &ok(&other), None),
+        Err(Error::InvalidPath)
+    );
 }

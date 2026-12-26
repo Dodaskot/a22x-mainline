@@ -1,4 +1,4 @@
-/* A22x D16. Unprivileged PipeWire client. Only explicit serial-pinned links.
+/* SPDX-License-Identifier: GPL-2.0-or-later */ /* A22x D16. Unprivileged PipeWire client. Only explicit serial-pinned links.
  * Lifecycle on private stdio: L=graph linked, o=open PCM, P=PCM ready,
  * m/u=mute/unmute transmit, M/U=applied, q=close, F=lost or failed.
  * No dialler, modem command endpoint, mixer control, speaker fallback or

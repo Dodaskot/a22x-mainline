@@ -28,6 +28,19 @@ pub trait Outgoing {
         multi: bool,
         entropy: &mut dyn Entropy,
     ) -> Result<dispatch::mo::Config, Error>;
+    /// Another call inside the group that already owns context.dialog.
+    fn second(
+        &mut self,
+        _context: Context<'_>,
+        _number: &str,
+        _entropy: &mut dyn Entropy,
+    ) -> Result<dispatch::mo::Config, Error> {
+        Err(Error::Unsupported)
+    }
+    /// Entropy for the dialogs of a queued group. None keeps groups off.
+    fn fresh(&self) -> Option<fn() -> u64> {
+        None
+    }
 }
 pub trait Incoming {
     fn incoming(

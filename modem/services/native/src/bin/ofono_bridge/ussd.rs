@@ -104,6 +104,10 @@ impl Radio {
 }
 
 impl Session {
+    pub(super) fn quiet(&self) -> bool {
+        self.pending.is_none()
+    }
+
     pub fn wait(&self) -> Duration {
         self.wait_at(Instant::now())
     }

@@ -114,7 +114,7 @@ fn mutations_are_only_link_up_or_exclusive_host_routes_with_fixed_source_and_ind
     let query = addresses(r.iface.index);
     assert_eq!(u16n(&query.bytes[4..6]), Ok(libc::RTM_GETADDR));
     assert_eq!(u32n(&query.bytes[20..24]), Ok(r.iface.index));
-    let query = routes(r.iface.index);
+    let query = routes(r.iface.index, r.peer);
     assert_eq!(u16n(&query.bytes[4..6]), Ok(libc::RTM_GETROUTE));
     assert_eq!(
         u32n(find(&query.bytes[28..], libc::RTA_OIF).unwrap().unwrap()),
@@ -171,12 +171,62 @@ fn mutations_are_only_link_up_or_exclusive_host_routes_with_fixed_source_and_ind
     }
 }
 
+/// 23.12.: two cards of one network got the same proxy. The kernel refused
+/// the second route for one destination and metric, and SIM2 had no IMS.
+#[test]
+fn two_interfaces_have_their_own_route_to_the_same_proxy() {
+    for peer in [route().peer, "::ffff:198.51.100.1".parse().unwrap()] {
+        let first = Route { peer, ..route() };
+        let mut second = first;
+        second.iface.index += 1;
+        let priority = |r| {
+            let request = change(r, Some(3600));
+            let row = &request.bytes[HEADER + 12..];
+            u32n(find(row, libc::RTA_PRIORITY).unwrap().unwrap()).unwrap()
+        };
+        assert_ne!(priority(first), priority(second));
+        // Neither takes the entry of the other one for its own.
+        let row = change(first, Some(42)).bytes[HEADER..].to_vec();
+        let mut seen = Match::Missing;
+        inspect_route(second, &row, &mut seen).unwrap();
+        assert_eq!(seen, Match::Missing);
+    }
+}
+
+#[test]
+fn renewal_replaces_only_an_existing_entry_with_a_new_lifetime() {
+    let r = route();
+    let req = refresh(r, 3600);
+    assert_eq!(u16n(&req.bytes[4..6]), Ok(libc::RTM_NEWROUTE));
+    // Replace, never create: a lapsed entry is not brought back this way.
+    assert_eq!(
+        u16n(&req.bytes[6..8]),
+        Ok((libc::NLM_F_REQUEST | libc::NLM_F_ACK | libc::NLM_F_REPLACE) as u16)
+    );
+    // The same entry as the one created, apart from the flags.
+    let created = change(r, Some(3600));
+    assert_eq!(req.bytes[..6], created.bytes[..6]);
+    assert_eq!(req.bytes[8..], created.bytes[8..]);
+    assert_eq!(
+        classify(&req.bytes[HEADER..]),
+        Ok(Match::Exact(crate::MAX_ROUTE_SECONDS))
+    );
+    // The remaining lifetime is read back in whole seconds, rounded up.
+    for (ticks, seconds) in [(1, 1), (100, 1), (101, 2), (180_000, 1800)] {
+        let mut info = [0; 32];
+        info[8..12].copy_from_slice(&(ticks as u32).to_ne_bytes());
+        let mut row = change(r, None).bytes[HEADER..].to_vec();
+        attr(&mut row, libc::RTA_CACHEINFO, &info);
+        assert_eq!(classify(&row), Ok(Match::Exact(seconds)));
+    }
+}
+
 #[test]
 fn readback_distinguishes_exclusive_route_from_foreign_permanent_or_expired_entries() {
     let r = route();
     let row = change(r, Some(42)).bytes[HEADER..].to_vec();
-    assert_eq!(classify(&row), Ok(Match::Exact));
-    let mut twice = Match::Exact;
+    assert_eq!(classify(&row), Ok(Match::Exact(42)));
+    let mut twice = Match::Exact(42);
     inspect_route(r, &row, &mut twice).unwrap();
     assert_eq!(twice, Match::Foreign);
     let mut wrong = row.clone();
@@ -194,10 +244,33 @@ fn readback_distinguishes_exclusive_route_from_foreign_permanent_or_expired_entr
         classify(&change(wrong, Some(42)).bytes[HEADER..]),
         Ok(Match::Foreign)
     );
+    // The same entry after its source address went away, and one like it
+    // which differs in anything else.
+    let without = |row: &[u8]| {
+        let mut out = row[..12].to_vec();
+        let mut rest = &row[12..];
+        while !rest.is_empty() {
+            let len = usize::from(u16n(&rest[..2]).unwrap());
+            let kind = u16n(&rest[2..4]).unwrap();
+            if kind != RTA_PREFSRC {
+                attr(&mut out, kind, &rest[4..len]);
+            }
+            rest = &rest[len.next_multiple_of(4)..];
+        }
+        out
+    };
+    let orphan = without(&row);
+    assert_eq!(classify(&orphan), Ok(Match::Orphan));
+    assert_eq!(
+        classify(&without(&change(r, None).bytes[HEADER..])),
+        Ok(Match::Foreign)
+    );
     for offset in [2, 3, 5, 6, 7, 8] {
-        let mut wrong = row.clone();
-        wrong[offset] ^= 1;
-        assert_eq!(classify(&wrong), Ok(Match::Foreign));
+        for row in [&row, &orphan] {
+            let mut wrong = row.clone();
+            wrong[offset] ^= 1;
+            assert_eq!(classify(&wrong), Ok(Match::Foreign));
+        }
     }
     for kind in [
         libc::RTA_GATEWAY,
@@ -238,7 +311,11 @@ fn readback_distinguishes_exclusive_route_from_foreign_permanent_or_expired_entr
         let valid = (1..=crate::MAX_ROUTE_SECONDS * 100).contains(&ticks);
         assert_eq!(
             classify(&row),
-            Ok(if valid { Match::Exact } else { Match::Foreign })
+            Ok(if valid {
+                Match::Exact(ticks.div_ceil(100))
+            } else {
+                Match::Foreign
+            })
         );
     }
 }
@@ -252,7 +329,7 @@ fn truncated_and_duplicate_attributes_are_never_proof() {
     }
     let mut row = change(route(), Some(42)).bytes[HEADER..].to_vec();
     for n in 0..row.len() {
-        assert_ne!(classify(&row[..n]), Ok(Match::Exact))
+        assert!(!matches!(classify(&row[..n]), Ok(Match::Exact(_))))
     }
     attr(&mut row, libc::RTA_OIF, &route().iface.index.to_ne_bytes());
     assert!(classify(&row).is_err());
@@ -313,4 +390,21 @@ fn only_corresponding_ack_and_complete_kernel_dump_are_accepted() {
     assert!(q.consume(&rows, 17, |_| Err(Fault::Stale)).is_err());
     rows.extend_from_slice(&done);
     assert!(q.consume(&rows, 17, |_| Ok(())).is_err());
+}
+
+#[test]
+fn cid3_cleanup_has_only_the_old_exact_address_and_primary_interface() {
+    let source = lease(1).source;
+    let req = retire(owner(1).iface.index, source);
+    assert_eq!(req.bytes.len(), HEADER + 8 + 20);
+    assert_eq!(u16n(&req.bytes[4..6]), Ok(libc::RTM_DELADDR));
+    assert_eq!(
+        u16n(&req.bytes[6..8]),
+        Ok((libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16)
+    );
+    let body = &req.bytes[HEADER..];
+    assert_eq!(body[..4], [V6, 64, 0, libc::RT_SCOPE_UNIVERSE]);
+    assert_eq!(u32n(&body[4..8]), Ok(owner(1).iface.index));
+    let raw = find(&body[8..], libc::IFA_ADDRESS).unwrap().unwrap();
+    assert!(ip(raw).unwrap() == source.address);
 }

@@ -50,6 +50,7 @@ pub fn endpoint(port: u16) -> EndpointFields<'static> {
         client_port: port,
         proxy_port: 5100,
         server: "synthetic",
+        naming: Default::default(),
     }
 }
 pub fn initial(owner: Binding, paths: &[Path]) -> Initial<'_> {

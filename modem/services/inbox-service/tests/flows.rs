@@ -1,7 +1,7 @@
 //! Synthetic input and private test directories only. There is no transport,
 //! external process, system bus or source of real queue records.
 use a22x_inbox_service::{
-    Backend, Binding, Clock, Completion, Error, Id, Inbox, Result, Slot, Update,
+    Backend, Binding, Clock, Completion, Error, Id, Inbox, Result, Slot, Update, Voicemail,
 };
 use a22x_telephony::{
     backend::{Change, Direction, SmsState, State},
@@ -46,6 +46,24 @@ fn text(c: u8) -> String {
 }
 fn row(seq: u32, slot: Slot, pdu: &str) -> String {
     format!("{seq} {} {pdu}\n", slot as u8)
+}
+
+// Reuse the synthetic sender and timestamp used throughout this suite.
+// The header in text() has the PID at offset 11 and the DCS at 12.
+fn indicator(dcs: u8, header: Option<(u8, u8)>) -> String {
+    let mut pdu = text(b'V');
+    assert_eq!(pdu.len(), 46);
+    assert_eq!(&pdu[24..26], "08");
+    pdu.replace_range(24..26, &format!("{dcs:02x}"));
+    if let Some((kind, count)) = header {
+        pdu.replace_range(14..16, "40");
+        pdu.replace_range(40..42, &format!("07040102{kind:02x}{count:02x}"));
+    } else if dcs == 0xc0 || dcs == 0xc8 {
+        pdu.truncate(40);
+        pdu.push_str("00");
+    }
+    pdu.replace_range(10..12, &format!("{:02x}", pdu.len() / 2 - 6));
+    pdu
 }
 fn part(seq: u8, lane: u8, part: u8, more: bool) -> String {
     let code = b'A' + part - 1;
@@ -450,6 +468,105 @@ fn two_lines_wrap_and_replayed_snapshot_are_correlated_once() {
     t.write(&row(0, A.slot, &text(b'B')));
     assert_eq!(t.poll().added.len(), 1);
     assert_eq!(t.calls.len(), 3);
+}
+
+#[test]
+fn voicemail_requires_a_durable_receipt_and_is_bound_to_the_exact_generation() {
+    let mut t = Fixture::new();
+    let snapshot =
+        row(10, A.slot, &indicator(0xe8, None)) + &row(11, B.slot, &indicator(8, Some((0x80, 7))));
+    t.queue(&snapshot);
+    assert_eq!(t.service.voicemail(A), None);
+    assert_eq!(t.service.voicemail(B), None);
+    t.drive().unwrap();
+    assert_eq!(t.calls, [(A, 10), (B, 11)]);
+    let added = t.poll().added;
+    assert_eq!(added.len(), 2);
+    assert!(added.iter().all(|id| t.service.owns(*id)));
+    assert_eq!(t.service.voicemail(A), Some(Voicemail::Waiting));
+    assert_eq!(t.service.voicemail(B), Some(Voicemail::Count(7)));
+    assert_eq!(t.service.voicemail(NEXT), None);
+    t.write(&snapshot);
+    assert!(t.poll().added.is_empty());
+    assert_eq!(t.calls.len(), 2);
+    t.replace();
+    assert_eq!(t.service.voicemail(A), None);
+    assert_eq!(t.service.voicemail(NEXT), None);
+    assert_eq!(t.service.voicemail(B), Some(Voicemail::Count(7)));
+}
+
+#[test]
+fn silent_voicemail_set_and_clear_are_archived_without_publishing_a_message() {
+    for (owner, peer) in [(A, B), (B, A)] {
+        let mut t = Fixture::new();
+        let mut sequence = 0;
+        for (code, expected) in [(0xc8, Voicemail::Waiting), (0xc0, Voicemail::Count(0))] {
+            sequence += 1;
+            t.write(&row(sequence, owner.slot, &indicator(code, None)));
+            let update = t
+                .service
+                .poll(&mut t.b, now(), &mut || u64::from(sequence))
+                .unwrap();
+            assert!(update.added.is_empty() && update.completion.is_none());
+            t.settle();
+            assert_eq!(t.service.voicemail(owner), Some(expected));
+            assert_eq!(t.service.voicemail(peer), None);
+            assert_eq!(t.b.objects().count(), 0);
+            assert_eq!(t.root.count("spool/inbox"), 0);
+            assert_eq!(t.root.count("spool/read"), sequence as usize);
+        }
+        assert_eq!(t.calls, [(owner, 1), (owner, 2)]);
+    }
+}
+
+#[test]
+fn voicemail_history_and_non_voice_indications_never_seed_another_card() {
+    let root = Temp::new();
+    root.seed(Some(A.slot), &indicator(0xe8, None));
+    let mut t = Fixture::open(root, backend());
+    assert_eq!(t.service.voicemail(A), None);
+    t.root.seed(Some(B.slot), &indicator(0xe8, None));
+    assert!(t.poll().added.is_empty());
+    t.settle();
+    assert_eq!(t.service.voicemail(B), None);
+    t.write(&row(1, B.slot, &indicator(8, Some((0x81, 3)))));
+    assert_eq!(t.poll().added.len(), 1);
+    assert_eq!(t.service.voicemail(B), None);
+    assert_eq!(t.service.voicemail(A), None);
+}
+
+#[test]
+fn an_interrupted_writer_cannot_set_a_replacement_cards_voicemail() {
+    let mut t = Fixture::new();
+    t.queue(&row(1, A.slot, &indicator(0xe8, None)));
+    t.replace();
+    assert_eq!(t.service.voicemail(A), None);
+    assert_eq!(t.service.voicemail(NEXT), None);
+    assert_eq!(t.drive(), Err(Error::Stale));
+    assert_eq!(t.service.voicemail(A), None);
+    assert_eq!(t.service.voicemail(NEXT), None);
+    assert!(t.calls.is_empty());
+    assert!(!t.root.marker().exists());
+    assert_eq!(t.root.count("spool/inbox"), 0);
+    t.write(&row(2, NEXT.slot, &indicator(8, Some((0x80, 255)))));
+    assert_eq!(t.poll().added.len(), 1);
+    assert_eq!(t.service.voicemail(NEXT), Some(Voicemail::Count(255)));
+    assert_eq!(t.service.voicemail(A), None);
+}
+
+#[test]
+fn stored_voice_clear_on_one_card_preserves_peer_and_confirmation_order() {
+    let mut t = Fixture::new();
+    t.write(
+        &(row(1, A.slot, &indicator(8, Some((0x80, 5)))) + &row(2, B.slot, &indicator(0xe8, None))),
+    );
+    assert_eq!(t.poll().added.len(), 2);
+    assert_eq!(t.service.voicemail(A), Some(Voicemail::Count(5)));
+    t.write(&row(3, A.slot, &indicator(0xe0, None)));
+    assert_eq!(t.poll().added.len(), 1);
+    assert_eq!(t.service.voicemail(A), Some(Voicemail::Count(0)));
+    assert_eq!(t.service.voicemail(B), Some(Voicemail::Waiting));
+    assert_eq!(t.calls, [(A, 1), (B, 2), (A, 3)]);
 }
 
 #[test]
@@ -1132,7 +1249,8 @@ fn watch_loss_stops_the_instance_without_scanning_a_replacement() {
 fn backend_capacity_releases_a_deferred_delivery_without_reacknowledging() {
     let mut t = Fixture::new();
     let mut ids = Vec::new();
-    for index in 1..=a22x_telephony::backend::MAX_OBJECTS {
+    use a22x_telephony::backend::{CALL_ROOM, MAX_OBJECTS};
+    for index in 1..=MAX_OBJECTS - CALL_ROOM {
         ids.push(
             t.b.incoming(B, index as u64, String::new(), Some(String::new()))
                 .unwrap(),
@@ -1267,6 +1385,7 @@ fn rejected_route_still_allows_withdrawal_of_an_earlier_publication() {
 
 #[test]
 fn a_full_lane_retains_an_already_acknowledged_record_without_routing_twice() {
+    use a22x_telephony::backend::{CALL_ROOM, MAX_OBJECTS};
     let mut t = Fixture::new();
     let mut first = None;
     for batch in 0..16 {
@@ -1281,8 +1400,10 @@ fn a_full_lane_retains_an_already_acknowledged_record_without_routing_twice() {
         }
         t.write(&rows);
         let update = t.poll();
-        assert_eq!(update.added.len(), 16);
-        first.get_or_insert(update.added[0]);
+        // The places of calls stay free. The lane keeps the other messages.
+        let shown = (batch as usize + 1) * 16 <= MAX_OBJECTS - CALL_ROOM;
+        assert_eq!(update.added.len(), if shown { 16 } else { 0 });
+        first = first.or(update.added.first().copied());
     }
     t.write(&row(256, A.slot, &text(b'X')));
     let mut routed = 0;
@@ -1309,27 +1430,27 @@ fn a_full_lane_retains_an_already_acknowledged_record_without_routing_twice() {
         .unwrap()
         .added
         .is_empty());
-    t.service.delete(&mut t.b, first.unwrap(), 5).unwrap();
-    assert_eq!(t.finish().result, Ok(()));
-    let out = t
-        .service
-        .poll_with(&mut t.b, now(), &mut || panic!(), &mut |_, _| {
-            panic!("second route")
-        })
-        .unwrap();
-    assert_eq!(out.added.len(), 1);
-    let next = out.added[0];
-    assert_eq!(t.b.object(next).unwrap().owner, B);
-    t.service.delete(&mut t.b, next, 6).unwrap();
-    assert_eq!(t.finish().result, Ok(()));
-    let out = t
-        .service
-        .poll_with(&mut t.b, now(), &mut || panic!(), &mut |_, _| {
-            panic!("second route")
-        })
-        .unwrap();
-    assert_eq!(out.added.len(), 1);
-    assert_eq!(t.b.object(out.added[0]).unwrap().text.as_deref(), Some("X"));
+    // Each deletion lets exactly one more in, in the order of arrival: those
+    // which the table had no place for, B, and the one behind the full lane.
+    let mut last = first.unwrap();
+    let mut shown = Vec::new();
+    for serial in 0..CALL_ROOM as u64 + 2 {
+        t.service.delete(&mut t.b, last, serial + 5).unwrap();
+        assert_eq!(t.finish().result, Ok(()));
+        let out = t
+            .service
+            .poll_with(&mut t.b, now(), &mut || panic!(), &mut |_, _| {
+                panic!("second route")
+            })
+            .unwrap();
+        assert_eq!(out.added.len(), 1);
+        last = out.added[0];
+        let object = t.b.object(last).unwrap();
+        shown.push((object.owner, object.text.as_deref() == Some("X")));
+        t.b.drain().for_each(drop);
+    }
+    assert!(shown[..CALL_ROOM].iter().all(|row| *row == (A, false)));
+    assert_eq!(shown[CALL_ROOM..], [(B, false), (A, true)]);
     assert_eq!(t.calls.len(), 258);
     for (seq, &receipt) in t.calls.iter().enumerate() {
         let owner = if seq == 257 { B } else { A };
@@ -1410,4 +1531,459 @@ fn snapshot_never_promotes_held_or_historical_records() {
     assert_eq!(t.service.snapshot(&t.b, B).unwrap()[0].data, None);
     t.service.withdraw_mms(&mut t.b, A).unwrap();
     assert!(t.service.snapshot(&t.b, A).unwrap().is_empty());
+}
+
+mod mailbox_seed_tests {
+    use super::*;
+    use a22x_inbox_service::{
+        CardRecord::{self, Absent, Data, Unavailable},
+        MailboxSeed,
+    };
+
+    fn request(t: &mut Fixture, owner: Binding) -> MailboxSeed {
+        let start = now().boottime_ns;
+        t.service
+            .begin_mailbox_seed(&t.b, owner, start, start + 10)
+            .unwrap()
+    }
+    fn finish(
+        t: &mut Fixture,
+        ticket: MailboxSeed,
+        line: Binding,
+        first: CardRecord,
+        second: CardRecord,
+    ) -> Result<bool> {
+        t.service
+            .complete_mailbox_seed(&t.b, ticket, line, now().boottime_ns + 1, first, second)
+    }
+
+    #[test]
+    fn both_indicators_without_message_or_archival_side_effects() {
+        let mut t = Fixture::new();
+        let a = request(&mut t, A);
+        let b = request(&mut t, B);
+        assert_eq!(finish(&mut t, b, B, Absent, Data(&[10])), Ok(true));
+        assert_eq!(
+            finish(&mut t, a, A, Data(&[1, 6, 0, 0, 0]), Data(&[5])),
+            Ok(true)
+        );
+        assert_eq!(t.service.voicemail(A), Some(Voicemail::Count(6)));
+        assert_eq!(t.service.voicemail(B), Some(Voicemail::Waiting));
+        assert!(t.poll().added.is_empty());
+        assert!(t.calls.is_empty());
+        assert_eq!(t.root.count("spool/inbox"), 0);
+        let at = now().boottime_ns;
+        assert!(matches!(
+            t.service.begin_mailbox_seed(&t.b, A, at, at + 1),
+            Err(Error::WrongState)
+        ));
+    }
+
+    #[test]
+    fn fresh_sms_precedes_delayed_card_snapshot_and_other_sim_is_independent() {
+        let mut t = Fixture::new();
+        let a = request(&mut t, A);
+        let b = request(&mut t, B);
+        t.write(&row(2, A.slot, &indicator(8, Some((0x80, 255)))));
+        t.poll();
+        assert_eq!(t.service.voicemail(A), Some(Voicemail::Count(255)));
+        assert_eq!(
+            finish(&mut t, a, A, Data(&[1, 0xff, 0, 0, 0]), Absent),
+            Err(Error::Stale)
+        );
+        assert_eq!(t.service.voicemail(A), Some(Voicemail::Count(255)));
+        assert_eq!(
+            finish(&mut t, b, B, Data(&[1, 0xff, 0, 0, 0]), Absent),
+            Ok(true)
+        );
+        assert_eq!(t.service.voicemail(B), Some(Voicemail::Waiting));
+    }
+
+    #[test]
+    fn explicit_clear_by_sms_overwrites_seed_and_stays_clear() {
+        let mut t = Fixture::new();
+        let a = request(&mut t, A);
+        assert_eq!(finish(&mut t, a, A, Absent, Data(&[10])), Ok(true));
+        t.write(&row(3, A.slot, &indicator(0xc0, None)));
+        let update = t.service.poll(&mut t.b, now(), &mut || 3).unwrap();
+        assert!(update.added.is_empty() && update.completion.is_none());
+        t.settle();
+        assert_eq!(t.root.count("spool/read"), 1);
+        assert_eq!(t.root.count("spool/inbox"), 0);
+        assert_eq!(t.service.voicemail(A), Some(Voicemail::Count(0)));
+        assert_eq!(t.service.voicemail(B), None);
+    }
+
+    #[test]
+    fn new_line_does_not_inherit_value_or_pending_response() {
+        let mut t = Fixture::new();
+        let stale = request(&mut t, A);
+        let other = request(&mut t, B);
+        t.replace();
+        t.poll();
+        assert_eq!(
+            finish(&mut t, stale, A, Absent, Data(&[10])),
+            Err(Error::Stale)
+        );
+        let current = request(&mut t, NEXT);
+        assert_eq!(
+            finish(&mut t, current, A, Absent, Data(&[10])),
+            Err(Error::Stale)
+        );
+        assert_eq!(finish(&mut t, other, B, Absent, Data(&[5])), Ok(true));
+        assert_eq!(t.service.voicemail(A), None);
+        assert_eq!(t.service.voicemail(NEXT), None);
+        assert_eq!(t.service.voicemail(B), Some(Voicemail::Count(0)));
+    }
+
+    #[test]
+    fn same_binding_cannot_revive_foreign_or_superseded_request() {
+        let mut former = Fixture::new();
+        let mut t = Fixture::new();
+        let a = request(&mut former, A);
+        let old = request(&mut t, A);
+        let latest = request(&mut t, A);
+        for ticket in [a, old] {
+            assert_eq!(
+                finish(&mut t, ticket, A, Absent, Data(&[10])),
+                Err(Error::Stale)
+            );
+        }
+        assert_eq!(finish(&mut t, latest, A, Absent, Data(&[5])), Ok(true));
+        assert_eq!(t.service.voicemail(A), Some(Voicemail::Count(0)));
+        assert_eq!(former.service.voicemail(A), None);
+    }
+
+    #[test]
+    fn offline_before_inbox_refresh_invalidates_snapshot() {
+        let mut t = Fixture::new();
+        let a = request(&mut t, A);
+        t.b.update_line(Line {
+            owner: NEXT,
+            state: LineState::Offline,
+        })
+        .unwrap();
+        assert_eq!(finish(&mut t, a, A, Absent, Data(&[10])), Err(Error::Stale));
+        assert_eq!(t.service.voicemail(A), None);
+        let at = now().boottime_ns;
+        assert!(matches!(
+            t.service.begin_mailbox_seed(&t.b, A, at, at + 1),
+            Err(Error::Stale)
+        ));
+    }
+
+    #[test]
+    fn service_restart_cannot_restore_an_old_badge_from_disk() {
+        let mut t = Fixture::new();
+        let pending = request(&mut t, B);
+        let a = request(&mut t, A);
+        assert_eq!(finish(&mut t, a, A, Absent, Data(&[10])), Ok(true));
+        drop(t.service);
+        drop(t.b);
+        // The disk worker exits asynchronously after its channel disconnects.
+        // Wait for the three private fixture leases to be released, once, before
+        // exercising the real attach path. A leftover journal still fails it.
+        for dir in ["journal", "spool", "spool/inbox"] {
+            let file = File::open(t.root.path(dir)).unwrap();
+            let start = Instant::now();
+            loop {
+                match file.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) => wait(start),
+                    Err(other) => panic!("worker lease: {other}"),
+                }
+            }
+        }
+        let mut next = Fixture::open(t.root, backend());
+        assert_eq!(next.service.voicemail(A), None);
+        assert_eq!(next.service.voicemail(B), None);
+        let new_b = request(&mut next, B);
+        assert_eq!(
+            finish(&mut next, pending, B, Absent, Data(&[10])),
+            Err(Error::Stale)
+        );
+        assert_eq!(finish(&mut next, new_b, B, Absent, Data(&[5])), Ok(true));
+        let new_a = request(&mut next, A);
+        assert_eq!(
+            finish(&mut next, new_a, A, Data(&[1, 2, 0, 0, 0]), Absent),
+            Ok(true)
+        );
+        assert_eq!(next.service.voicemail(A), Some(Voicemail::Count(2)));
+        assert_eq!(next.service.voicemail(B), Some(Voicemail::Count(0)));
+    }
+
+    #[test]
+    fn failed_absent_and_contradictory_reads_are_not_clear() {
+        let mut t = Fixture::new();
+        for (mwis, cphs, expected) in [
+            (Unavailable, Data(&[10]), Err(Error::Aborted)),
+            (Data(&[1]), Data(&[10]), Err(Error::Protocol)),
+            (Absent, Absent, Ok(false)),
+            (Data(&[0, 4, 0, 0, 0]), Data(&[10]), Err(Error::Protocol)),
+        ] {
+            let ticket = request(&mut t, B);
+            assert_eq!(finish(&mut t, ticket, B, mwis, cphs), expected);
+            assert_eq!(t.service.voicemail(B), None);
+        }
+    }
+
+    #[test]
+    fn now_and_deadline_limits_are_enforced() {
+        let mut t = Fixture::new();
+        let start = now().boottime_ns;
+        assert!(matches!(
+            t.service.begin_mailbox_seed(&t.b, A, start - 1, start + 10),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(
+            t.service.begin_mailbox_seed(&t.b, A, start, start),
+            Err(Error::Timeout)
+        ));
+        for (tick, why) in [
+            (start - 1, Error::Stale),
+            (start + 10, Error::Timeout),
+            (start + 11, Error::Timeout),
+        ] {
+            let ticket = request(&mut t, A);
+            assert_eq!(
+                t.service
+                    .complete_mailbox_seed(&t.b, ticket, A, tick, Absent, Data(&[10])),
+                Err(why)
+            );
+            assert_eq!(t.service.voicemail(A), None);
+        }
+    }
+}
+
+// Delivery reports: a STATUS-REPORT row is consumed by the ledger, never
+// published as a message, and its modem acknowledgement is unchanged.
+fn report_pdu(reference: u8, status: u8) -> String {
+    format!("0201000000150006{reference:02x}0281006221512143650062215121436500{status:02x}")
+}
+fn accepted(b: &mut Backend, owner: Binding, reference: u8) -> Id {
+    use a22x_telephony::{
+        backend::{Action, SmsOptions, Start},
+        sms_status::{Event, Protocol, Request, Step},
+        subscription::Selection::Explicit,
+    };
+    const PREFIX: [u8; 12] = [3, 0x91, 0x21, 0xf3, 0, 0, 0, 0, 0, 0, 0, 0];
+    let id = b
+        .create_sms_with(
+            Explicit(owner.slot),
+            "00".into(),
+            "x".into(),
+            SmsOptions::new(None, true).unwrap(),
+        )
+        .unwrap();
+    let Start::Submit(t) = b.begin(id, Action::Send, 100).unwrap() else {
+        panic!("no submission")
+    };
+    let mut p = Protocol::default();
+    assert!(matches!(
+        p.request(b, t, 100, 101),
+        Ok(Request::Lookup { .. })
+    ));
+    let centre = Event {
+        slot: owner.slot,
+        sequence: Some(101),
+        command: 0x040a,
+        kind: 2,
+        data: &PREFIX,
+    };
+    assert_eq!(p.observe(b, centre, 102), Ok(Step::Ready));
+    assert!(matches!(
+        p.request(b, t, 101, 103),
+        Ok(Request::Submit { .. })
+    ));
+    let data = [0, 0, 0, reference];
+    let ack = Event {
+        slot: owner.slot,
+        sequence: Some(102),
+        command: 0x0401,
+        kind: 3,
+        data: &data,
+    };
+    assert_eq!(p.observe(b, ack, 104), Ok(Step::Confirmed { reference }));
+    assert_eq!(b.object(id).unwrap().state, State::Sms(SmsState::Sent));
+    id
+}
+
+#[test]
+fn status_report_updates_only_the_accepted_message_and_keeps_its_acknowledgement() {
+    let mut t = Fixture::new();
+    t.poll();
+    let id = accepted(&mut t.b, A, 0x2a);
+    t.service.track_sms(&t.b, A, id, now().boottime_ns).unwrap();
+    // A sibling DELIVER, a report for an unknown reference, then the match.
+    t.write(
+        &(row(1, A.slot, &report_pdu(0x11, 0))
+            + &row(2, A.slot, &text(b'B'))
+            + &row(3, A.slot, &report_pdu(0x2a, 0x20))
+            + &row(4, A.slot, &report_pdu(0x2a, 0))),
+    );
+    let update = t.poll();
+    assert_eq!(update.added.len(), 1, "the DELIVER still arrives once");
+    assert!(update
+        .reported
+        .iter()
+        .all(|r| r.number == "00" && r.reference == 0x2a));
+    let got: Vec<_> = update.reported.iter().map(|r| (r.id, r.status)).collect();
+    assert_eq!(got, [(id, 0x20), (id, 0)]);
+    assert_eq!(t.calls, [(A, 1), (A, 2), (A, 3), (A, 4)], "every row acked");
+    let n = t.service.pdu_counts(A.slot);
+    assert_eq!(
+        (n.deliver, n.status_report, n.matched, n.unmatched),
+        (1, 3, 2, 1)
+    );
+    assert_eq!(t.service.pdu_counts(B.slot), Default::default());
+    // Reports never become MM children and the spool keeps them unarchived.
+    assert_eq!(t.service.existing().len(), 4);
+    for r in &update.reported {
+        t.b.set_sms_delivery(r.owner, r.id, r.status).unwrap();
+    }
+    assert_eq!(t.b.object(id).unwrap().delivery_status, Some(0));
+    t.settle();
+}
+
+#[test]
+fn report_on_the_other_card_or_after_replacement_changes_nothing() {
+    let mut t = Fixture::new();
+    t.poll();
+    let id = accepted(&mut t.b, A, 7);
+    t.service.track_sms(&t.b, A, id, now().boottime_ns).unwrap();
+    t.write(&row(1, B.slot, &report_pdu(7, 0)));
+    assert!(t.poll().reported.is_empty());
+    t.replace();
+    t.poll();
+    t.write(&row(2, NEXT.slot, &report_pdu(7, 0)));
+    let update = t.poll();
+    assert!(update.reported.is_empty() && update.added.is_empty());
+    assert_eq!(t.b.object(id).map(|o| o.delivery_status).ok(), None);
+}
+
+#[test]
+fn a_restarted_inbox_never_replays_old_reports() {
+    let mut t = Fixture::new();
+    t.poll();
+    let id = accepted(&mut t.b, A, 9);
+    t.service.track_sms(&t.b, A, id, now().boottime_ns).unwrap();
+    t.write(&row(1, A.slot, &report_pdu(9, 0)));
+    assert_eq!(t.poll().reported.len(), 1);
+    t.settle();
+    drop(t.service);
+    drop(t.b);
+    let root = t.root;
+    // The disk worker and the SMS store worker exit asynchronously.
+    for dir in ["journal", "spool", "spool/inbox"] {
+        let file = File::open(root.path(dir)).unwrap();
+        let start = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => wait(start),
+                Err(other) => panic!("worker lease: {other}"),
+            }
+        }
+    }
+    let mut b = backend();
+    let mut again = root.attach(&mut b).unwrap();
+    let update = again
+        .poll(&mut b, now(), &mut || panic!("unexpected"))
+        .unwrap();
+    assert!(update.reported.is_empty() && update.added.is_empty());
+    assert_eq!(again.pdu_counts(A.slot), Default::default());
+}
+
+#[test]
+fn type_zero_is_acknowledged_and_archived_without_any_message() {
+    let mut t = Fixture::new();
+    t.poll();
+    let mut pdu = text(b'Z');
+    pdu.replace_range(22..24, "40");
+    t.write(&row(1, A.slot, &pdu));
+    let mut serial = 0;
+    let start = Instant::now();
+    loop {
+        let update = t
+            .service
+            .poll(&mut t.b, now(), &mut || {
+                serial += 1;
+                serial
+            })
+            .unwrap();
+        assert!(update.added.is_empty());
+        if !t.service.busy() {
+            break;
+        }
+        wait(start);
+    }
+    assert_eq!(t.calls, [(A, 1)]);
+    assert_eq!(t.b.objects().count(), 0);
+    assert_eq!(t.root.count("spool/inbox"), 0, "archived out of the inbox");
+}
+
+#[test]
+fn message_class_reaches_the_published_object() {
+    let mut t = Fixture::new();
+    t.poll();
+    for (seq, dcs, class) in [(1, "18", Some(0u8)), (2, "19", Some(1)), (3, "08", None)] {
+        let mut pdu = text(b'C');
+        pdu.replace_range(24..26, dcs);
+        t.write(&row(seq, A.slot, &pdu));
+        let update = t.poll();
+        assert_eq!(update.added.len(), 1);
+        assert_eq!(t.b.object(update.added[0]).unwrap().sms_class, class);
+    }
+}
+
+#[test]
+fn replace_type_message_supersedes_only_the_same_sender_and_pid_after_the_new_one_exists() {
+    let mut t = Fixture::new();
+    t.poll();
+    let with_pid = |c: u8, pid: &str| {
+        let mut pdu = text(c);
+        pdu.replace_range(22..24, pid);
+        pdu
+    };
+    let mut serial = 0;
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    macro_rules! drain {
+        () => {{
+            let start = Instant::now();
+            loop {
+                let update = t
+                    .service
+                    .poll(&mut t.b, now(), &mut || {
+                        serial += 1;
+                        serial
+                    })
+                    .unwrap();
+                assert!(update.completion.is_none(), "no client asked for this");
+                added.extend(update.added);
+                removed.extend(update.removed);
+                if !t.service.busy() {
+                    break;
+                }
+                wait(start);
+            }
+        }};
+    }
+    t.write(&row(1, A.slot, &with_pid(b'A', "41")));
+    drain!();
+    t.write(&row(2, A.slot, &with_pid(b'B', "42")));
+    drain!();
+    assert_eq!((added.len(), removed.len()), (2, 0), "other PID is kept");
+    t.write(&row(3, A.slot, &with_pid(b'C', "41")));
+    drain!();
+    assert_eq!(added.len(), 3);
+    assert_eq!(
+        removed,
+        [added[0]],
+        "the first PID 0x41 message is replaced"
+    );
+    assert!(t.b.object(added[0]).is_err());
+    assert!(t.b.object(added[1]).is_ok() && t.b.object(added[2]).is_ok());
+    assert_eq!(t.root.count("spool/inbox"), 2);
+    assert_eq!(t.root.count("spool/read"), 1, "archived, not deleted");
 }

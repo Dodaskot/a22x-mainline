@@ -62,6 +62,8 @@ struct Lane {
     generation: u64,
     epoch: u64,
     dialog: u64,
+    /// Last registration of the client before this one.
+    client: u64,
     now_ns: u64,
     prefix: Option<[u8; 6]>,
 }
@@ -157,10 +159,22 @@ impl<F, A> Calls<F, A> {
             generation: binding.generation,
             epoch: 0,
             dialog: 0,
+            client: 0,
             now_ns: 0,
             prefix,
         });
         Ok(())
+    }
+
+    /// A new client of the same card counts its dialogs from one again. Its
+    /// registration still has to be newer than all of the old client.
+    pub fn next_client(&mut self, binding: Binding) {
+        if let Some(lane) = &mut self.lanes[binding.slot as usize] {
+            if lane.generation == binding.generation {
+                lane.dialog = 0;
+                lane.client = lane.epoch;
+            }
+        }
     }
 
     fn reserve(&mut self, c: Context<'_>) -> Result<Option<[u8; 6]>, Error> {
@@ -178,6 +192,7 @@ impl<F, A> Calls<F, A> {
         let lane = self.lanes[i].as_mut().ok_or(Error::Stale)?;
         if c.binding.generation != lane.generation
             || c.epoch < lane.epoch
+            || c.epoch <= lane.client
             || c.dialog <= lane.dialog
             || c.now_ns < lane.now_ns
         {
@@ -207,6 +222,38 @@ where
         self.access.discard();
         result
     }
+
+    // The dialog number was consumed by the call that became the group. No
+    // access offer names a second call, so its INVITE goes without one.
+    fn second(
+        &mut self,
+        context: Context<'_>,
+        number: &str,
+        entropy: &mut dyn Entropy,
+    ) -> Result<mo::Config, Error> {
+        let i = context.binding.slot as usize;
+        if self.lanes[i].is_none() {
+            // The first call of this card came in. No home key is pinned yet.
+            self.bind(context.binding, None)?;
+        }
+        let lane = self.lanes[i]
+            .as_mut()
+            .filter(|l| {
+                l.generation == context.binding.generation
+                    && l.epoch <= context.epoch
+                    && l.dialog <= context.dialog
+                    && l.now_ns <= context.now_ns
+            })
+            .ok_or(Error::Stale)?;
+        lane.now_ns = context.now_ns;
+        let key = lane.prefix;
+        self.access.discard();
+        self.assemble(key, context, number, true, entropy)
+    }
+
+    fn fresh(&self) -> Option<fn() -> u64> {
+        Some(self.fresh_branch)
+    }
 }
 
 impl<F, A> Calls<F, A>
@@ -222,14 +269,29 @@ where
         entropy: &mut dyn Entropy,
     ) -> Result<mo::Config, Error> {
         let key = self.reserve(context)?;
+        self.assemble(key, context, number, multi, entropy)
+    }
+
+    fn assemble(
+        &mut self,
+        key: Option<[u8; 6]>,
+        context: Context<'_>,
+        number: &str,
+        multi: bool,
+        entropy: &mut dyn Entropy,
+    ) -> Result<mo::Config, Error> {
         let registration = context.registration;
         let local = registration.me.parse().map_err(|_| Error::Protocol)?;
         let proxy = registration.pcscf.parse().map_err(|_| Error::Protocol)?;
         let path = Bearer::new(local, proxy, None).ok_or(Error::Protocol)?;
-        if registration.port == 0 || registration.proxy_port == 0 {
+        if registration.port == 0 || registration.proxy_port == 0 || context.ps == 0 {
             return Err(Error::Protocol);
         }
-        let mut normalized = if let Some(homes) = &self.homes {
+        // The server of a conference comes from the operator's settings and
+        // not from a dial plan. No number of a user looks like this.
+        let mut normalized = if multi && number.starts_with("sip:") {
+            Some(std::borrow::Cow::Borrowed(number))
+        } else if let Some(homes) = &self.homes {
             let home = homes[context.binding.slot as usize]
                 .as_ref()
                 .filter(|h| h.binding == context.binding && h.epoch == context.epoch)
@@ -273,7 +335,9 @@ where
         let (id, tag) = bytes.split_at(8);
         let session = Session {
             me: path.local(),
-            port: registration.port,
+            // TS 24.229 §5.1.2A.1.1 uses the UE's protected server port
+            // in Via. The transport still sends from its own client port.
+            port: context.ps,
             pcscf: path.primary(),
             proxy_port: registration.proxy_port,
             routes: registration.routes.to_owned(),

@@ -164,6 +164,43 @@ def fault_paths(binary, packets):
 
     CTL.unlink(missing_ok=True)
     TONE.unlink(missing_ok=True)
+    for grant in [False, True]:
+        before = LOG.read_bytes()
+        proc = subprocess.Popen([*binary, "--ims-receive"], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            provide(b"header\n")
+            capture(packets[0x2F20, 0])
+            acknowledge(1, 0x2F20)
+            capture(packets[0x2F02, 1])
+            acknowledge(2, 0x2F02)
+            # The FIFO stands in for a series of independent sysfs opens.
+            # Let the helper see EOF before supplying the next snapshot.
+            time.sleep(0.03)
+            provide(b"header\n")
+            time.sleep(0.03)
+            require(LOG.read_bytes() == before and (ROOT / "aud-route").read_bytes() == b"0",
+                    "mixer, ADC and PCM must remain idle until Active")
+            if grant:
+                proc.stdin.write(b"A")
+                proc.stdin.flush()
+                provide(b"header\n")
+                capture(packets[0x2F00, -10] + packets[0x2F01, 92] + packets[0x2F02, 0])
+                acknowledge(3, 0x2F02)
+                require((ROOT / "aud-route").read_bytes() == b"1", "active local route")
+                require(b"/usr/bin/arecord " in LOG.read_bytes()[len(before):],
+                        "microphone only after explicit activation")
+                # The next tick waits in the fake kernel read.
+                time.sleep(0.1)
+            proc.stdin.close()
+            proc.stdin = None
+            provide(b"header\n")
+            shutdown(proc, expected_status=1)
+        finally:
+            reap(proc)
+    print("PASS staged IMS keeps PCM closed until grant and stops on parent loss before/after grant",
+          flush=True)
+
     for sig in [signal.SIGHUP, signal.SIGINT]:
         (ROOT / "aud-on").write_bytes(b"")
         proc = launch(binary, ["run", "speaker"])

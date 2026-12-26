@@ -289,7 +289,9 @@ fn matches_python_policy() {
                         _ => 0,
                     })
                 }),
-                bit(v[3]),
+                // The script refused SIM2 for good after the first deep sleep of
+                // the phone. That is the one difference, see `port_ready`.
+                bit(v[3]) || v[1] == "dpm_lost",
                 "{v:?}"
             ),
             _ => panic!("bad oracle {line}"),

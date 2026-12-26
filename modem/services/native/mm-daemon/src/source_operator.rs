@@ -493,6 +493,53 @@ mod tests {
     }
 
     #[test]
+    fn primary_operator_accepts_only_matching_packet_sa_reports() {
+        use a22x_radio_core::access::NR;
+        let observe = |state: &str, rows: &str| proof(10 * MS, 101 * MS, state, rows.as_bytes());
+        let rows = dual().replacen("ps_act=33", "ps_act=36", 1);
+        let sa = STATE.replace("act=33", "act=36");
+        let nr = observe(&sa, &rows).expect("current PS NR");
+        assert!(nr != registered());
+        let visited = sa.replace("state=2", "state=6");
+        let roaming = rows.replacen("ps=2", "ps=6", 1);
+        assert!(observe(&visited, &roaming).is_some());
+        assert!(observe(&visited, &rows).is_none());
+        assert!(observe(&sa, &roaming).is_none());
+        assert!(observe(&sa, &dual()).is_none());
+        assert!(observe(&STATE.replace("scg=0", "scg=1"), &rows).is_none());
+        assert!(observe(&sa, &rows.replacen("ps_event=4", "ps_event=3", 1)).is_none());
+        let cs = sa.replace("registered=8 domain=3", "registered=4 domain=2");
+        let circuit = rows
+            .replacen("cs_event=0 ps_event=4", "cs_event=4 ps_event=0", 1)
+            .replacen(
+                "cs=-1 ps=2 cs_act=-1 ps_act=36",
+                "cs=2 ps=-1 cs_act=36 ps_act=-1",
+                1,
+            )
+            .replacen("cs_ns=0 ps_ns=40000000", "cs_ns=40000000 ps_ns=0", 1);
+        assert!(observe(&cs, &circuit).is_none());
+
+        // The first operator report after a new technology still needs a
+        // new observation window. Never reuse the previous LTE proof.
+        let card = super::super::Primary {
+            event: 2,
+            card: Status::Ready,
+        };
+        let mut current = request();
+        current.radio = primary(sa.as_bytes(), card).unwrap().unwrap();
+        assert_eq!(current.radio.access, NR);
+        let first = Window::observe(None, current, nr, Ring::default(), now(101));
+        let head = read(KNOWN).unwrap();
+        assert!(Window::observe(Some(first), current, nr, head, now(104))
+            .since
+            .is_some());
+        let lte = Window::observe(None, request(), registered(), Ring::default(), now(101));
+        assert!(Window::observe(Some(lte), current, nr, head, now(104))
+            .since
+            .is_none());
+    }
+
+    #[test]
     fn exact_primary_domain_and_event_are_independent_of_the_card_counter() {
         let rows = dual();
         let first = Window::observe(None, request(), registered(), Ring::default(), now(101));

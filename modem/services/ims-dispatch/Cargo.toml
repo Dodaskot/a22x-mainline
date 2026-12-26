@@ -11,6 +11,7 @@ exclude = ["tests"]
 a22x-ims-client = { path = "../ims-client", default-features = false }
 a22x-ims-adapters = { path = "../ims-worker/adapters", default-features = false }
 a22x-ims-cp-driver = { path = "../ims-cp-driver", default-features = false }
+a22x-ims-sms = { path = "../ims-sms", default-features = false }
 a22x-ims-mo-driver = { path = "../ims-mo-driver", default-features = false }
 a22x-ims-mt-driver = { path = "../ims-mt-driver", default-features = false }
 a22x-ims-group-driver = { path = "../ims-group-driver", default-features = false }

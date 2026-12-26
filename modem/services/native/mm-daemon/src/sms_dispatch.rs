@@ -2,9 +2,10 @@
 //! durable reservation and the first write. The publisher sends State and
 //! MessageReference before taking the original invocation by its serial.
 use super::{
-    boottime, sms, Attempt, Backend, Binding, Completion, Delivery, Error, Output, Response,
-    Result, Transport, Work,
+    boottime, ims_sms, sms, Attempt, Backend, Binding, Completion, Delivery, Error, Output,
+    Response, Result, Transport, Work,
 };
+use a22x_ims_runtime::service::dispatch::sms::submit::Act;
 
 // Only the scheduler can construct a live transport. Tests can exercise the
 // same handoff in memory, including time spent waiting for journal sync.
@@ -56,6 +57,7 @@ struct Batch<'a> {
     previous: &'a mut Option<(Attempt, u64)>,
     replies: &'a mut Vec<Completion>,
     changed: &'a mut bool,
+    messages: &'a mut ims_sms::Messages,
 }
 
 impl Work {
@@ -68,6 +70,7 @@ impl Work {
                 previous: &mut self.previous_part,
                 replies: &mut self.completed,
                 changed: &mut self.authority_changed,
+                messages: &mut self.messages,
             },
             self.io.as_mut(),
         )
@@ -79,8 +82,18 @@ impl Work {
     }
 
     pub(super) fn next_sms(&mut self, backend: &mut Backend) -> Result<()> {
+        self.release_uncertain_sms(backend, boottime()?)?;
         let (mut batch, io) = self.sms_batch();
-        batch.advance(backend, io.ok_or(Error::Unsupported)?, boottime()?)
+        batch.advance(backend, io.ok_or(Error::Unsupported)?, boottime()?)?;
+        self.release_uncertain_sms(backend, boottime()?)
+    }
+
+    /// Never on a stopped transport: there the old fence still holds.
+    fn release_uncertain_sms(&mut self, backend: &mut Backend, now: u64) -> Result<()> {
+        if self.io.as_ref().is_some_and(|io| io.ready().is_ok()) {
+            self.sms.release_uncertain(backend, now)?;
+        }
+        Ok(())
     }
 }
 
@@ -97,6 +110,16 @@ impl Batch<'_> {
                         && i.ticket.object() == job.id =>
                 {
                     *self.issued = None;
+                    // Expired or withdrawn while the network had it: the
+                    // modem never did, whatever still comes from there.
+                    if self
+                        .messages
+                        .part
+                        .take_if(|p| p.serial == i.serial)
+                        .is_some()
+                    {
+                        self.sms.no_late_reply(job.owner.slot);
+                    }
                     Some(a)
                 }
                 (None, Some((a, _))) if a.owner == job.owner => {
@@ -115,7 +138,10 @@ impl Batch<'_> {
                 let io = io.as_deref_mut().ok_or(Error::Protocol)?;
                 // A failed settlement fences the shared transport. It cannot
                 // revoke an attributable modem receipt or eat its callback.
-                if c.uncertain || !io.ready() || io.settle(a).is_err() {
+                // An unknown result belongs to its request and lane (see
+                // release_uncertain); only a journal which cannot be
+                // settled makes the channel itself unusable.
+                if !io.ready() || io.settle(a).is_err() {
                     io.stop();
                 }
             }
@@ -164,7 +190,7 @@ impl Batch<'_> {
         self.sms.expire(b, now)?;
         self.complete(Some(io))?;
         if self.issued.is_some() {
-            return Ok(());
+            return self.over_ims(b, io, now);
         }
         if !io.ready() {
             return self.abort_followers(b, io, now);
@@ -224,6 +250,11 @@ impl Batch<'_> {
         if self.expire_unissued(b, io, now)? {
             return Ok(());
         }
+        // A message for help keeps the way which it always had.
+        let path = self.messages.ready(owner).filter(|_| {
+            b.object(ticket.object())
+                .is_ok_and(|o| !help(&o.number, b, owner))
+        });
         let request = match self.sms.request(b, ticket, u64::from(floor), now) {
             Ok(request) => request,
             // request() revalidates after sync and has already queued the
@@ -239,6 +270,17 @@ impl Batch<'_> {
         };
         let output = match request {
             sms::Request::Lookup { .. } => Output::Lookup,
+            sms::Request::Submit { centre, part, .. } if path.is_some() => {
+                let scope = path.ok_or(Error::Protocol)?;
+                let place = (part.number, part.total);
+                let until = ticket.deadline();
+                self.messages
+                    .hand_over(scope, a, serial, centre, part.bytes, place, until);
+                let issued = self.sms.issued(b).ok_or(Error::Protocol)?;
+                *self.previous = None;
+                *self.issued = Some((a, issued));
+                return Ok(());
+            }
             sms::Request::Submit { centre, part, .. } => Output::Submit {
                 centre,
                 tpdu: part.bytes,
@@ -250,6 +292,18 @@ impl Batch<'_> {
         let issued = self.sms.issued(b).ok_or(Error::Protocol)?;
         *self.previous = None;
         *self.issued = Some((a, issued));
+        self.written(b, io, now, sent)
+    }
+
+    /// After the only write of an issued request to the modem.
+    fn written(
+        &mut self,
+        b: &mut Backend,
+        io: &mut impl Port,
+        now: u64,
+        sent: Result<Delivery>,
+    ) -> Result<()> {
+        let (_, issued) = (*self.issued).ok_or(Error::Protocol)?;
         if matches!(sent, Ok(Delivery::Written)) {
             // BOOTTIME includes suspension inside write(). Even if the
             // request did leave, no late receipt may confirm this part.
@@ -265,6 +319,57 @@ impl Batch<'_> {
         self.complete(Some(io))
     }
 
+    /// The end of a part which was given to the registration of its line.
+    fn over_ims(&mut self, b: &mut Backend, io: &mut impl Port, now: u64) -> Result<()> {
+        let Some((part, act, reference)) = self.messages.ended() else {
+            return Ok(());
+        };
+        let Some((attempt, issued)) = *self.issued else {
+            return Err(Error::Protocol);
+        };
+        if part.attempt != attempt || part.serial != issued.serial {
+            return Err(Error::Protocol);
+        }
+        match act {
+            Act::Wait => return Err(Error::Protocol),
+            Act::Done => {
+                let step = self.sms.settle(b, issued, Some(reference), now)?;
+                if step == sms::Step::Ready {
+                    // The next part has its own marker, as with the modem.
+                    *self.previous = self.issued.take().map(|(a, i)| (a, i.serial));
+                }
+            }
+            Act::Fail => {
+                self.sms.settle(b, issued, None, now)?;
+            }
+            Act::Unknown => {
+                self.sms.write_failed(b, issued, now)?;
+                self.complete(Some(io))?;
+                self.sms.no_late_reply(part.scope.owner.slot);
+                return Ok(());
+            }
+            Act::FallbackNas => {
+                // Proven: it has not left, or the network has refused it. The
+                // modem gets the same part once, under the same marker.
+                if !io.ready() {
+                    self.sms.settle(b, issued, None, now)?;
+                    return self.complete(Some(io));
+                }
+                let output = Output::Submit {
+                    centre: &part.centre,
+                    tpdu: &part.tpdu,
+                    number: part.number,
+                    total: part.total,
+                };
+                let sent = io.write(attempt, output, part.deadline);
+                return self.written(b, io, now, sent);
+            }
+        }
+        // Too late for its own deadline: unknown, but not to the modem.
+        self.sms.no_late_reply(part.scope.owner.slot);
+        self.complete(Some(io))
+    }
+
     fn abort_followers(&mut self, b: &mut Backend, io: &mut impl Port, now: u64) -> Result<()> {
         // A failed settlement keeps its journal barrier. No follower can
         // reuse either lane, even if its own deadline is later.
@@ -276,6 +381,14 @@ impl Batch<'_> {
     }
 }
 
+/// The list of the voice service, with the numbers of this card.
+fn help(number: &str, b: &Backend, owner: Binding) -> bool {
+    a22x_voice_service::cs::wire::emergency(number, a22x_voice_service::card(b, owner))
+}
+
+#[cfg(test)]
+#[path = "sms_ims_cases.rs"]
+mod ims_tests;
 #[cfg(test)]
 #[path = "sms_dispatch_cases.rs"]
 mod tests;

@@ -9,6 +9,7 @@ use std::os::fd::RawFd;
 
 mod lane;
 mod routing;
+use dispatch::cp::ChannelState;
 use lane::Lane;
 
 /// At most this many worker events, one deadline and one pending packet
@@ -81,10 +82,26 @@ pub enum NoticeKind {
     },
 }
 
+/// The sound channel of one SIM in the modem, as the last client which used
+/// the modem has left it. It outlives any client in between whose sound is
+/// elsewhere.
+#[derive(Default)]
+struct Channel(ChannelState);
+
+impl Channel {
+    /// What the next client begins with. `old` is the client before it, if
+    /// the modem has carried out its commands.
+    fn next(&mut self, old: Option<ChannelState>) -> ChannelState {
+        self.0 = old.unwrap_or(self.0);
+        self.0
+    }
+}
+
 #[derive(Default)]
 pub struct Service {
     lanes: [Option<Lane>; 2],
     first: usize,
+    channels: [Channel; 2],
 }
 
 impl Service {
@@ -114,8 +131,41 @@ impl Service {
                 return Err(Error::InProgress);
             }
         }
-        *slot = Some(Lane::new(owner, config, now_ns)?);
+        // Live ports retain the last accepted registration after a worker
+        // exits. A new Initial for the same SIM must exceed it, including
+        // when an intervening replacement exits before its first exchange.
+        let floor = slot
+            .as_ref()
+            .filter(|old| old.owner == owner)
+            .map_or(0, |old| old.client.last_ticket());
+        let mut lane = Lane::new(owner, config, now_ns, floor)?;
+        // The channel belongs to the SIM slot, whichever client or card of it
+        // has started it.
+        let old = slot.as_ref().filter(|old| !old.apart);
+        let old = old.map(|old| old.dispatch.channel());
+        lane.dispatch
+            .inherit(self.channels[owner.slot as usize].next(old));
+        *slot = Some(lane);
         Ok(())
+    }
+    /// The commands of this client are not for the modem: its calls go over
+    /// Wi-Fi and have their sound on this side. Say so before its first step.
+    /// It neither stops the channel in the modem nor proves it silent.
+    pub fn apart(&mut self, owner: Binding) -> Result<(), Error> {
+        let lane = self.get(owner)?;
+        lane.apart = true;
+        lane.dispatch.inherit(ChannelState::default());
+        Ok(())
+    }
+    /// The modem still has the sound of a call of this slot which is over.
+    /// `Some(true)`: its client is there and closes it. `Some(false)`: that
+    /// client is gone, and only the next one over the cell can do it.
+    pub fn owed(&self, slot: Slot) -> Option<bool> {
+        let lane = self.lanes[slot as usize].as_ref().filter(|l| !l.apart);
+        match lane {
+            Some(lane) => lane.dispatch.owed().then(|| !lane.drained()),
+            None => (self.channels[slot as usize].0.owed(true)).then_some(false),
+        }
     }
     pub fn binding(&self, slot: Slot) -> Option<Binding> {
         self.lanes[slot as usize].as_ref().map(|l| l.owner)
@@ -137,6 +187,19 @@ impl Service {
     pub fn multi_ready(&self, owner: Binding) -> bool {
         self.lane(owner)
             .is_some_and(|l| l.ready() && l.client.multi_ready())
+    }
+    /// See Dispatcher::sms_line. Before the first packet of each turn.
+    pub fn sms_line(
+        &mut self,
+        owner: Binding,
+        declared: bool,
+        line: dispatch::sms::submit::Line,
+    ) -> Result<(), Error> {
+        self.get(owner)?.dispatch.sms_line(owner, declared, line)
+    }
+    pub fn sms_ready(&self, owner: Binding) -> bool {
+        self.lane(owner)
+            .is_some_and(|l| l.usable() && l.dispatch.sms_ready())
     }
     pub fn owns_voice(&self, owner: Binding) -> bool {
         self.lane(owner).is_some_and(|l| l.client.owns_voice())
@@ -218,6 +281,12 @@ impl Service {
     pub fn stop(&mut self, owner: Binding, now_ns: u64) -> Result<(), Error> {
         self.get(owner)?.stop(now_ns)
     }
+    /// See [dispatch::Dispatcher::farewell].
+    pub fn farewell(&mut self, owner: Binding) -> Vec<String> {
+        self.get(owner)
+            .map(|lane| lane.dispatch.farewell())
+            .unwrap_or_default()
+    }
     pub fn interrupt(&mut self, owner: Binding) -> Result<(), Error> {
         self.get(owner)?.interrupt()
     }
@@ -239,6 +308,34 @@ impl Service {
         match space {
             Space::Pipe => l.client.reconcile(owner, serial, outcome),
             Space::Dispatch => l.dispatch.reconcile(owner, serial, outcome),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A call over the cell, one over Wi-Fi, and one over the cell again.
+    #[test]
+    fn a_client_over_wifi_neither_stops_nor_silences_the_channel_of_the_modem() {
+        let owner = Binding {
+            slot: Slot::Two,
+            generation: 1,
+        };
+        let silent = dispatch::cp::State::new(owner).channel();
+        let running = silent.started();
+        assert_ne!(silent, running);
+        for left in [silent, running] {
+            let mut channel = Channel::default();
+            assert_eq!(channel.next(None), silent, "the first client");
+            // The client over the cell ends, one over Wi-Fi follows.
+            assert_eq!(channel.next(Some(left)), left);
+            // That one is no evidence, however many of them there were.
+            assert_eq!(channel.next(None), left);
+            assert_eq!(channel.next(None), left);
+            // Only a client of the modem can prove the silence.
+            assert_eq!(channel.next(Some(silent)), silent);
         }
     }
 }

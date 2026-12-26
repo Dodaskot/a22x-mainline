@@ -108,6 +108,48 @@ fn profile_changes_only_the_extension_and_keeps_standard_mm_signatures() {
 }
 
 #[test]
+fn call_local_decline_is_a_read_only_boolean() {
+    let path: ObjectPath = format!("{ROOT}/Call/1").into();
+    for enabled in [false, true] {
+        for declined in [false, true] {
+            check_read_only(&path, CALL, "A22xLocalDecline", declined, enabled, |_| {
+                let mut fields = Props::new();
+                fields.insert("A22xLocalDecline".into(), value(declined));
+                fields
+            });
+        }
+    }
+}
+
+#[test]
+fn call_local_hangup_is_a_read_only_boolean() {
+    let path: ObjectPath = format!("{ROOT}/Call/1").into();
+    for enabled in [false, true] {
+        for ended in [false, true] {
+            check_read_only(&path, CALL, "A22xLocalHangup", ended, enabled, |_| {
+                let mut fields = Props::new();
+                fields.insert("A22xLocalHangup".into(), value(ended));
+                fields
+            });
+        }
+    }
+}
+
+#[test]
+fn call_missed_is_a_read_only_boolean() {
+    let path: ObjectPath = format!("{ROOT}/Call/1").into();
+    for enabled in [false, true] {
+        for missed in [false, true] {
+            check_read_only(&path, CALL, "A22xMissed", missed, enabled, |_| {
+                let mut fields = Props::new();
+                fields.insert("A22xMissed".into(), value(missed));
+                fields
+            });
+        }
+    }
+}
+
+#[test]
 fn call_read_and_delta_agree_through_hold_and_release() {
     for slot in Slot::ALL {
         for enabled in [false, true] {
@@ -161,6 +203,21 @@ fn call_read_and_delta_agree_through_hold_and_release() {
                 }
                 prior = allowed;
             }
+        }
+    }
+}
+
+#[test]
+fn waiting_answer_hint_is_always_a_read_only_boolean() {
+    let path: ObjectPath = format!("{ROOT}/Call/1").into();
+    for enabled in [false, true] {
+        for available in [false, true] {
+            let ready = enabled && available;
+            check_read_only(&path, CALL, CAN_ACCEPT_WAITING, ready, enabled, |_| {
+                let mut fields = Props::new();
+                fields.insert(CAN_ACCEPT_WAITING.into(), value(ready));
+                fields
+            });
         }
     }
 }

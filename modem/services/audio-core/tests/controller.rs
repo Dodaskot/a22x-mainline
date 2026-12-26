@@ -90,6 +90,168 @@ fn active(bearer: Bearer) -> (State, Call, Session) {
     (state, active, session)
 }
 
+fn pickup(list: &[Call], id: Id) -> Event<'_> {
+    Event::PrepareReceive {
+        calls: Calls {
+            list,
+            volte_path: Some(id),
+            cs_action: true,
+            ..Calls::default()
+        },
+        call: id,
+    }
+}
+
+fn receiving(owner: Binding, leg: Call) -> (State, Session) {
+    let mut state = State::new(owner);
+    let update = state.observe(owner, 1, pickup(&[leg], leg.id)).unwrap();
+    let ops = drain(&mut state, 1, update);
+    let session = state.session(Helper::Voice).unwrap();
+    assert!(
+        ops[1]
+            == Command::PrepareReceive {
+                session,
+                call: leg.id
+            }
+    );
+    assert!(!state.local_audio_ready());
+    assert!(state.should_probe(1, true).is_none());
+    let update = state.observe(owner, 2, pickup(&[leg], leg.id)).unwrap();
+    assert!(drain(&mut state, 2, update) == vec![Command::Ringback(false)]);
+    (state, session)
+}
+
+#[test]
+fn a_single_matching_active_receipt_grants_the_original_helper_once() {
+    for slot in [Slot::One, Slot::Two] {
+        let owner = Binding { slot, ..OWNER };
+        let id = ids(owner)[0];
+        let (mut state, session) = receiving(owner, call(id, Bearer::Ims, Phase::RingingIn));
+        let active = call(id, Bearer::Ims, Phase::Active);
+        let other = Binding {
+            generation: owner.generation + 1,
+            ..owner
+        };
+        assert_eq!(
+            state.observe(other, 3, batch(&[active])).err(),
+            Some(Error::Stale)
+        );
+        let update = state.observe(owner, 3, batch(&[active])).unwrap();
+        assert!(
+            drain(&mut state, 3, update)
+                == vec![Command::Ringback(false), Command::ActivateReceive(session)]
+        );
+        assert!(state.local_audio_ready());
+        let update = state.observe(owner, 4, batch(&[active])).unwrap();
+        assert!(drain(&mut state, 4, update) == vec![Command::Ringback(false)]);
+    }
+}
+
+#[test]
+fn a_different_or_withdrawn_ims_leg_cannot_inherit_speech() {
+    let [id, other] = ids(OWNER);
+    let incoming = call(id, Bearer::Ims, Phase::RingingIn);
+    let active = call(id, Bearer::Ims, Phase::Active);
+    let wrong = call(other, Bearer::Ims, Phase::Active);
+    let mut state = State::new(OWNER);
+    for leg in [
+        active,
+        wrong,
+        Call {
+            closing: true,
+            ..incoming
+        },
+        call(id, Bearer::Cs, Phase::RingingIn),
+        call(id, Bearer::MultiIms, Phase::RingingIn),
+    ] {
+        assert_eq!(
+            state.observe(OWNER, 1, pickup(&[leg], id)).err(),
+            Some(Error::WrongState)
+        );
+    }
+    assert_eq!(
+        state
+            .observe(OWNER, 1, pickup(&[incoming, wrong], id))
+            .err(),
+        Some(Error::WrongState)
+    );
+    for roster in [
+        Calls {
+            list: &[wrong],
+            volte_path: Some(other),
+            ..Calls::default()
+        },
+        Calls {
+            list: &[active],
+            ..Calls::default()
+        },
+        Calls {
+            list: &[active],
+            volte_path: Some(id),
+            cs_action: true,
+            ..Calls::default()
+        },
+        Calls {
+            list: &[active, call(other, Bearer::Ims, Phase::Held)],
+            volte_path: Some(id),
+            ..Calls::default()
+        },
+        Calls {
+            list: &[incoming],
+            volte_path: Some(id),
+            ..Calls::default()
+        },
+        Calls::default(),
+    ] {
+        let (mut state, session) = receiving(OWNER, incoming);
+        let commands = observe(&mut state, 3, Event::Calls(roster));
+        assert!(commands
+            .iter()
+            .any(|op| matches!(*op,Command::Stop{session:s,..} if s==session)));
+        assert!(!commands.contains(&Command::ActivateReceive(session)));
+        assert!(state.session(Helper::Voice).is_none());
+        assert_eq!(
+            observe(&mut state, 4, pickup(&[incoming], id))
+                .iter()
+                .filter(|op| matches!(op, Command::PrepareReceive { .. }))
+                .count(),
+            0
+        );
+    }
+}
+
+#[test]
+fn failed_activation_retires_the_writer_and_cannot_be_replayed() {
+    let id = ids(OWNER)[0];
+    for outcome in [Outcome::Rejected, Outcome::Unknown] {
+        let (mut state, session) = receiving(OWNER, call(id, Bearer::Ims, Phase::RingingIn));
+        let first = state
+            .observe(OWNER, 3, batch(&[call(id, Bearer::Ims, Phase::Active)]))
+            .unwrap()
+            .effect
+            .unwrap();
+        assert!(first.command == Command::Ringback(false));
+        let activate = result(&mut state, 3, first.ticket, Outcome::Confirmed)
+            .effect
+            .unwrap();
+        assert!(activate.command == Command::ActivateReceive(session));
+        let stop = result(&mut state, 3, activate.ticket, outcome);
+        assert!(stop.fault.is_some());
+        assert!(matches!(stop.effect.unwrap().command,Command::Stop{session:s,..} if s==session));
+        assert!(state
+            .observe(
+                OWNER,
+                4,
+                Event::Completed {
+                    ticket: activate.ticket,
+                    outcome: Outcome::Confirmed,
+                    status: None
+                }
+            )
+            .is_err());
+    }
+}
+
 fn bluetooth(token: u64) -> Request<'static> {
     Request::SetBluetooth {
         on: token != 0,
@@ -209,7 +371,7 @@ fn session_token_and_two_clock_domains() {
         state.control().unwrap().to_string(),
         "route=bluetooth\nmute=0\nbt=45\n"
     );
-    assert_eq!(state.deadline_ns(), Some(now + 11_000_000_001));
+    assert_eq!(state.deadline_ns(), Some(now + 20_000_000_001));
     for status in [
         "045 active",
         "45  active",
@@ -326,9 +488,9 @@ fn session_token_and_two_clock_domains() {
 fn timeouts_close_the_blocked_owner_once() {
     let (mut state, active, session) = active(Bearer::Cs);
     control(&mut state, 10, 1, bluetooth(10), Outcome::Confirmed);
-    assert!(observe(&mut state, 11_000_000_010, Event::Tick).is_empty());
+    assert!(observe(&mut state, 20_000_000_010, Event::Tick).is_empty());
     assert!(state.properties().bluetooth_requested);
-    let actions = observe(&mut state, 11_000_000_011, Event::Tick);
+    let actions = observe(&mut state, 20_000_000_011, Event::Tick);
     assert!(matches!(
         actions.as_slice(),
         [Command::Control(Some(Control {
@@ -337,20 +499,184 @@ fn timeouts_close_the_blocked_owner_once() {
             ..
         }))]
     ));
-    assert_eq!(state.deadline_ns(), Some(22_000_000_012));
-    assert!(observe(&mut state, 22_000_000_011, Event::Tick).is_empty());
-    let actions = observe(&mut state, 22_000_000_012, Event::Tick);
+    assert_eq!(state.deadline_ns(), Some(40_000_000_012));
+    assert!(observe(&mut state, 40_000_000_011, Event::Tick).is_empty());
+    let actions = observe(&mut state, 40_000_000_012, Event::Tick);
     assert!(
         matches!(actions.as_slice(), [Command::Control(None), Command::Stop { session: s, grace_ms: HFP_STOP_MS }] if *s == session)
     );
     assert!(state.properties().bluetooth_blocked);
     assert!(state.session(Helper::Voice).is_none());
+    // The next helper has the voice at the phone.
     assert!(matches!(
-        observe(&mut state, 22_000_000_013, batch(&[active])).as_slice(),
-        [Command::Ringback(false)]
+        observe(&mut state, 40_000_000_013, batch(&[active])).as_slice(),
+        [Command::Ringback(false), Command::Start(s)] if *s != session
     ));
-    observe(&mut state, 22_000_000_014, batch(&[]));
+    observe(&mut state, 40_000_000_014, batch(&[]));
     assert!(state.local_audio_ready());
+}
+
+/// The roster does not change when a helper ends by itself. Before, the call
+/// went on without any voice, and no headset could take it either.
+#[test]
+fn a_voice_that_ends_by_itself_starts_again_in_the_same_call() {
+    let exit = |session| Event::Exited {
+        session,
+        status: None,
+    };
+    let id = ids(OWNER)[0];
+    let leg = call(id, Bearer::Ims, Phase::Active);
+    // Also the helper which was ready before the call was active.
+    let (mut state, first) = receiving(OWNER, call(id, Bearer::Ims, Phase::RingingIn));
+    let update = state.observe(OWNER, 3, batch(&[leg])).unwrap();
+    assert!(drain(&mut state, 3, update).contains(&Command::ActivateReceive(first)));
+    let mut session = first;
+    let mut now = 3;
+    for n in 1..=12 {
+        now += 1;
+        let mut ops = observe(&mut state, now, exit(session));
+        if n > 1 {
+            // At once only the first time. Then with pauses.
+            assert!(ops.is_empty());
+            assert_eq!(state.should_probe(now, true), None);
+            assert_eq!(state.headset_refusal(), Some("no voice helper runs"));
+            let due = state.deadline_ns().unwrap();
+            assert_eq!(due - now, if n == 2 { 500_000_000 } else { 1_000_000_000 });
+            assert!(observe(&mut state, due - 1, Event::Tick).is_empty());
+            now = due;
+            ops = observe(&mut state, now, Event::Tick);
+        }
+        let next = state.session(Helper::Voice).unwrap();
+        assert!(next != session && ops == [Command::Start(next)]);
+        assert_eq!(state.revivals(), n);
+        assert_eq!(state.should_probe(now, true), Some((next, id)));
+        assert_eq!(state.headset_refusal(), None);
+        session = next;
+    }
+    // One which has worked for a while starts at once again.
+    now += 10_000_000_000;
+    let ops = observe(&mut state, now, exit(session));
+    assert!(matches!(ops[..], [Command::Start(_)]));
+    assert_eq!(state.revivals(), 1);
+    observe(&mut state, now + 1, batch(&[]));
+    assert_eq!(state.deadline_ns(), None);
+    observe(&mut state, now + 2, batch(&[leg]));
+    assert_eq!(state.revivals(), 0);
+
+    // Also while the other side still has to answer the pickup: the media
+    // waits for a helper which is ready.
+    let (mut state, session) = receiving(OWNER, call(id, Bearer::Ims, Phase::RingingIn));
+    let ops = observe(&mut state, 3, exit(session));
+    let session = state.session(Helper::Voice).unwrap();
+    assert!(ops == [Command::PrepareReceive { session, call: id }]);
+    let ops = observe(&mut state, 4, batch(&[leg]));
+    assert!(ops.contains(&Command::ActivateReceive(session)));
+    // Not for a pickup which was withdrawn.
+    let ringing = call(id, Bearer::Ims, Phase::RingingIn);
+    let (mut state, session) = receiving(OWNER, ringing);
+    observe(&mut state, 3, batch(&[ringing]));
+    assert!(state.session(Helper::Voice) != Some(session));
+    assert_eq!(state.deadline_ns(), None);
+
+    // An outgoing call, before anybody has answered it.
+    let mut state = State::new(OWNER);
+    let leg = call(id, Bearer::Cs, Phase::RingingOut);
+    observe(&mut state, 1, batch(&[leg]));
+    let session = state.session(Helper::Voice).unwrap();
+    let ops = observe(&mut state, 2, exit(session));
+    assert!(matches!(ops[..], [Command::Start(s)] if s != session));
+
+    // A headset which did not give the voice back keeps its route blocked,
+    // but not the voice: the next helper has it at the phone.
+    let (mut state, active, session) = active(Bearer::Cs);
+    control(&mut state, 20, 1, bluetooth(20), Outcome::Confirmed);
+    let ops = observe(&mut state, 21, exit(session));
+    let next = state.session(Helper::Voice).unwrap();
+    assert!(ops == [Command::Control(None), Command::Start(next)] && next != session);
+    assert_eq!(state.headset_refusal(), Some("the route is blocked"));
+    assert_eq!(state.should_probe(22, true), None);
+    let poll = |status| Event::BluetoothPoll {
+        session: next,
+        status,
+    };
+    for word in [
+        None,
+        Some("20 active"),
+        Some("20 blocked"),
+        Some("19 reverted"),
+    ] {
+        observe(&mut state, 23, poll(word));
+        assert!(state.properties().bluetooth_blocked && state.talking(active.id));
+    }
+    // It has cleaned up. The headset gets another chance.
+    observe(&mut state, 24, poll(Some("20 reverted")));
+    assert!(state.local_audio_ready() && state.talking(active.id));
+    let later = 24 + HFP_RESCAN_NS;
+    assert_eq!(state.should_probe(later, true), Some((next, active.id)));
+}
+
+/// Also when the service itself has stopped the helper which was ready before
+/// the call was active, or could not start one: nothing else asks for it.
+#[test]
+fn a_conversation_never_stays_without_a_voice() {
+    const WAIT: u64 = 500_000_000;
+    let id = ids(OWNER)[0];
+    let leg = call(id, Bearer::Ims, Phase::Active);
+    let list = [leg];
+    let busy = Calls {
+        list: &list,
+        volte_path: Some(id),
+        cs_action: true,
+        ..Calls::default()
+    };
+    let (mut state, staged) = receiving(OWNER, call(id, Bearer::Ims, Phase::RingingIn));
+    let ops = observe(&mut state, 3, Event::Calls(busy));
+    assert!(matches!(ops.last(), Some(Command::Stop { session, .. }) if *session == staged));
+    assert!(state.session(Helper::Voice).is_none());
+    assert_eq!(state.deadline_ns(), Some(3 + WAIT));
+    assert!(observe(&mut state, 2 + WAIT, Event::Tick).is_empty());
+    let ops = observe(&mut state, 3 + WAIT, Event::Tick);
+    let session = state.session(Helper::Voice).unwrap();
+    assert!(session != staged && ops == [Command::Start(session)]);
+    assert_eq!(state.deadline_ns(), None);
+    // The usual next list changes nothing any more.
+    let ops = observe(&mut state, 4 + WAIT, batch(&list));
+    assert!(ops == [Command::Ringback(false)]);
+
+    // Every start is refused: the attempts go on with the call, with pauses.
+    let mut state = State::new(OWNER);
+    let mut now = 1;
+    let mut update = state.observe(OWNER, now, batch(&list)).unwrap();
+    let mut starts = 0;
+    loop {
+        while let Some(effect) = update.effect {
+            let voice = matches!(effect.command, Command::Start(s) if s.helper == Helper::Voice);
+            starts += u8::from(voice);
+            let outcome = if voice {
+                Outcome::Rejected
+            } else {
+                Outcome::Confirmed
+            };
+            update = result(&mut state, now, effect.ticket, outcome);
+        }
+        now = state.deadline_ns().unwrap();
+        if now > 60_000_000_000 {
+            break;
+        }
+        update = state.observe(OWNER, now, Event::Tick).unwrap();
+    }
+    assert_eq!(starts, 1 + 2 + 58);
+    assert_eq!(state.headset_refusal(), Some("no voice helper runs"));
+    observe(&mut state, now, batch(&[]));
+    assert_eq!(state.deadline_ns(), None);
+    // Ringing, or after the end, there is nothing to wait for.
+    let mut state = State::new(OWNER);
+    observe(
+        &mut state,
+        1,
+        batch(&[call(id, Bearer::Ims, Phase::RingingIn)]),
+    );
+    assert_eq!(state.deadline_ns(), None);
 }
 
 #[test]
@@ -367,10 +693,8 @@ fn final_ack_must_match_the_exiting_session() {
         observe(&mut state, 21, Event::Exited { session, status });
         assert_eq!(state.local_audio_ready(), status == Some("20 reverted"));
         observe(&mut state, 22, batch(&[active]));
-        assert_eq!(
-            state.session(Helper::Voice).is_some(),
-            status == Some("20 reverted")
-        );
+        // The voice in any case, and never of the old helper.
+        assert!(state.session(Helper::Voice).is_some_and(|s| s != session));
         assert!(matches!(
             state.observe(OWNER, 23, Event::Exited { session, status }),
             Err(Error::Stale)
@@ -977,7 +1301,7 @@ fn clearing_twice_preserves_the_original_token_and_release_deadline() {
     assert_eq!(state.properties(), Properties::default());
     assert!(state.control().is_none() && !state.local_audio_ready());
     let deadline = state.deadline_ns().unwrap();
-    assert_eq!(deadline, 11_000_000_011);
+    assert_eq!(deadline, 20_000_000_011);
     let confirm = observe(
         &mut state,
         11,
@@ -1247,4 +1571,234 @@ fn failed_end_of_call_unlink_blocks_cross_sim_handoff() {
         },
     );
     assert!(state.quiescent());
+}
+
+fn with_peer(call: &Call, holds: bool) -> Event<'_> {
+    Event::Calls(Calls {
+        list: std::slice::from_ref(call),
+        volte_path: Some(call.id),
+        peer_hold: holds,
+        ..Calls::default()
+    })
+}
+
+fn files(commands: &[Command]) -> Vec<Option<String>> {
+    let file = |c: &Command| match c {
+        Command::Control(c) => Some(c.map(|c| c.to_string())),
+        Command::Start(_) | Command::Stop { .. } => panic!("the helper keeps running"),
+        _ => None,
+    };
+    commands.iter().filter_map(file).collect()
+}
+
+/// The user's own mute comes back exactly as it was, whatever happened to it
+/// while the other side held the call.
+#[test]
+fn a_holding_peer_silences_the_microphone_and_leaves_the_choice_of_the_user() {
+    for before in [false, true] {
+        for during in [None, Some(false), Some(true)] {
+            let (mut s, leg, _) = active(Bearer::Ims);
+            if before {
+                control(&mut s, 2, 1, Request::SetMute(true), Outcome::Confirmed);
+            }
+            let held = files(&observe(&mut s, 3, with_peer(&leg, true)));
+            assert_eq!(held, [Some("route=earpiece\nmute=1\n".to_owned())]);
+            assert_eq!(
+                s.properties().mute,
+                before,
+                "only the user moves the button"
+            );
+            assert_eq!(s.peer_hold_due(), None);
+            // The same roster again needs no second write.
+            assert!(files(&observe(&mut s, 4, with_peer(&leg, true))).is_empty());
+            if let Some(on) = during {
+                control(&mut s, 5, 2, Request::SetMute(on), Outcome::Confirmed);
+                assert!(s.control().unwrap().mute);
+                assert_eq!(s.properties().mute, on);
+            }
+            let user = during.unwrap_or(before);
+            let back = files(&observe(&mut s, 6, with_peer(&leg, false)));
+            let file = user.then(|| "route=earpiece\nmute=1\n".to_owned());
+            assert_eq!(back, [file]);
+            assert_eq!(s.properties().mute, user);
+        }
+    }
+}
+
+#[test]
+fn a_hold_keeps_the_route_and_ends_with_the_call() {
+    let (mut s, leg, _) = active(Bearer::Ims);
+    control(&mut s, 2, 1, Request::SetSpeaker(true), Outcome::Confirmed);
+    let held = files(&observe(&mut s, 3, with_peer(&leg, true)));
+    assert_eq!(held, [Some("route=speaker\nmute=1\n".to_owned())]);
+    let back = files(&observe(&mut s, 4, with_peer(&leg, false)));
+    assert_eq!(back, [Some("route=speaker\nmute=0\n".to_owned())]);
+    observe(&mut s, 5, with_peer(&leg, true));
+    let end = observe(&mut s, 6, Event::Calls(Calls::default()));
+    assert!(end[0] == Command::Control(None));
+    assert!(s.quiescent() && s.control().is_none() && !s.properties().mute);
+    // The next call starts with an open microphone.
+    let next = observe(&mut s, 7, batch(&[leg]));
+    assert!(!next.iter().any(|c| matches!(c, Command::Control(_))));
+}
+
+#[test]
+fn a_refused_microphone_change_is_repeated_and_the_call_goes_on() {
+    for holds in [true, false] {
+        let (mut s, leg, session) = active(Bearer::Ims);
+        if !holds {
+            observe(&mut s, 2, with_peer(&leg, true));
+        }
+        let mut now = 3;
+        let first = s.observe(OWNER, now, with_peer(&leg, holds)).unwrap();
+        let mut effect = first.effect.unwrap();
+        for _ in 0..3 {
+            let u = result(&mut s, now, effect.ticket, Outcome::Rejected);
+            assert_eq!(u.fault, Some(Error::Rejected));
+            drain(&mut s, now, u_without_fault(u));
+            assert_eq!(s.peer_hold_due(), Some(holds));
+            assert!(!s.uncertain() && s.session(Helper::Voice) == Some(session));
+            let at = s.deadline_ns().unwrap();
+            assert_eq!(at, now + 1_000_000_000);
+            assert!(s
+                .observe(OWNER, at - 1, Event::Tick)
+                .unwrap()
+                .effect
+                .is_none());
+            effect = s.observe(OWNER, at, Event::Tick).unwrap().effect.unwrap();
+            assert!(matches!(effect.command, Command::Control(c) if c.is_some() == holds));
+            now = at;
+        }
+        assert!(result(&mut s, now, effect.ticket, Outcome::Confirmed)
+            .effect
+            .is_none());
+        assert_eq!((s.peer_hold_due(), s.deadline_ns()), (None, None));
+    }
+}
+
+fn u_without_fault(u: Update) -> Update {
+    Update { fault: None, ..u }
+}
+
+fn found(session: Session, call: Id, at: u64) -> Event<'static> {
+    Event::Headset {
+        session,
+        call,
+        connected: true,
+        monotonic_ns: at,
+    }
+}
+
+/// 25.12.2026: the voice came to the headset 1.5 s after the answer. The way
+/// there begins with the first tone, and nothing is left to do later.
+#[test]
+fn the_headset_has_a_dialed_call_before_its_answer() {
+    for bearer in [Bearer::Ims, Bearer::Cs] {
+        let id = ids(OWNER)[0];
+        let mut state = State::new(OWNER);
+        observe(&mut state, 1, batch(&[call(id, bearer, Phase::Dialing)]));
+        assert_eq!(state.should_probe(2, true), None);
+        let rings = call(id, bearer, Phase::RingingOut);
+        observe(&mut state, 3, batch(&[rings]));
+        let session = state.session(Helper::Voice).unwrap();
+        assert_eq!(state.should_probe(4, true), Some((session, id)));
+        let ops = observe(&mut state, 5, found(session, id, 5));
+        assert!(matches!(
+            ops[..],
+            [Command::Control(Some(Control { bt: Some(5), .. }))]
+        ));
+        let status = Some("5 active");
+        observe(&mut state, 6, Event::BluetoothPoll { session, status });
+        // The answer is no step of the route, and the helper stays the same.
+        let ops = observe(&mut state, 7, batch(&[call(id, bearer, Phase::Active)]));
+        assert!(ops == [Command::Ringback(false)]);
+        assert!(state.properties().bluetooth_active && state.talking(id));
+        assert_eq!(state.session(Helper::Voice), Some(session));
+    }
+}
+
+/// Busy, no answer or given up: the headset gets its music back at once.
+#[test]
+fn a_call_without_an_answer_leaves_the_headset() {
+    for active in [false, true] {
+        let id = ids(OWNER)[0];
+        let mut state = State::new(OWNER);
+        observe(
+            &mut state,
+            1,
+            batch(&[call(id, Bearer::Ims, Phase::RingingOut)]),
+        );
+        let session = state.session(Helper::Voice).unwrap();
+        observe(&mut state, 2, found(session, id, 2));
+        if active {
+            let status = Some("2 active");
+            observe(&mut state, 3, Event::BluetoothPoll { session, status });
+        }
+        let ops = observe(&mut state, 4, batch(&[]));
+        assert!(
+            ops[..3]
+                == [
+                    Command::Control(None),
+                    Command::Ringback(false),
+                    Command::Stop {
+                        session,
+                        grace_ms: HFP_STOP_MS
+                    }
+                ]
+        );
+        assert!(state.quiescent());
+    }
+}
+
+/// One attempt while it rings. It takes nothing from the conversation, and
+/// the choice of the person counts for both.
+#[test]
+fn what_fails_while_it_rings_is_tried_again_with_the_answer() {
+    for declined in [false, true] {
+        let id = ids(OWNER)[0];
+        let rings = call(id, Bearer::Ims, Phase::RingingOut);
+        let mut state = State::new(OWNER);
+        observe(&mut state, 1, batch(&[rings]));
+        let session = state.session(Helper::Voice).unwrap();
+        observe(&mut state, 2, found(session, id, 2));
+        if declined {
+            let off = Request::SetBluetooth {
+                on: false,
+                monotonic_ns: 0,
+            };
+            let update = state.prepare(OWNER, 1, 3, off).unwrap();
+            drain(&mut state, 3, update);
+        }
+        let status = Some("2 reverted");
+        observe(&mut state, 4, Event::BluetoothPoll { session, status });
+        assert!(state.local_audio_ready());
+        assert_eq!(state.should_probe(60_000_000_000, true), None);
+        let now = 60_000_000_001;
+        observe(
+            &mut state,
+            now,
+            batch(&[call(id, Bearer::Ims, Phase::Active)]),
+        );
+        let next = (!declined).then_some((session, id));
+        assert_eq!(state.should_probe(now, true), next);
+        assert_eq!(state.headset_failures(), 0);
+    }
+}
+
+/// Another call beside the ringing one takes the voice back to the phone.
+#[test]
+fn a_second_call_ends_the_way_of_a_ringing_one() {
+    let [id, other] = ids(OWNER);
+    let rings = call(id, Bearer::Cs, Phase::RingingOut);
+    let mut state = State::new(OWNER);
+    observe(&mut state, 1, batch(&[rings]));
+    let session = state.session(Helper::Voice).unwrap();
+    observe(&mut state, 2, found(session, id, 2));
+    observe(
+        &mut state,
+        3,
+        batch(&[rings, call(other, Bearer::Cs, Phase::Waiting)]),
+    );
+    assert!(!state.properties().bluetooth_requested);
+    assert_eq!(state.should_probe(4, true), None);
 }

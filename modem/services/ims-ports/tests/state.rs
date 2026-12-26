@@ -218,6 +218,26 @@ fn inline_keys_are_single_use_and_only_valid_sources_reach_the_owner() {
     ));
 }
 
+/// An answer to a received SMS goes back on any path that still exists. A
+/// message of ours needs a registration which can carry it now.
+#[test]
+fn an_sms_is_sent_only_on_a_usable_line_and_answered_on_a_reachable_one() {
+    let mut p = Ports::new(Random, Recorder::default());
+    p.grant(view(A, 8, 90), 0, ready(false), ROWS).unwrap();
+    let mut serial = 0;
+    let mut put = |p: &mut Ports<Random, Recorder>, answer| {
+        serial += 1;
+        p.inline(Key { binding: A, serial }, Source::Sms, answer, "packet")
+    };
+    assert_eq!(put(&mut p, true), Outcome::Confirmed);
+    assert_eq!(put(&mut p, false), Outcome::Rejected);
+    p.availability(A, 8, 2, ready(true)).unwrap();
+    assert_eq!(put(&mut p, false), Outcome::Confirmed);
+    p.close(A, 8).unwrap();
+    assert_eq!(put(&mut p, true), Outcome::Rejected);
+    assert_eq!(p.inline_mut().writes.len(), 2);
+}
+
 #[derive(Default)]
 struct FakeMt(usize);
 impl Incoming for FakeMt {

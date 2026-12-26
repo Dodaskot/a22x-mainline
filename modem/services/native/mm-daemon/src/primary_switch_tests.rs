@@ -44,6 +44,7 @@ fn proof(op: Operation, run: u64, lane: files::Lane, raw: &str) -> Option<Primar
         },
         template,
         &selected,
+        false,
     )
 }
 
@@ -110,7 +111,7 @@ fn apn_change_or_override_does_not_authorize_an_existing_template() {
     }
     let template = Template::parse(OP.binding, 17, RAW.as_bytes()).unwrap();
     let manual = files::Apn::new(6, "data.test", "u", "").unwrap();
-    assert!(PrimarySwitch::observe(OP, LANE, view(), template, &manual).is_none());
+    assert!(PrimarySwitch::observe(OP, LANE, view(), template, &manual, false).is_none());
 }
 
 #[test]
@@ -172,4 +173,56 @@ fn service_switch_and_template_share_the_operation_without_claiming_a_connected_
     assert!(update.effects.is_empty());
     assert_eq!(service.uncertain(), Some(op));
     assert!(!service.projection(b).unwrap().config.connected());
+}
+
+#[test]
+fn a_default_return_is_not_a_reversible_profile_installation() {
+    use a22x_n084_io::{apn_idle, ApnSet};
+
+    let blank = "type=0x06 apn= auth=0x00 user_len=0 pass_len=0 pending=0 set=0 reopen=0\n";
+    let original = || proof(OP, 17, LANE, blank).unwrap();
+    assert!(original().template.control.network_default());
+    assert!(original().confirms(original()));
+    // A separate SET would advance the device-wide revision. Neither
+    // writing a blank sentinel nor accepting a blank at a nonzero revision
+    // is part of the current transport contract.
+    for name in ["", "-"] {
+        assert!(ApnSet::new(6, name, false).is_err());
+    }
+    let restored = blank.replace("set=0", "set=2");
+    assert!(apn_idle(restored.as_bytes()).is_none());
+    assert!(Template::parse(OP.binding, 17, restored.as_bytes()).is_err());
+
+    // The next card may select a different verified APN. It cannot inherit
+    // the old return ticket, or approve an anonymous but mismatching name.
+    let mut replacement = OP;
+    replacement.binding.generation += 1;
+    let fresh = proof(replacement, 17, LANE, blank).unwrap();
+    assert!(!original().confirms(fresh));
+    let retained = RAW.replace("apn=", "apn=old.").replace("set=19", "set=1");
+    assert_eq!(apn_idle(retained.as_bytes()), Some(1));
+    assert!(proof(replacement, 17, LANE, &retained).is_none());
+}
+
+#[test]
+fn primary_session_requires_an_unchanged_credential_free_selection() {
+    let blank = "type=0x06 apn= auth=0x00 user_len=0 pass_len=0 pending=0 set=0 reopen=0\n";
+    let observe = |kind, name, user, pass| {
+        let selected = files::Apn::new(kind, name, user, pass).unwrap();
+        let template = Template::parse(OP.binding, 17, blank.as_bytes()).unwrap();
+        PrimarySwitch::observe(OP, LANE, view(), template, &selected, false)
+    };
+    let original = || proof(OP, 17, LANE, blank).unwrap();
+    assert!(proof(OP, 17, LANE, RAW).unwrap().profile.is_none());
+    assert!(original().confirmed(original()).unwrap().profile.is_some());
+    for (kind, name) in [(6, "other.test"), (5, "data.test"), (2, "data.test")] {
+        assert!(!original().confirms(observe(kind, name, "", "").unwrap()));
+    }
+    for (name, user, pass) in [
+        ("a..b", "", ""),
+        ("data.test", "u", ""),
+        ("data.test", "", "p"),
+    ] {
+        assert!(observe(6, name, user, pass).is_none());
+    }
 }

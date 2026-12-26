@@ -137,6 +137,8 @@ pub type Intent = Update;
 #[derive(Clone, Copy)]
 struct Active {
     binding: Binding,
+    original_registration: Option<Registration>,
+    same_primary_ps: bool,
     grant: Roaming,
     session: Session,
     config: Config,
@@ -171,6 +173,16 @@ fn refused(_slot: Slot, _why: &str) {
         "a22x-modemd: data connect SIM{} refused ({_why})",
         _slot.number()
     );
+}
+
+/// Why this registration opens no data for this request. On 25.12.2026 all of
+/// it was called roaming, also at home without any packet registration.
+fn not_admitted(binding: Binding, registration: Option<Registration>) -> &'static str {
+    match registration.filter(|r| r.binding == binding) {
+        None => "no packet registration",
+        Some(r) if r.packet == 6 => "roaming is not allowed",
+        Some(_) => "not at home, which is all this profile allows",
+    }
 }
 
 impl Pending {
@@ -357,6 +369,21 @@ impl State {
             && (!self.dual || s.owner == Some(slot))
     }
 
+    /// Earliest time to sample a latched NM target. A later Connect
+    /// still needs its own fresh, directed proof of peer idleness.
+    pub fn inspection_at(&self, binding: Binding) -> Option<u64> {
+        (self.dual
+            && self.require(binding, self.now).is_ok()
+            && self.active.is_none()
+            && self.pending.is_none()
+            && self.uncertain.is_none())
+        .then_some(self.lines[other(binding.slot) as usize].settled_at)
+    }
+
+    pub fn can_inspect_target(&self, binding: Binding) -> bool {
+        self.inspection_at(binding).is_some_and(|at| self.now >= at)
+    }
+
     fn settled(&self, slot: Slot) -> bool {
         self.now >= self.lines[other(slot) as usize].settled_at
     }
@@ -404,7 +431,7 @@ impl State {
         }
         let previous = self.active.map(|a| a.grant).unwrap_or_default();
         let grant = data_grant(binding, opts.roaming, previous, s.registration)
-            .inspect_err(|_| refused(slot, "roaming"))?;
+            .inspect_err(|_| refused(slot, not_admitted(binding, s.registration)))?;
         let session = s.session.ok_or(Error::WrongState).inspect_err(|_| {
             refused(slot, "no address yet");
         })?;
@@ -473,7 +500,7 @@ impl State {
                     self.cancel(&mut out, Error::WrongState);
                     out.cancelled = out.reply.take();
                 }
-                self.withdraw(slot, &mut out);
+                self.withdraw(slot, &mut out, "disconnect");
                 if slot == Slot::One && self.sample(binding).is_ok_and(|s| !s.held) {
                     out.reset_mms = true;
                     self.lines[0].mms_present = false;
@@ -519,8 +546,14 @@ impl State {
         Ok(out)
     }
 
-    fn withdraw(&mut self, slot: Slot, out: &mut Update) {
+    fn withdraw(&mut self, slot: Slot, out: &mut Update, _reason: &'static str) {
         if self.connected(slot) {
+            // Fixed labels only. No addresses, settings or card data.
+            #[cfg(not(test))]
+            eprintln!(
+                "a22x-modemd: data SIM{} withdrawn ({_reason})",
+                slot.number()
+            );
             self.active = None;
             self.lines[slot as usize].settled_at = self.now.saturating_add(SETTLE_NS);
             out.withdrawn = Some(slot);
@@ -553,7 +586,7 @@ impl State {
         }
         let slot = binding.slot;
         if self.connected(slot) {
-            self.withdraw(slot, out);
+            self.withdraw(slot, out, "retired");
             out.reconnect = Some(Reconnect::Cancel);
             out.forget_primary = slot == Slot::One;
         }
@@ -580,34 +613,84 @@ impl State {
         Ok(out)
     }
 
+    /// The MM owner replaces this on *every* radio publication, including
+    /// absent evidence. It belongs to this active session only. It never
+    /// enters the samples used by validate(), setup() or a later activation.
+    pub fn set_primary_watch(&mut self, proof: Option<(Binding, u8)>) -> bool {
+        let Some(active) = self.active.as_mut().filter(|a| a.binding.slot == Slot::One) else {
+            return false;
+        };
+        let same = active.grant != Roaming::Any
+            && proof.is_some_and(|(binding, code)| {
+                binding == active.binding
+                    && active
+                        .original_registration
+                        .is_some_and(|r| r.packet == i32::from(code))
+            });
+        let changed = same != active.same_primary_ps;
+        active.same_primary_ps = same;
+        changed
+    }
+
     fn watch_active(&mut self, binding: Binding, s: Snapshot, changed: bool, out: &mut Update) {
         let Some(active) = self.active else { return };
         let slot = active.binding.slot;
         if !self.selected(slot, s) {
-            self.withdraw(slot, out);
+            self.withdraw(
+                slot,
+                out,
+                match () {
+                    _ if !s.mobile_enabled => "data-disabled",
+                    _ if !s.radio_on => "radio-off",
+                    _ if s.selected != Some(slot) => "selection",
+                    _ => "owner",
+                },
+            );
             out.forget_primary = slot == Slot::One;
             return;
         }
         if active.binding != binding {
             return;
         }
-        if data_grant(binding, active.grant, active.grant, s.registration).is_err() {
-            self.withdraw(slot, out);
+        // A live report always wins. Only keep the grant that was actually
+        // checked at establishment. Never derive a public roaming status.
+        let registration = s.registration.or(active
+            .original_registration
+            .filter(|_| active.same_primary_ps));
+        if data_grant(binding, active.grant, active.grant, registration).is_err() {
+            self.withdraw(
+                slot,
+                out,
+                if registration.is_some() {
+                    "registration-mismatch"
+                } else {
+                    "registration-missing"
+                },
+            );
             out.forget_primary = slot == Slot::One;
             out.reconnect = Some(Reconnect::Cancel);
         } else if !s.visible || !s.present || s.session.is_none() || (slot == Slot::One && s.held) {
-            self.withdraw(slot, out);
+            self.withdraw(
+                slot,
+                out,
+                match () {
+                    _ if !s.visible => "hidden",
+                    _ if !s.present => "absent",
+                    _ if s.session.is_none() => "session-missing",
+                    _ => "held",
+                },
+            );
             self.rejoin = slot == Slot::Two && !s.visible;
             out.primary_down = slot == Slot::One && s.session.is_none();
         } else if changed && s.session == Some(active.session) {
             // Same addresses, different establishment. An old handoff
             // cannot authorize publication or recovery on this context.
-            self.withdraw(slot, out);
+            self.withdraw(slot, out, "establishment-changed");
             self.rejoin = false;
             out.forget_primary = slot == Slot::One;
             out.reconnect = Some(Reconnect::Cancel);
         } else if s.session != Some(active.session) {
-            self.withdraw(slot, out);
+            self.withdraw(slot, out, "addresses-changed");
             if slot == Slot::Two {
                 self.rejoin = true;
             } else {
@@ -793,6 +876,8 @@ impl State {
                 }
                 self.active = Some(Active {
                     binding,
+                    original_registration: s.registration,
+                    same_primary_ps: false,
                     grant,
                     session,
                     config,
@@ -817,6 +902,52 @@ impl State {
             result,
         });
         Ok(())
+    }
+
+    /// The selection change already detached the live peer. If the owner
+    /// witnessed that exact withdrawal, count its elapsed time once. A
+    /// separate switch or a missing peer still starts the entire interval.
+    /// This does not satisfy the NM peer check or grant a bearer.
+    pub fn switched_after_withdrawal(
+        &mut self,
+        from: Binding,
+        to: Binding,
+        withdrawn_ns: u64,
+        now_ns: u64,
+    ) -> Result<Update, Error> {
+        let end = self.lines[from.slot as usize].settled_at;
+        let same = self.dual
+            && self.active.is_none()
+            && self.pending.is_none()
+            && self.uncertain.is_none()
+            && from.slot != to.slot
+            && self.peer_check.is_none_or(|(old, _)| old != from)
+            && self.require(to, now_ns).is_ok()
+            && withdrawn_ns < now_ns
+            && now_ns < end
+            && withdrawn_ns.checked_add(SETTLE_NS) == Some(end)
+            && [from, to].iter().all(|&b| {
+                self.sample(b).is_ok_and(|s| {
+                    s.mobile_enabled
+                        && s.radio_on
+                        && s.selected == Some(to.slot)
+                        && s.owner.is_none()
+                        && s.present
+                        && s.visible
+                        && !s.held
+                })
+            });
+        let update = self.observe(from, now_ns, Event::Switched)?;
+        if same {
+            self.lines[from.slot as usize].settled_at = end;
+            #[cfg(not(test))]
+            eprintln!(
+                "a22x-modemd: data SIM{} prior withdrawal elapsed_ms={}",
+                from.slot.number(),
+                (now_ns - withdrawn_ns) / 1_000_000
+            );
+        }
+        Ok(update)
     }
 
     pub fn observe(
@@ -927,7 +1058,7 @@ impl State {
                 if !self.dual {
                     return Err(Error::Unsupported);
                 }
-                self.withdraw(slot, &mut out);
+                self.withdraw(slot, &mut out, "switched");
                 if self.pending.is_some_and(|p| p.binding == binding) {
                     self.cancel(&mut out, Error::WrongState);
                 }

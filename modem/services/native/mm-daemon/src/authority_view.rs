@@ -4,6 +4,9 @@
 //! generation is normally the SIM serial. After a withdrawal without a SIM
 //! change the old grant must never become valid again, even if a consumer
 //! did not sample the gap.
+//!
+//! In flight mode a line can still go over Wi-Fi. It then has a grant of its
+//! own, for the time between its allowance and the next full block.
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(crate) struct View {
@@ -16,6 +19,13 @@ pub(crate) struct View {
     online: bool,
     blocked: bool,
     interrupted: bool,
+    /// Wi-Fi is off as well: nothing can go anywhere.
+    sealed: bool,
+    /// Lines over Wi-Fi without the mobile radio.
+    air: [bool; 2],
+    wanted_air: [bool; 2],
+    /// What the last update has told everybody.
+    announced: [u64; 2],
 }
 
 impl View {
@@ -30,16 +40,41 @@ impl View {
         }
     }
 
-    pub(crate) fn generations(&self) -> [u64; 2] {
-        if self.interrupted {
-            return [0; 2];
+    #[cfg(any(test, all(feature = "service", not(feature = "guest"))))]
+    pub(crate) fn observe_sealed(&mut self, sealed: bool) {
+        self.sealed = sealed;
+        if sealed {
+            self.air = [false; 2];
         }
-        self.published()
+    }
+
+    /// Ends at once, and begins with the next update under a new number.
+    #[cfg(any(test, all(feature = "swu", not(feature = "guest"))))]
+    pub(crate) fn observe_air(&mut self, lines: [bool; 2]) {
+        self.wanted_air = lines;
+        for (air, wanted) in self.air.iter_mut().zip(lines) {
+            *air &= wanted;
+        }
+    }
+
+    /// This grant is not for the mobile radio.
+    pub(crate) fn in_air(&self, slot: usize) -> bool {
+        self.air[slot]
+    }
+
+    pub(crate) fn generations(&self) -> [u64; 2] {
+        let mut all = self.published();
+        for (generation, air) in all.iter_mut().zip(self.air) {
+            if self.interrupted && !air {
+                *generation = 0;
+            }
+        }
+        all
     }
 
     fn published(&self) -> [u64; 2] {
         std::array::from_fn(|i| {
-            if self.online && self.current[i] != 0 {
+            if (self.online || self.air[i]) && self.current[i] != 0 {
                 self.issued[i]
             } else {
                 0
@@ -52,7 +87,8 @@ impl View {
     }
 
     pub(crate) fn epoch(&self, slot: usize, owner: u64) -> Option<u64> {
-        (self.online && !self.interrupted && self.accepts(slot, owner)).then(|| self.issued[slot])
+        let granted = self.online && !self.interrupted || self.air.get(slot) == Some(&true);
+        (granted && self.accepts(slot, owner)).then(|| self.issued[slot])
     }
 
     pub(crate) fn child(&self, slot: usize, owner: u64, id: u64) -> Option<u64> {
@@ -88,6 +124,8 @@ impl View {
         let mut next = *self;
         next.online = radio_on == Some(true) && !self.blocked;
         next.interrupted = false;
+        let open = !self.sealed && radio_on == Some(false);
+        next.air = self.wanted_air.map(|wanted| wanted && open);
         let mut resumed = [false; 2];
         for (slot, generation) in observed.into_iter().enumerate() {
             next.current[slot] = generation;
@@ -97,7 +135,8 @@ impl View {
                 }
                 next.last[slot] = generation;
             }
-            if !next.online || generation == 0 || self.epoch(slot, generation).is_some() {
+            let granted = next.online || next.air[slot];
+            if !granted || generation == 0 || self.epoch(slot, generation).is_some() {
                 continue;
             }
             next.issued[slot] = self.issued[slot]
@@ -120,7 +159,8 @@ impl View {
         }
         // Compare with the last announced pair, even if an observation
         // already made the old grant unusable before this publication.
-        let changed = next.published() != self.published();
+        next.announced = next.published();
+        let changed = next.announced != self.announced;
         *self = next;
         Ok(changed)
     }
@@ -187,6 +227,54 @@ mod tests {
         assert_eq!(v.generations(), [2, 5]);
         assert_eq!(v.child(1, 4, 8), None);
         assert_eq!(v.child(1, 4, 9), Some(5));
+    }
+
+    #[test]
+    fn a_line_over_wifi_has_its_own_grant_in_flight_mode() {
+        let mut v = View::default();
+        let owners = [1, 4];
+        let update = |v: &mut View, radio| v.update(owners, Some(radio), || 8);
+        v.refresh(owners).unwrap();
+        // Flight mode first takes everything, also what was allowed before.
+        v.observe_blocked(Some(true));
+        v.observe_sealed(true);
+        v.observe_air([false, true]);
+        assert_eq!(update(&mut v, false), Ok(true));
+        assert_eq!(v.generations(), [0; 2]);
+        // Then the user switches Wi-Fi on. The old grant stays dead.
+        v.observe_blocked(Some(true));
+        v.observe_sealed(false);
+        assert_eq!(v.epoch(1, 4), None);
+        assert_eq!(update(&mut v, false), Ok(true));
+        assert_eq!((v.generations(), v.in_air(1)), ([0, 5], true));
+        assert_eq!((v.epoch(0, 1), v.child(1, 4, 8)), (None, None));
+        // Every turn tells again that the radio is off.
+        v.observe_blocked(Some(true));
+        assert_eq!((v.epoch(1, 4), v.child(1, 4, 9)), (Some(5), Some(5)));
+        assert_eq!(update(&mut v, false), Ok(false));
+        // Wi-Fi goes: at once, and never back with the same number.
+        v.observe_sealed(true);
+        assert_eq!((v.epoch(1, 4), v.generations()), (None, [0; 2]));
+        v.observe_sealed(false);
+        assert_eq!(v.epoch(1, 4), None);
+        assert_eq!(update(&mut v, false), Ok(true));
+        assert_eq!(v.epoch(1, 4), Some(6));
+        // Everybody hears of the loss, although it counted before.
+        v.observe_sealed(true);
+        assert_eq!(update(&mut v, false), Ok(true));
+        assert_eq!(update(&mut v, false), Ok(false));
+        v.observe_sealed(false);
+        assert_eq!(update(&mut v, false), Ok(true));
+        // The end of flight mode: both have the radio again.
+        v.observe_blocked(Some(false));
+        assert_eq!(update(&mut v, true), Ok(true));
+        // The line goes on without a gap, so its grant does as well.
+        assert_eq!((v.generations(), v.in_air(1)), ([2, 7], false));
+        // A sample which is not certain grants nothing.
+        v.observe_blocked(Some(true));
+        v.observe_air([true; 2]);
+        assert_eq!(v.update(owners, None, || 8), Ok(true));
+        assert_eq!(v.generations(), [0; 2]);
     }
 
     #[test]

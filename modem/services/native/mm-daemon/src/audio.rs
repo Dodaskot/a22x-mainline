@@ -1,9 +1,9 @@
 //! One physical audio lease across both slots. Keep each slot's effect counter
 //! for its whole generation, including intervals with no active call.
-use crate::transport::{Attempt, Output, Transport};
+use crate::transport::{Attempt, OpKind, Output, Transport};
 use a22x_audio_core::{
-    Binding, Command, Error, Event, Helper, Id, Outcome, Properties, Reply, Request, Session,
-    Signal, State, Update,
+    Address, Binding, Command, Error, Event, Headset, Helper, Id, Outcome, Properties, Reply,
+    Request, Session, Signal, State, Update, HFP_ATTEMPTS,
 };
 use a22x_audio_io::{AudioIo, Notice};
 use a22x_n084_io::{clock, Delivery};
@@ -11,6 +11,9 @@ use a22x_telephony::backend::Backend;
 use a22x_voice_service::{self as voice, AudioSnapshot};
 use std::time::Duration;
 
+#[cfg(any(test, feature = "swu"))]
+#[path = "audio/air.rs"]
+mod air;
 mod headsets;
 mod media;
 mod shutdown;
@@ -29,10 +32,20 @@ fn count(serial: &mut u64) -> Result<u64> {
     Ok(*serial)
 }
 
+/// Shorter obstacles are part of every call.
+const EXPLAIN_NS: u64 = 1_500_000_000;
+
 pub struct Controller {
     io: AudioIo,
     auto: bool,
     discovery: headsets::Discovery<(Session, Id)>,
+    roster: headsets::Roster,
+    /// The choice of the person. It outlives a call and a reconnection.
+    headset: Option<Address>,
+    /// The call whose voice returns to the phone on its way to `headset`.
+    moving: Option<Id>,
+    /// Since when, and whether told, a connected headset stays without voice.
+    without: Option<(Id, u64, bool)>,
     state: [Option<(Binding, State)>; 2],
     focus: Option<Attempt>,
     last: AudioSnapshot,
@@ -40,6 +53,21 @@ pub struct Controller {
     retiring: bool,
     closing: bool,
     failed: bool,
+    #[cfg(any(test, feature = "swu"))]
+    air: Option<air::Air>,
+}
+
+/// For the journal. Without calls, sessions or addresses.
+fn step(command: Command) -> &'static str {
+    match command {
+        Command::Control(_) => "control",
+        Command::Ringback(_) => "ringback",
+        Command::Start(_) => "start",
+        Command::PrepareReceive { .. } => "prepare",
+        Command::ActivateReceive(_) => "activate",
+        Command::Stop { .. } => "stop",
+        Command::Dtmf { .. } => "tone",
+    }
 }
 
 impl Controller {
@@ -49,6 +77,10 @@ impl Controller {
             io,
             auto: std::env::var_os("A22X_BT_AUTO").is_none_or(|v| v == "1"),
             discovery: headsets::Discovery::new(),
+            roster: headsets::Roster::default(),
+            headset: None,
+            moving: None,
+            without: None,
             state: [None, None],
             focus: None,
             last: AudioSnapshot::default(),
@@ -56,10 +88,17 @@ impl Controller {
             retiring: false,
             closing: false,
             failed: false,
+            #[cfg(any(test, feature = "swu"))]
+            air: None,
         }
     }
     fn owner(&self) -> Option<Binding> {
         self.focus.map(|f| f.owner)
+    }
+    /// The record of the audio lease, while `owner` holds it.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn lease(&self, owner: Binding) -> Option<Attempt> {
+        self.focus.filter(|f| f.owner == owner)
     }
     fn selected(&self) -> bool {
         cfg!(all(feature = "service", not(feature = "guest"))) && self.io.selected_runtime()
@@ -133,6 +172,27 @@ impl Controller {
             && !self.failed
             && self.get().is_none_or(State::local_audio_ready)
     }
+    /// The voice helper runs for this active call, so the microphone reaches
+    /// the modem. Mute is a choice of the user and changes nothing here.
+    pub(crate) fn talking(&self, call: Id) -> bool {
+        self.get().is_some_and(|s| s.talking(call))
+    }
+    /// The modem has confirmed the speech channel of the helper which runs for
+    /// this line. Before that a media start has nobody to talk to.
+    pub(crate) fn speech_ready(&self, owner: Binding) -> bool {
+        let session = self
+            .get()
+            .filter(|_| self.owner() == Some(owner))
+            .and_then(|s| s.session(Helper::Voice));
+        let Some(session) = session else {
+            return false;
+        };
+        #[cfg(any(test, feature = "swu"))]
+        if self.air.as_ref().is_some_and(|a| a.serves(session)) {
+            return true;
+        }
+        self.io.speech_ready(session)
+    }
     pub fn tone_on(&self) -> bool {
         self.get().is_some_and(State::tone_on)
     }
@@ -153,7 +213,7 @@ impl Controller {
     }
     fn tone(t: &mut Transport, owner: Binding, serial: u64, signal: Signal) -> Result<Outcome> {
         let requested = now()?;
-        let a = t.reserve(owner, serial, 0)?;
+        let a = t.reserve_op(owner, serial, 0, OpKind::AudioTone)?;
         let deadline = Self::tone_deadline(signal, requested, now()?);
         let result = match t.write(a, Output::Tone(signal), deadline) {
             Ok(Delivery::Unknown) => return Ok(Outcome::Unknown),
@@ -190,13 +250,23 @@ impl Controller {
                 return Err(Error::Aborted);
             }
             let ticket = effect.ticket;
-            let completion;
+            if matches!(effect.command, Command::Stop { session, .. } if session.helper == Helper::Voice)
+                && self.get().is_some_and(|s| s.active_call().is_some())
+            {
+                eprintln!(
+                    "a22x-modemd: SIM{} the voice helper does not fit the active call and is stopped",
+                    owner.slot.number()
+                );
+            }
+            let (completion, status);
             let event = if let Command::Dtmf { signal, call } = effect.command {
                 let serial = effect.serial.ok_or(Error::Protocol)?;
                 let result = if (signal != Signal::CsStop && self.blocked(owner))
                     || media::check_signal(self.last, owner, call, signal, self.selected()).is_err()
                 {
                     Outcome::Rejected
+                } else if let Some((result, _)) = self.over_air(&effect) {
+                    result
                 } else {
                     Self::tone(t, owner, serial, signal)?
                 };
@@ -205,13 +275,39 @@ impl Controller {
                     outcome: result,
                     status: None,
                 }
+            } else if let Some((outcome, last)) = self.over_air(&effect) {
+                status = last;
+                Event::Completed {
+                    ticket,
+                    outcome,
+                    status: status.as_deref(),
+                }
             } else {
                 match self.io.execute(&effect, now()?) {
                     Ok(Some(done)) => {
-                        if matches!(effect.command, Command::Start(_))
-                            && done.outcome != Outcome::Confirmed
+                        if matches!(
+                            effect.command,
+                            Command::Start(_)
+                                | Command::PrepareReceive { .. }
+                                | Command::ActivateReceive(_)
+                        ) && done.outcome != Outcome::Confirmed
                         {
                             self.failed = true;
+                        } else if matches!(
+                            effect.command,
+                            Command::Start(s) | Command::PrepareReceive { session: s, .. }
+                                if s.helper == Helper::Voice
+                        ) {
+                            // A new helper has the sound. What befell the
+                            // previous one no longer keeps a headset away.
+                            self.failed = false;
+                            let again = self.get().map_or(0, State::revivals);
+                            if again > 0 && (again <= 3 || again.is_multiple_of(10)) {
+                                eprintln!(
+                                    "a22x-modemd: SIM{} the voice helper starts again (attempt {again})",
+                                    owner.slot.number()
+                                );
+                            }
                         }
                         completion = done;
                         completion.event()
@@ -220,8 +316,18 @@ impl Controller {
                         self.stopping = true;
                         return Ok(reply);
                     }
-                    Err(_) => {
-                        if matches!(effect.command, Command::Start(_)) {
+                    Err(e) => {
+                        eprintln!(
+                            "a22x-modemd: SIM{} audio step {} refused: {e:?}",
+                            owner.slot.number(),
+                            step(effect.command)
+                        );
+                        if matches!(
+                            effect.command,
+                            Command::Start(_)
+                                | Command::PrepareReceive { .. }
+                                | Command::ActivateReceive(_)
+                        ) {
                             self.failed = true;
                         }
                         Event::Completed {
@@ -234,6 +340,51 @@ impl Controller {
             };
             u = self.current(owner)?.observe(owner, now()?, event)?;
         }
+    }
+
+    /// Some for an effect which belongs to the sound of a call over Wi-Fi.
+    #[cfg(any(test, feature = "swu"))]
+    fn over_air(&mut self, effect: &a22x_audio_core::Effect) -> Option<air::Done> {
+        let target = a22x_audio_core::target(&self.roster.list, self.headset);
+        let air = self.air.as_mut()?;
+        air.aim(target);
+        air.execute(effect)
+    }
+
+    /// The voice of this session is there, whoever carries it.
+    fn voice_ready(&mut self, session: Session) -> bool {
+        #[cfg(any(test, feature = "swu"))]
+        if self.air.as_ref().is_some_and(|a| a.serves(session)) {
+            return true;
+        }
+        self.io.headset_ready(session)
+    }
+
+    /// The running voice, and its word about the headset request.
+    fn voice_status(&mut self) -> Option<(Session, Option<String>)> {
+        #[cfg(any(test, feature = "swu"))]
+        if let Some(air) = &self.air {
+            let session = self.get().and_then(|s| s.session(Helper::Voice));
+            if let Some(session) = session.filter(|s| air.serves(*s)) {
+                return Some((session, air.status()));
+            }
+        }
+        let session = self.io.session(Helper::Voice)?;
+        let status = self.io.bluetooth_status(session).unwrap_or_default();
+        Some((session, status))
+    }
+
+    #[cfg(not(any(test, feature = "swu")))]
+    fn over_air(&mut self, _: &a22x_audio_core::Effect) -> Option<(Outcome, Option<String>)> {
+        None
+    }
+
+    /// Which lines have their calls over Wi-Fi now, and who has the sound.
+    #[cfg(all(feature = "swu", not(test)))]
+    pub(crate) fn over_wifi(&mut self, voice: &air::Shared, lines: [Option<Binding>; 2]) {
+        self.air
+            .get_or_insert_with(|| air::Air::new(voice.clone()))
+            .set(lines);
     }
 
     fn observe(&mut self, t: &mut Transport, owner: Binding, event: Event<'_>) -> Result<()> {
@@ -249,7 +400,15 @@ impl Controller {
             let owner = notice.binding();
             match notice {
                 Notice::Completed(_) if self.stopping => self.stopping = false,
-                Notice::Exited { .. } => self.failed = true,
+                Notice::Exited { session, .. } => {
+                    self.failed = true;
+                    if session.helper == Helper::Voice {
+                        eprintln!(
+                            "a22x-modemd: SIM{} the voice helper has ended by itself",
+                            owner.slot.number()
+                        );
+                    }
+                }
                 _ => return Err(Error::Protocol),
             }
             self.observe(t, owner, notice.event())?;
@@ -266,19 +425,141 @@ impl Controller {
             return None;
         }
         let candidate = self.get()?.should_probe(time, true)?;
-        self.io.headset_ready(candidate.0).then_some(candidate)
+        self.voice_ready(candidate.0).then_some(candidate)
     }
 
     pub fn headset_poll(&mut self, bus: &impl dbus::channel::Sender) {
         if let Ok(time) = now() {
             let current = self.headset_candidate(time);
             self.discovery.poll(bus, time, current);
+            self.roster.poll(bus, time, self.focus.is_some());
+            self.explain(time);
         }
+    }
+
+    /// One line for a call which goes on at the phone though a headset is
+    /// connected, and nobody has chosen the phone.
+    fn explain(&mut self, time: u64) {
+        let state = self.get();
+        let call = state.and_then(State::active_call);
+        let Some(call) = call.filter(|_| self.auto && !self.roster.list.is_empty()) else {
+            self.without = None;
+            return;
+        };
+        let refusal = state.and_then(State::headset_refusal).or_else(|| {
+            let blocked = self.owner().is_none_or(|owner| self.blocked(owner));
+            blocked.then_some("the sound of the previous step is not settled")
+        });
+        let (Some(why), Some(owner)) = (refusal, self.owner()) else {
+            self.without = None;
+            return;
+        };
+        let (_, since, told) = *self.without.get_or_insert((call, time, false));
+        if !told && time.saturating_sub(since) >= EXPLAIN_NS {
+            self.without = Some((call, since, true));
+            eprintln!(
+                "a22x-modemd: SIM{} a headset is connected but the voice stays on the phone: {why}",
+                owner.slot.number()
+            );
+        }
+    }
+
+    /// The connected headsets, and whether the voice goes to this one when
+    /// Bluetooth is used. Empty without a call.
+    pub fn headsets(&self) -> impl Iterator<Item = (&Headset, bool)> {
+        let target = a22x_audio_core::target(&self.roster.list, self.headset);
+        self.roster
+            .list
+            .iter()
+            .map(move |h| (h, Some(h.address) == target))
+    }
+
+    /// Name the chosen headset in the next request, if it is connected.
+    fn aim(&mut self, owner: Binding) -> Result<()> {
+        let chosen = self
+            .headset
+            .filter(|a| self.roster.list.iter().any(|h| h.address == *a));
+        self.current(owner)?.set_headset(chosen);
+        Ok(())
+    }
+
+    /// The person chose this headset for the running call. The voice of a
+    /// call already on another one first returns to the phone.
+    pub fn select_headset(
+        &mut self,
+        t: &mut Transport,
+        serial: u64,
+        address: Address,
+        monotonic_ns: u64,
+    ) -> Result<bool> {
+        let owner = self.owner().ok_or(Error::WrongState)?;
+        if self.blocked(owner) {
+            return Err(Error::InProgress);
+        }
+        if !self.roster.list.iter().any(|h| h.address == address) {
+            return Ok(false);
+        }
+        let state = self.current(owner)?;
+        let call = state.voice_call();
+        let requested = state.properties().bluetooth_requested;
+        let same = state.control().is_some_and(|c| c.headset == Some(address));
+        if requested && same {
+            return Ok(true);
+        }
+        self.headset = Some(address);
+        let on = !requested;
+        self.current(owner)?.headset_chosen();
+        let accepted = self.request(
+            t,
+            serial,
+            Some(owner),
+            Request::SetBluetooth { on, monotonic_ns },
+        )?;
+        self.moving = call.filter(|_| accepted && requested);
+        Ok(accepted)
+    }
+
+    fn finish_move(&mut self, t: &mut Transport, owner: Binding) -> Result<()> {
+        let Some(call) = self.moving else {
+            return Ok(());
+        };
+        let state = self.current(owner)?;
+        let p = state.properties();
+        if state.voice_call() != Some(call) || p.speaker || p.bluetooth_blocked {
+            // Ended, held, or the person has decided otherwise.
+            self.moving = None;
+            return Ok(());
+        }
+        if !state.local_audio_ready() || self.blocked(owner) {
+            return Ok(());
+        }
+        self.moving = None;
+        let Some(session) = self.current(owner)?.session(Helper::Voice) else {
+            return Ok(());
+        };
+        let Ok(sample) = clock() else { return Ok(()) };
+        self.aim(owner)?;
+        self.observe(
+            t,
+            owner,
+            Event::Move {
+                session,
+                call,
+                monotonic_ns: sample.monotonic_ns,
+            },
+        )
     }
 
     pub fn headset_reply(&mut self, bus: &impl dbus::channel::Sender, reply: &dbus::Message) {
         if let Ok(time) = now() {
             self.discovery.reply(bus, time, reply);
+            if self.roster.reply(bus, reply) {
+                if let Some(owner) = self.owner() {
+                    if let Ok(state) = self.current(owner) {
+                        state.headset_gone();
+                    }
+                }
+            }
         }
     }
 
@@ -294,6 +575,7 @@ impl Controller {
             return Ok(());
         }
         let Ok(sample) = clock() else { return Ok(()) };
+        self.aim(owner)?;
         self.observe(
             t,
             owner,
@@ -311,8 +593,8 @@ impl Controller {
             return Ok(());
         }
         if !self.get().is_some_and(State::uncertain) {
-            if let Some(session) = self.io.session(Helper::Voice) {
-                let status = self.io.bluetooth_status(session).unwrap_or_default();
+            if let Some((session, status)) = self.voice_status() {
+                let failures = self.current(owner)?.headset_failures();
                 self.observe(
                     t,
                     owner,
@@ -321,6 +603,13 @@ impl Controller {
                         status: status.as_deref(),
                     },
                 )?;
+                let now = self.current(owner)?.headset_failures();
+                if now != 0 && now != failures {
+                    eprintln!(
+                        "a22x-modemd: SIM{} the headset did not take or keep the call ({now} of {HFP_ATTEMPTS})",
+                        owner.slot.number()
+                    );
+                }
             }
         }
         if !self.stopping
@@ -331,6 +620,7 @@ impl Controller {
         {
             self.observe(t, owner, Event::Tick)?;
         }
+        self.finish_move(t, owner)?;
         self.auto_route(t, owner)
     }
     fn release(&mut self, t: &mut Transport) -> Result<()> {
@@ -338,15 +628,19 @@ impl Controller {
             return Ok(());
         };
         let owner = focus.owner;
-        if self.stopping || self.io.pending_release().is_some() || !self.current(owner)?.quiescent()
-        {
+        if self.stopping || !self.current(owner)?.quiescent() {
+            return Ok(());
+        }
+        if self.io.pending_release().is_some() {
+            self.io.clean(now()?);
             return Ok(());
         }
         if self.io.owner().is_some() {
             self.io.release(owner).map_err(|_| Error::InProgress)?;
         }
         t.settle(focus)?;
-        self.discovery.cancel();
+        self.discovery.restart();
+        self.moving = None;
         self.focus = None;
         if self.retiring {
             self.state[owner.slot as usize] = None;
@@ -362,10 +656,32 @@ impl Controller {
         owner: Binding,
         rows: AudioSnapshot,
     ) -> Result<()> {
-        self.discovery.cancel();
+        self.discovery.restart();
+        let held = self.last.calls().peer_hold;
+        #[cfg(any(test, feature = "swu"))]
+        if let Some(air) = &mut self.air {
+            air.follow(owner, rows.calls());
+        }
         let update = rows.apply(self.current(owner)?, owner, now()?)?;
         if self.drain(t, owner, update)?.is_some() {
             return Err(Error::Protocol);
+        }
+        // The conversation goes on in either case. A refused change is
+        // repeated every second for as long as the call needs it.
+        if held != rows.calls().peer_hold && !rows.calls().list.is_empty() {
+            let result = match self.current(owner)?.peer_hold_due() {
+                None => "done",
+                Some(_) => "refused, trying again",
+            };
+            eprintln!(
+                "a22x-modemd: SIM{} {}: {result}",
+                owner.slot.number(),
+                if held {
+                    "peer returned, microphone as the user left it"
+                } else {
+                    "held by peer, microphone off"
+                }
+            );
         }
         self.last = rows;
         Ok(())
@@ -385,8 +701,7 @@ impl Controller {
         // checks. Cancel old plans before a queued stop receipt can advance
         // them. No replacement can run until the old helpers are reaped.
         if let Some(owner) = self.owner() {
-            let line = b.line(owner.slot);
-            if line.owner != owner || !line.state.unlocked() {
+            if !b.speaks(owner) {
                 self.retire(t, owner)?;
             }
             self.notices(t)?;
@@ -422,7 +737,7 @@ impl Controller {
             if cell.as_ref().is_none_or(|(o, _)| o != &owner) {
                 *cell = Some((owner, State::new(owner)))
             }
-            self.focus = Some(t.reserve(owner, count(serial)?, 0)?);
+            self.focus = Some(t.reserve_op(owner, count(serial)?, 0, OpKind::AudioFocus)?);
             if self.last != rows && !self.current(owner)?.uncertain() {
                 self.apply_roster(t, owner, rows)?;
             }
@@ -496,7 +811,9 @@ impl Controller {
             request,
             Request::SetBluetooth { .. } | Request::SetSpeaker(_)
         ) {
-            self.discovery.cancel();
+            self.discovery.restart();
+            self.moving = None;
+            self.aim(owner)?;
         }
         let u = self
             .current(owner)?

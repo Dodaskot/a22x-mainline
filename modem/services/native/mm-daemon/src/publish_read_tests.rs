@@ -23,6 +23,7 @@ pub(super) fn radio(slot: Slot, event: u32) -> Radio {
         unlock: 1,
         packet: 2,
         packet_code: Some(2),
+        packet_act: None,
         circuit: true,
         access: 1 << 14,
         quality: (0, false),

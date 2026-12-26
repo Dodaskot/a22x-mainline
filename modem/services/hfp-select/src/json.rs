@@ -83,6 +83,8 @@ fn required(depth: usize, key: &str) -> bool {
                 | "object.serial"
                 | "api.bluez5.codec"
                 | "api.bluez5.profile"
+                | "api.bluez5.address"
+                | "api.bluez5.class"
                 | "device.id"
                 | "device.api"
                 | "audio.channels"

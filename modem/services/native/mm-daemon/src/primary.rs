@@ -232,7 +232,7 @@ impl<'a> View<'a> {
                 data_enabled: enabled,
                 no_call: readiness.no_call,
                 ims_voice_free: readiness.ims_quiet,
-                ims_unregistered: readiness.ims_unregistered,
+                ims_unregistered: readiness.ims_unregistered[Slot::One as usize],
                 ims_not_stopping: readiness.ims_quiet,
                 voice_idle: idle,
                 outbox_empty: readiness.outbox_empty,
@@ -288,6 +288,8 @@ pub(crate) enum Effect<'a> {
 #[derive(Default)]
 pub(crate) struct Primary {
     key: Option<Key>,
+    // Survives line retirement; an MM restart drops it.
+    completed: Option<super::primary_home::Completed>,
     display: Option<super::primary_home::DisplayHome>,
     reader: sim::State,
     owner: owner::PrimaryState,
@@ -306,6 +308,21 @@ pub(crate) struct Primary {
     /// When a held lookup that sent nothing is tried again, and how often.
     again: Option<u64>,
     tries: u8,
+    /// The run and card whose home is already kept in /run.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    kept: Option<crate::home_keep::Mark>,
+    /// The kept home of this run and card, read once after a start of MM.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    restored: Option<(crate::home_keep::Mark, Option<sim::Home>)>,
+    /// The home code of the card from its EF_IMSI and EF_AD, as Android
+    /// has it. Can fill an empty lookup or corroborate an existing result
+    /// after a change of the other line. Never overrides a modem result.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    card_home: Option<(Binding, sim::Home)>,
+    /// Provenance for the read-only projection after an abandoned lookup.
+    /// A restored value cannot authorize an APN comparison or a new Begin.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    recovered: Option<(Key, sim::Home)>,
 }
 
 impl Primary {
@@ -315,6 +332,14 @@ impl Primary {
         self.probe = None;
         self.due = None;
         if self.inspected {
+            // The aggregate owner and the reader must drop the same
+            // inspection. Otherwise both rearm_lookup and restore_home
+            // see an open lookup even though no Begin was ever issued.
+            if let Some(line) = self.reader.line(Slot::One) {
+                if self.reader.discard_primary_inspection(line.owner) {
+                    crate::note("SIM1 home inspection withdrawn before Begin");
+                }
+            }
             self.inspected = false;
             self.held = true;
         }
@@ -360,6 +385,11 @@ impl Primary {
             let _ = self.profile.interrupt(owner)?;
         }
         self.key = None;
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        {
+            self.recovered = None;
+            self.card_home = None;
+        }
         self.revoke_display_home();
         self.frame = None;
         self.pending = None;
@@ -469,32 +499,42 @@ impl Primary {
     }
 
     pub(super) fn confirmed_home(&self, owner: Binding) -> Option<profile::Home> {
-        let k = self.key.filter(|k| k.owner == owner)?;
-        let f = self.frame?;
-        let v = self.reader.line(Slot::One)?;
+        self.home_result(owner).ok()
+    }
+
+    /// The public projection and its refusal reason must use the same
+    /// proof. Only the static reason may enter the service journal.
+    pub(super) fn home_result(
+        &self,
+        owner: Binding,
+    ) -> std::result::Result<profile::Home, &'static str> {
+        let k = self.key.filter(|k| k.owner == owner).ok_or("binding")?;
+        let f = self.frame.ok_or("frame")?;
+        let v = self.reader.line(Slot::One).ok_or("reader")?;
         let owner::Lookup::Resolved(Some(home)) = f.lookup else {
-            return None;
+            return Err("unresolved");
         };
-        (f.owner == owner
-            && f.run_ns == k.run_ns
-            && f.card_event == k.card_event
-            && f.snapshot().ready
-            && f.exposed
-            && f.radio_on
-            && f.packet_registered
-            && v.witness == sim::Witness::Primary(k.card_event)
-            && v.run_ns == k.run_ns
-            && v.sim_exposed
-            && v.unlocked()
-            && v.radio.packet == 2
-            && v.identity.received
-            && v.identity.home == Some(home)
-            && !self.reading
-            && !self.held
-            && self.pending.is_none()
-            && self.profile.binding() == Some(owner)
-            && !self.uncertain())
-        .then_some(home)
+        // A card can stay current while its packet attachment moves.
+        if f.owner != owner || f.run_ns != k.run_ns || f.card_event != k.card_event {
+            return Err("generation");
+        }
+        if !f.snapshot().ready || !f.exposed || !f.radio_on {
+            return Err("readiness");
+        }
+        if v.witness != sim::Witness::Primary(k.card_event) || v.run_ns != k.run_ns {
+            return Err("witness");
+        }
+        if !v.sim_exposed || !v.unlocked() || !v.identity.received || v.identity.home != Some(home)
+        {
+            return Err("identity");
+        }
+        if self.reading || self.held || self.pending.is_some() {
+            return Err("lookup");
+        }
+        if self.profile.binding() != Some(owner) || self.uncertain() {
+            return Err("profile");
+        }
+        Ok(home)
     }
 
     pub(super) fn preparing_begin(&self) -> bool {
@@ -671,7 +711,121 @@ impl Primary {
             self.selected = None;
             self.probe = None;
         }
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        self.keep_home(ctx);
         result
+    }
+
+    /// SIM1's home code from its own files, bound to this card.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(super) fn card_home(&mut self, owner: Binding, home: sim::Home) {
+        self.card_home = Some((owner, home));
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(super) fn recovered_for(&self, owner: Binding, run_ns: u64, card_event: u32) -> bool {
+        let key = Key {
+            owner,
+            run_ns,
+            card_event,
+        };
+        if self.key != Some(key) {
+            return false;
+        }
+        let Ok(home) = self.home_result(owner) else {
+            return false;
+        };
+        // A peer renewal invalidates the pair even after a successful
+        // modem lookup. The file result of this SIM can independently
+        // confirm that same home, but cannot confer the old pair's grant.
+        match self.recovered {
+            Some(saved) => saved == (key, home),
+            None => self.card_home == Some((owner, home)),
+        }
+    }
+
+    /// Keep a resolved home of SIM1 for this modem run, or take it back
+    /// after a start of MM, when the kernel will not answer this card again.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    fn keep_home(&mut self, ctx: &Context<'_>) {
+        let (Some(key), Some(v)) = (self.key, self.reader.line(Slot::One)) else {
+            return;
+        };
+        // The line has its own binding generation: the card is the same
+        // when the run and the card event match.
+        if v.run_ns != key.run_ns || v.witness != sim::Witness::Primary(key.card_event) {
+            return;
+        }
+        let profile = &ctx.policy.profile;
+        let mark = (key.run_ns, key.card_event);
+        if v.identity.received {
+            if let Some(home) = v.identity.home.filter(|_| self.kept != Some(mark)) {
+                if crate::home_keep::save(&profile.root, profile.uid(), mark, home.as_str()).is_ok()
+                {
+                    self.kept = Some(mark);
+                }
+            }
+            return;
+        }
+        if self.reading || self.pending.is_some() || self.uncertain() {
+            return;
+        }
+        if self.restored.as_ref().is_none_or(|(m, _)| *m != mark) {
+            let home = crate::home_keep::load(&profile.root, profile.uid(), mark)
+                .and_then(|h| sim::Home::new(&h).ok());
+            self.restored = Some((mark, home));
+        }
+        if let Some((_, Some(home))) = self.restored {
+            if self
+                .reader
+                .restore_home(v.owner, key.run_ns, v.witness, home)
+                == Ok(true)
+            {
+                self.held = false;
+                self.inspected = false;
+                self.again = None;
+                self.kept = Some(mark);
+                self.recovered = Some((key, home));
+                crate::note("SIM1 home network taken from the lookup of this modem run");
+            }
+            return;
+        }
+        if self.take_card_home().is_some() {
+            crate::note("SIM1 home network confirmed from the card");
+        }
+    }
+
+    /// The modem's lookup gave no home: it ended without one, or it cannot
+    /// start while SIM1 is not attached for packets. Then the home code of
+    /// this very card from its own files, never instead of a lookup result
+    /// and never while a lookup is under way.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    fn take_card_home(&mut self) -> Option<sim::Home> {
+        let key = self.key?;
+        let v = self.reader.line(Slot::One)?;
+        let (owner, home) = self.card_home?;
+        if owner != key.owner
+            || v.run_ns != key.run_ns
+            || v.witness != sim::Witness::Primary(key.card_event)
+            || v.identity.received
+            || self.reading
+            || self.pending.is_some()
+            || self.uncertain()
+            || !(self.held || v.radio.packet != 2)
+        {
+            return None;
+        }
+        (self
+            .reader
+            .restore_home(v.owner, key.run_ns, v.witness, home)
+            == Ok(true))
+        .then(|| {
+            self.held = false;
+            self.inspected = false;
+            self.again = None;
+            self.recovered = Some((key, home));
+            home
+        })
     }
 
     #[cfg(test)]
@@ -705,7 +859,7 @@ impl Primary {
         if self.probe.as_ref().is_some_and(|p| !p.current(&s)) {
             self.probe = None;
         }
-        if !snap.ready || !f.radio_on || !f.packet_registered || !s.idle.data_enabled {
+        if !snap.ready || !f.radio_on || !s.idle.data_enabled {
             self.selected = None;
         }
         if let Some(query) = update.query {
@@ -769,7 +923,13 @@ impl Primary {
                     }));
                 }
             }
-            self.selected = if eligible {
+            // The automatic access point belongs to the card and its home:
+            // it is chosen also while SIM2 has the data and SIM1 is not
+            // attached, or the data could never move back. The manual
+            // policy above and the initial profile below still need the
+            // packet registration.
+            let selectable = snap.ready && f.radio_on && s.idle.data_enabled;
+            self.selected = if selectable {
                 snap.home.and_then(|h| Selected::from(s.inputs, h))
             } else {
                 None
@@ -910,6 +1070,7 @@ impl Primary {
             Some(Verification { manual, grant })
         });
         let draining = self.reading;
+        let completed = self.completed;
         let epoch = sample.epoch;
         let observed = std::cell::Cell::new(None);
         let mut src = home::Reader {
@@ -920,7 +1081,7 @@ impl Primary {
                 let accepted = ticket.key.matches(cut, access.proof())
                     && ctx.source.epoch() == Some(ticket.key.run_ns)
                     && ctx.core.line(Slot::One).owner == ticket.owner()
-                    && access.current(ctx, cut, draining);
+                    && access.current(ctx, cut, draining, completed);
                 if accepted && draining {
                     observed.set(Some(*cut));
                 }
@@ -942,6 +1103,17 @@ impl Primary {
                 && !self.uncertain()
                 && matches!(access, super::primary_home::Access::Paired(_))
             {
+                if let Some(cut) = observed.get().filter(|_| {
+                    self.reader
+                        .line(Slot::One)
+                        .is_some_and(|v| v.identity.received)
+                }) {
+                    self.completed = super::primary_home::Completed::resolved(
+                        ticket.owner(),
+                        ticket.key.card_event,
+                        cut,
+                    );
+                }
                 self.display = self.reader.line(Slot::One).and_then(|line| {
                     let identity = line.identity;
                     if !identity.received {
@@ -1211,7 +1383,6 @@ impl Primary {
             || frame.run_ns != k.run_ns
             || frame.card_event != k.card_event
             || !frame.snapshot().ready
-            || !frame.packet_registered
             || !frame.radio_on
             || !frame.idle.data_enabled
         {
@@ -1233,7 +1404,6 @@ impl Primary {
             || !view.unlocked()
             || !view.sim_exposed
             || !view.identity.received
-            || view.radio.packet != 2
             || view.witness != sim::Witness::Primary(key.card_event)
             || view.run_ns != run
         {
@@ -1259,6 +1429,9 @@ impl Primary {
         Some(apn)
     }
     pub(crate) fn project(&self, mut s: Snapshot) -> Snapshot {
+        // The choice of networks and the registration of SIM2 are its own.
+        // SIM1 on 2G, registered, locked or absent does not change them.
+        let own = s.evidence.legacy;
         let e = &mut s.evidence;
         // A previous frame can only narrow the current CP observation. A
         // missing or replaced witness must never restore a withdrawn mode.
@@ -1268,21 +1441,20 @@ impl Primary {
                     f.owner == k.owner && f.run_ns == k.run_ns && f.card_event == k.card_event
                 })
         });
-        e.legacy.allowed_modes &= live.map_or(0, |f| f.idle.allowed_modes);
         if let Some(frame) = live {
             e.mms_idle &= frame.idle.mms_idle;
-            e.legacy.ims_unregistered &= frame.idle.ims_unregistered;
             s = self.owner.project(&self.profile, s);
         } else if self.key.is_some() {
             e.primary_query_done = false;
             e.legacy.no_initial_pending = false;
-            e.legacy.ims_unregistered = false;
             e.mms_idle = false;
         }
         s.evidence.primary_query_done &=
             !self.reading && !self.inspected && self.pending.is_none() && !self.uncertain();
         s.evidence.legacy.no_initial_pending &=
             !self.profile.initial_pending() && !self.uncertain();
+        s.evidence.legacy.allowed_modes = own.allowed_modes;
+        s.evidence.legacy.ims_unregistered = own.ims_unregistered;
         s
     }
     pub(crate) fn secondary_line(

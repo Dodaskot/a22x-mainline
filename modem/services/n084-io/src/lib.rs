@@ -14,8 +14,14 @@ pub use a22x_telephony::{
 };
 pub use apn::{apn_idle, ApnSet, AuthorizedApnSet, APN_LIMIT};
 pub use clock::{clock, Clock};
-pub use command::{observable_apn, Command, Control, Networks, Power, Service};
+pub use command::{observable_apn, Command, Control, HelpService, Networks, Power, Service, SIM_READ};
 pub use snapshot::{read_source, FileName, Source};
+
+/// Whether a command has the only form in which this crate writes it. The
+/// same check runs again at every submission.
+pub fn well_formed(slot: Slot, command: Command<'_>) -> bool {
+    Frame::encode(slot, command).is_ok()
+}
 
 use command::Frame;
 use descriptor::Lease;

@@ -113,6 +113,12 @@ fn call_and_background_routes_keep_the_bound_slot_on_busy_unknown_and_success() 
         |c| matches!(c, Command::ModeGet),
         Receipt::None,
     );
+    #[cfg(not(feature = "guest"))]
+    check(
+        || Output::NrConfigGet,
+        |c| matches!(c, Command::NrConfigGet),
+        Receipt::None,
+    );
     check(
         || Output::Tone(Signal::CsStart { ascii: b'D' }),
         |c| matches!(c, Command::ToneStart(b'D')),

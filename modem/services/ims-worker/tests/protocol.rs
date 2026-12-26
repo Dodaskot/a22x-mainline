@@ -9,6 +9,27 @@ use a22x_ims_worker::{
 };
 use common::*;
 
+#[test]
+fn a_replacement_inherits_only_the_ticket_floor() {
+    use a22x_ims_worker::registration::MAX_TICKET_FLOOR;
+    for owner in [ONE, TWO] {
+        for floor in [0, 1, 8, u32::MAX as u64, MAX_TICKET_FLOOR] {
+            let mut s = Service::after_ticket(owner, at(0), Memory::default(), floor).unwrap();
+            assert!(s.registration().pending().is_none());
+            assert_eq!(s.registration().epoch(), 0);
+            assert_eq!(s.voice(), None);
+            let mut out = Vec::new();
+            s.sample(owner, at(0), network(true, 1, 2)).unwrap();
+            s.tick(owner, at(0), &mut out).unwrap();
+            let first = s.registration().pending().unwrap();
+            assert_eq!(first.serial, floor + 1);
+            assert_eq!(first.owner, owner);
+            assert_eq!(s.registration().epoch(), first.serial);
+        }
+        assert!(Service::after_ticket(owner, at(0), Memory::default(), u64::MAX).is_err());
+    }
+}
+
 fn service() -> Service<Memory> {
     let mut service = Service::new(ONE, at(0), Memory::default()).unwrap();
     let mut out = Vec::new();
@@ -580,4 +601,41 @@ fn reset_active_service_before_releasing_refresh_lease_on_loss() {
             Intent::Line(line),..
         ] if line.starts_with("unregistered ")));
     }
+}
+
+/// The address goes into a request line, so only a plain URI passes.
+#[test]
+fn a_join_names_a_plain_server_and_reports_its_members() {
+    let mut s = service();
+    let mut out = commands(&mut s, "multi enable\n");
+    s.incoming(ONE, s.registration().epoch(), &mut out).unwrap();
+    s.voice_report(ONE, 1, "incoming 100", &mut out).unwrap();
+    s.voice_report(ONE, 1, "active", &mut out).unwrap();
+    s.voice_report(ONE, 1, "multi 1-4 active", &mut out)
+        .unwrap();
+    s.voice_report(ONE, 1, "multi 2-5 waiting 200", &mut out)
+        .unwrap();
+    let server = "sip:mmtel@conf-factory.ims.example.invalid";
+    assert!(matches!(
+        commands(&mut s, &format!("multi join {server}\n")).as_slice(),
+        [Intent::Voice { action: Voice::Multi(command), .. }]
+            if *command == format!("join {server}")
+    ));
+    for wrong in [
+        "",
+        "100",
+        "sip:example.invalid",
+        "sip:@example.invalid",
+        "sip:a@example.invalid;x",
+        "sip:a@example.invalid?Replaces=x",
+        "sip:a b@example.invalid",
+        "sip:a@b>",
+    ] {
+        let line = format!("multi join {wrong}\n");
+        assert!(commands(&mut s, &line).is_empty(), "{wrong}");
+    }
+    for line in ["multi 3-6 dialing", "multi 3-6 active", "multi 1-4 joined"] {
+        s.voice_report(ONE, 1, line, &mut out).unwrap();
+    }
+    assert!(lines(&out).contains(&"multi 1-4 joined"));
 }

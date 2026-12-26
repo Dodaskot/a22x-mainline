@@ -1,4 +1,4 @@
-/* The two device endpoints always use 48 kHz, stereo S16_LE. */
+/* SPDX-License-Identifier: GPL-2.0-or-later */ /* The two device endpoints always use 48 kHz, stereo S16_LE. */
 #pragma once
 #include <stdint.h>
 #include <stddef.h>

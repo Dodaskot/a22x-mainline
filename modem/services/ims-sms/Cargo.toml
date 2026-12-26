@@ -1,0 +1,17 @@
+[package]
+name = "a22x-ims-sms"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "SMS over IMS: RP layer (TS 24.011), SIP MESSAGE rules (TS 24.341), one-submission policy"
+
+[dependencies]
+a22x-ims-core = { path = "../ims-core", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+overflow-checks = true

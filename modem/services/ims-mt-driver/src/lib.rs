@@ -2,7 +2,7 @@
 //! credentials, SIM-global state, or automatic re-dispatch after uncertainty.
 #![forbid(unsafe_code)]
 
-pub use a22x_ims_adapters::incoming::Report;
+pub use a22x_ims_adapters::incoming::{AnswerPlacement, Report};
 use a22x_ims_adapters::{cp, incoming, multi, sip, voice, worker::service::Voice};
 pub use a22x_telephony::{backend::Outcome, subscription::Binding, Error};
 use std::collections::VecDeque;
@@ -11,7 +11,9 @@ pub mod observation;
 use observation::{Observations, Reply, Sample, Timeline};
 
 /// Construct from the owner's registration and one fresh per-dialog BYE
-/// transaction. The owner executes each plan under the same binding.
+/// transaction. The owner executes each plan under the same binding. The
+/// dialog probes (OPTIONS) take the CSeqs from bye_cseq on and the branches
+/// after bye_branch; a later local BYE takes the next CSeq.
 pub struct Config {
     pub incoming: incoming::Config,
     pub invite: String,
@@ -59,10 +61,16 @@ pub enum Output {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Wait {
     Preparation,
+    Configure,
     Media,
     OtherPlan,
     Packet(Reply),
-    Bye { deadline_ns: u64 },
+    /// Response to an update of the answered session.
+    Renewal,
+    Bye {
+        deadline_ns: u64,
+    },
+    Probe,
     Handoff,
 }
 
@@ -82,13 +90,14 @@ pub struct Driver {
     now: u64,
     serial: u64,
     waiting: Option<Wait>,
+    activation: Option<cp::Plan>,
     call: incoming::Incoming,
     invite: String,
     profile: Arc<cp::Profile>,
     pc: u16,
     security_verify: String,
     bye_branch: u64,
-    bye_cseq: u32,
+    probe_branch: u64,
     intents: VecDeque<incoming::Intent>,
     packets: sip::Pending,
     // Preserve a matching CANCEL even if unrelated traffic filled the FIFO.
@@ -120,6 +129,43 @@ impl Driver {
         config: Config,
         sample: Sample,
     ) -> Result<(Self, Vec<Output>), Error> {
+        Self::create(
+            binding,
+            dialog,
+            now_ns,
+            config,
+            sample,
+            AnswerPlacement::OnAcceptance,
+        )
+    }
+
+    /// Select how the terminating IMS endpoint publishes its SDP answer.
+    /// Both policies keep QoS preconditions and non-reliable calls unchanged.
+    pub fn with_placement(
+        binding: Binding,
+        dialog: u64,
+        now_ns: u64,
+        config: Config,
+        placement: AnswerPlacement,
+    ) -> Result<(Self, Vec<Output>), Error> {
+        Self::create(
+            binding,
+            dialog,
+            now_ns,
+            config,
+            Sample::boot(now_ns),
+            placement,
+        )
+    }
+
+    fn create(
+        binding: Binding,
+        dialog: u64,
+        now_ns: u64,
+        config: Config,
+        sample: Sample,
+        placement: AnswerPlacement,
+    ) -> Result<(Self, Vec<Output>), Error> {
         if binding.generation == 0 || dialog == 0 || config.incoming.owner != binding {
             return Err(Error::Stale);
         }
@@ -135,13 +181,16 @@ impl Driver {
         {
             return Err(Error::InvalidArgs);
         }
-        let (call, intents) = incoming::Incoming::new(config.incoming, now_ns, &config.invite)?;
+        let (mut call, intents) =
+            incoming::Incoming::with_placement(config.incoming, now_ns, &config.invite, placement)?;
+        call.first_cseq(config.bye_cseq)?;
         let mut driver = Self {
             owner: binding,
             dialog,
             now: now_ns,
             serial: 0,
             waiting: None,
+            activation: None,
             publication: Publication::Pending,
             call,
             invite: config.invite,
@@ -149,7 +198,7 @@ impl Driver {
             pc: config.pc,
             security_verify: config.security_verify,
             bye_branch: config.bye_branch,
-            bye_cseq: config.bye_cseq,
+            probe_branch: config.bye_branch,
             intents: intents.into(),
             packets: sip::Pending::default(),
             cancel: None,
@@ -161,6 +210,24 @@ impl Driver {
         };
         let out = driver.dispatch()?;
         Ok((driver, out))
+    }
+
+    /// Interval of the RFC 5057 dialog probe; zero turns it off. Only the
+    /// parity tests against the legacy Python, which never probed, use zero.
+    pub fn probe_interval(&mut self, interval_ns: u64) {
+        self.call.probe_interval(interval_ns);
+    }
+
+    /// Another caller, while this call still needs the line. A caller who
+    /// arrives after its end waits for the last receipt and rings then.
+    pub fn refuses(&self, call_id: &str) -> bool {
+        !self.call.is_done()
+            && sip::headers_with_compact(&self.invite, "Call-ID").next() != Some(call_id)
+    }
+
+    /// The peer holds this answered call. Read it after each step.
+    pub fn peer_holds(&self) -> bool {
+        self.call.peer_holds()
     }
 
     pub fn next_sdp_version(&self) -> u64 {
@@ -275,6 +342,20 @@ impl Driver {
                 if !self.preempt()? {
                     match wait {
                         Wait::Preparation => self.observe(incoming::Event::Prepared(ok))?,
+                        Wait::Configure if ok => self.observe(incoming::Event::MediaConfigured)?,
+                        Wait::Configure => {
+                            self.activation = None;
+                            self.observe(incoming::Event::MediaStarted(false))?;
+                        }
+                        Wait::Packet(Reply::Answer) if self.activation.is_some() => {
+                            // Only a confirmed final response can release this exact
+                            // single-use start. The CP deadline and fencing still apply.
+                            let plan = self.activation.take().ok_or(Error::Stale)?;
+                            return Ok(vec![Output::Plan {
+                                serial: self.issue(Wait::Media)?,
+                                plan,
+                            }]);
+                        }
                         Wait::Media => self.observe(incoming::Event::MediaStarted(ok))?,
                         Wait::Handoff => self.observe(incoming::Event::Handoff(ok))?,
                         // The dispatcher already records a known refusal on
@@ -282,6 +363,11 @@ impl Driver {
                         // local end, media release and list clear, as for a
                         // completed BYE. Unknown returned above is terminal.
                         Wait::Bye { .. } => {}
+                        // A refused probe only waits for the next one.
+                        Wait::Probe => {}
+                        // The conversation does not depend on it. A final
+                        // response goes out again until the peer's ACK.
+                        Wait::Renewal => {}
                         Wait::Packet(_) | Wait::OtherPlan => {}
                     }
                 }
@@ -305,6 +391,26 @@ impl Driver {
         }
         self.intents.extend(intents);
         Ok(())
+    }
+
+    /// The last words of a service which can not finish this call: the BYE, or
+    /// the refusal of a caller who still waits, and no command for the modem.
+    /// Nobody waits for an answer. The driver is of no use afterwards.
+    pub fn farewell(&mut self) -> Vec<String> {
+        self.intents.clear();
+        if self.call.is_done() || self.observe(incoming::Event::Quit).is_err() {
+            return Vec::new();
+        }
+        let intents = std::mem::take(&mut self.intents);
+        let seq = self.call.next_cseq();
+        let words = intents.into_iter().filter_map(|intent| match intent {
+            incoming::Intent::Reply(text) => Some(text.to_string()),
+            incoming::Intent::Bye(bye) => bye
+                .render(self.pc, self.bye_branch, seq, &self.security_verify)
+                .ok(),
+            _ => None,
+        });
+        words.collect()
     }
 
     fn defer(&mut self, packet: &str) -> Result<(), Error> {
@@ -385,6 +491,7 @@ impl Driver {
             return Ok(false);
         }
         if let Some(stop) = self.stop.take() {
+            self.activation = None;
             self.intents.clear();
             self.observe(stop)?;
             return Ok(true);
@@ -396,6 +503,7 @@ impl Driver {
             return Ok(false);
         }
         if let Some((cancel, timing)) = self.cancel.take() {
+            self.activation = None;
             self.intents.clear();
             self.timeline.now.timing = timing;
             self.observe(incoming::Event::Request(&cancel))?;
@@ -413,6 +521,16 @@ impl Driver {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// A response to an INVITE or UPDATE inside the answered dialog.
+    fn renews(&self, reply: &str) -> bool {
+        let seq = sip::header(reply, "CSeq");
+        self.call.phase() == incoming::Phase::Talking
+            && (seq.ends_with(" INVITE") || seq.ends_with(" UPDATE"))
+            && seq != sip::header(&self.invite, "CSeq")
+            && sip::headers_with_compact(reply, "Call-ID")
+                .eq(sip::headers_with_compact(&self.invite, "Call-ID"))
     }
 
     fn issue(&mut self, wait: Wait) -> Result<u64, Error> {
@@ -487,21 +605,44 @@ impl Driver {
                 continue;
             };
             match intent {
-                Intent::Reply(text) => out.push(Output::Packet {
-                    serial: self.issue(Wait::Packet(Reply::from_response(&text)))?,
-                    answer: true,
-                    text: text.to_string(),
-                }),
+                Intent::Reply(text) => {
+                    let wait = if self.renews(&text) {
+                        Wait::Renewal
+                    } else {
+                        Wait::Packet(Reply::from_response(&text))
+                    };
+                    out.push(Output::Packet {
+                        serial: self.issue(wait)?,
+                        answer: true,
+                        text: text.to_string(),
+                    });
+                }
                 Intent::Bye(bye) => {
                     let serial = self.issue(Wait::Bye {
                         deadline_ns: self.now.saturating_add(incoming::Bye::TIMEOUT_NS),
                     })?;
+                    // Above the CSeq of every probe already sent.
                     match bye.render(
                         self.pc,
                         self.bye_branch,
-                        self.bye_cseq,
+                        self.call.next_cseq(),
                         &self.security_verify,
                     ) {
+                        Ok(text) => out.push(Output::Packet {
+                            serial,
+                            answer: false,
+                            text,
+                        }),
+                        Err(error) => {
+                            out.extend(self.failed(error, false));
+                            break;
+                        }
+                    }
+                }
+                Intent::Probe(probe) => {
+                    let serial = self.issue(Wait::Probe)?;
+                    self.probe_branch = (self.probe_branch + 1) % (1 << 48);
+                    match probe.render(self.pc, self.probe_branch, &self.security_verify) {
                         Ok(text) => out.push(Output::Packet {
                             serial,
                             answer: false,
@@ -535,15 +676,27 @@ impl Driver {
                             self.timeline.preparing();
                             Wait::Preparation
                         }
+                        Intent::MediaStart(_) if self.call.phase() == incoming::Phase::Starting => {
+                            Wait::Configure
+                        }
                         Intent::MediaStart(_) => Wait::Media,
                         _ => Wait::OtherPlan,
                     };
                     match voice::incoming_plan(&plan, &self.profile, self.call.session().me) {
+                        Ok(Some(plan)) if wait == Wait::Configure => {
+                            let (configure, activation) =
+                                plan.stage_answer().map_err(|_| Error::Protocol)?;
+                            self.activation = Some(activation);
+                            out.push(Output::Plan {
+                                serial: self.issue(wait)?,
+                                plan: configure,
+                            });
+                        }
                         Ok(Some(plan)) => out.push(Output::Plan {
                             serial: self.issue(wait)?,
                             plan,
                         }),
-                        Err(_) if wait == Wait::Media => {
+                        Err(_) if matches!(wait, Wait::Media | Wait::Configure) => {
                             self.observe(incoming::Event::MediaStarted(false))?
                         }
                         _ => {

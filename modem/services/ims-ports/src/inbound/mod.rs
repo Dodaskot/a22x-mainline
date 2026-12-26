@@ -201,6 +201,7 @@ pub struct ImsInbound<T> {
     pending: VecDeque<(String, Option<T>)>,
     replies: sip::Routes<Binding>,
     uncertain: bool,
+    framing: Option<sip::Error>,
 }
 
 impl<T: Copy> ImsInbound<T> {
@@ -224,7 +225,14 @@ impl<T: Copy> ImsInbound<T> {
             pending: VecDeque::new(),
             replies: sip::Routes::new(scope.binding, scope.path),
             uncertain: false,
+            framing: None,
         })
+    }
+
+    /// Why the last FramingError closed its connection. Only the class of the
+    /// error is kept, never a byte of the message.
+    pub fn framing_error(&self) -> Option<sip::Error> {
+        self.framing
     }
 
     fn check(&mut self, port: &impl Port) -> Result<u64, Error> {
@@ -374,8 +382,12 @@ impl<T: Copy> ImsInbound<T> {
                     if bytes.len() > READ_LIMIT {
                         return Err(Error::Protocol);
                     }
-                    let messages = self.records.feed(bytes).map_err(|_| Error::Protocol)?;
+                    let messages = self.records.feed(bytes).map_err(|e| {
+                        self.framing = Some(e);
+                        Error::Protocol
+                    })?;
                     if self.pending.len() + messages.len() > sip::MAX_RECORDS {
+                        self.framing = Some(sip::Error::TooMany);
                         return Err(Error::Protocol);
                     }
                     self.pending

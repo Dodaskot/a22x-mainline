@@ -811,7 +811,10 @@ fn choice(
             ("gsm", &[("device-id", V::Text(DEVICE_IDS[i]))]),
             (
                 "ipv4",
-                &[("route-metric", V::I64(if high { 1040 } else { 1050 }))],
+                &[
+                    ("method", V::Text("auto")),
+                    ("route-metric", V::I64(if high { 1040 } else { 1050 })),
+                ],
             ),
         ],
     }];

@@ -139,6 +139,7 @@ fn public_workflows_and_all_observed_reads() {
     let mut raw = String::new();
     let mut mismatches = vec![];
     let mut count = 0;
+    let mut headers_by_lane = [[0usize; 5]; 2];
     for line in records().lines() {
         let mut f = line.split('\t');
         let slot = f.next().unwrap();
@@ -150,8 +151,28 @@ fn public_workflows_and_all_observed_reads() {
         let symbol = f.next().unwrap();
         let case = f.next().unwrap();
         let args = decoded(f.next().unwrap());
-        let expected = f.next().unwrap();
+        let archived = f.next().unwrap();
         assert!(f.next().is_none());
+        // Only the distribution suffix was dropped in db44b60. Pin the
+        // number of original REGISTER headers for each method and slot.
+        // Do not transform the Rust output or any other reference bytes.
+        let mut reference = decoded(archived);
+        for row in &mut reference {
+            if let Some((before, after)) = row.split_once("\r\nUser-Agent: A22x Debian\r\n") {
+                assert_eq!(row.matches("\r\nUser-Agent: ").count(), 1);
+                let index = match symbol {
+                    "Ims._register" => 0,
+                    "Ims.register" => 1,
+                    "Ims.refresh" => 2,
+                    "Ims.deregister" => 3,
+                    "RefreshExchange.__init__" => 4,
+                    _ => panic!("unexpected user agent in {symbol}"),
+                };
+                headers_by_lane[usize::from(slot == "2")][index] += 1;
+                *row = format!("{before}\r\nUser-Agent: A22x\r\n{after}");
+            }
+        }
+        let expected = encode(&reference);
         let events = match symbol {
             "Ims._registered_device" | "Ims._register" => headers(symbol, &args),
             "Ims.request" => reader::request(owner, &args),
@@ -164,7 +185,7 @@ fn public_workflows_and_all_observed_reads() {
         let actual = encode(&events);
         writeln!(raw, "{slot}\t{symbol}\t{case}\t{actual}").unwrap();
         if actual != expected {
-            let py = decoded(expected);
+            let py = reference;
             let mismatch = py
                 .iter()
                 .zip(&events)
@@ -182,6 +203,7 @@ fn public_workflows_and_all_observed_reads() {
         std::fs::write(path, raw).unwrap();
     }
     assert_eq!(count, 268);
+    assert_eq!(headers_by_lane, [[10, 23, 11, 26, 47]; 2]);
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     println!("Compared {count} original Ims and RefreshExchange traces across both slots");
 }

@@ -41,6 +41,7 @@ struct Trace {
     ceiling: Option<u64>,
     group: bool,
     done: bool,
+    sound: Vec<client::MediaFlow>,
 }
 
 #[test]
@@ -91,7 +92,7 @@ fn paired_registered_calls_transfer_media_once_and_both_groups_release() {
         let view = ProfileView {
             binding,
             epoch,
-            ps: 5080,
+            ps: 5080 + binding.slot as u16,
             home: "00101",
             until_ns: now + 600 * client::SECOND,
             registration: common::registration(&[]),
@@ -153,6 +154,13 @@ fn paired_registered_calls_transfer_media_once_and_both_groups_release() {
             let action = match notice.kind {
                 NoticeKind::Action(a) => a,
                 NoticeKind::Publish(EventKind::MultiReady) => continue,
+                // One start for the call. The transfer to the group and its
+                // end belong to the synchronous group port of this test.
+                NoticeKind::Publish(EventKind::Media(flow)) => {
+                    assert!(!trace.group, "the group keeps the channel");
+                    trace.sound.push(flow);
+                    continue;
+                }
                 NoticeKind::Receipt(r) => {
                     assert_eq!(r.delivery, Delivery::Written);
                     continue;
@@ -217,6 +225,14 @@ fn paired_registered_calls_transfer_media_once_and_both_groups_release() {
                     });
                     assert_eq!(sip::header(&text, "Call-ID"), ["ab@a22x", "ac@a22x"][i]);
                     if text.starts_with("INVITE ") {
+                        let via = sip::header(&text, "Via");
+                        assert!(via.starts_with("SIP/2.0/TCP "));
+                        assert!(!via.contains(";rport"));
+                        assert!(via
+                            .split(';')
+                            .next()
+                            .unwrap()
+                            .ends_with(&format!("]:{}", 5080 + i)));
                         trace.invite += 1;
                         assert_eq!(trace.invite, 1);
                         let response = answer(&text);
@@ -284,6 +300,13 @@ fn paired_registered_calls_transfer_media_once_and_both_groups_release() {
         assert!(pending_answer.is_none());
         assert_eq!(trace.ceiling, Some([3, 2][i]));
         assert_eq!((trace.invite, trace.ack, trace.start), (1, 1, 1));
+        assert!(matches!(
+            trace.sound[..],
+            [
+                client::MediaFlow::Changing,
+                client::MediaFlow::Running(Some(_))
+            ]
+        ));
         assert!(pair.service.uncertain(pair.owners[i].slot).is_none());
         let log = logs[i].borrow();
         let (mut bye, mut stop) = (0, 0);

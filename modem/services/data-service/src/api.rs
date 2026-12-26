@@ -9,6 +9,8 @@ pub struct Files {
     pub lane: Option<net::Lane>,
     pub selected: Option<Slot>,
     pub explicit: Option<Slot>,
+    /// The only card stands in for the absent one which the user chose.
+    pub stand_in: bool,
     pub owner: Option<Slot>,
     pub radio_on: bool,
     pub mobile_enabled: bool,
@@ -34,7 +36,7 @@ impl Files {
         }
         self == after
             && after.selected == Some(slot)
-            && after.selected == net::data_choice(after.setting())
+            && after.follows()
             && after.owner == Some(slot)
             && after.owner == net::data_owner(after.lane, after.selected)
             && after.lane.is_some_and(|lane| lane.fail == 0)
@@ -45,8 +47,20 @@ impl Files {
             && after.radio_on
     }
 
+    /// The data follows the stored choice, or the only card in its place.
+    pub fn follows(self) -> bool {
+        if self.stand_in {
+            self.selected.is_some() && self.explicit == self.selected
+        } else {
+            self.selected == net::data_choice(self.setting())
+        }
+    }
+
+    /// The stored choice of the user, also while another card stands in.
     pub fn setting(self) -> net::Setting<'static> {
         match (self.explicit, self.selected) {
+            (Some(Slot::One), Some(Slot::One)) if self.stand_in => net::Setting::Text("2"),
+            (Some(Slot::Two), Some(Slot::Two)) if self.stand_in => net::Setting::Text("1"),
             (Some(Slot::One), _) => net::Setting::Text("1"),
             (Some(Slot::Two), _) => net::Setting::Text("2"),
             (None, Some(Slot::One)) => net::Setting::Missing,
@@ -84,8 +98,9 @@ pub struct Line {
     pub held: bool,
     pub managed: bool,
     pub registration: Option<bearer::Registration>,
-    /// The packet registration is over LTE.
-    pub lte: bool,
+    /// Only the secondary line contributes packet access to the dwell.
+    /// The primary line keeps its existing LTE change detection.
+    pub rat: net::PacketRat,
     pub mms_present: bool,
     pub profile: net::ProfileWork,
     pub state: i32,
@@ -103,7 +118,7 @@ impl Line {
             held: false,
             managed: false,
             registration: None,
-            lte: false,
+            rat: net::PacketRat::Unconfirmed,
             mms_present: false,
             profile: net::ProfileWork::Pending,
             state: 0,
@@ -128,10 +143,7 @@ pub struct Snapshot {
 impl Snapshot {
     pub(crate) fn validate(&self, bindings: [Option<Binding>; 2], now: u64) -> Result<(), Error> {
         let f = self.files;
-        if f.now_ns != now
-            || f.selected != net::data_choice(f.setting())
-            || f.owner != net::data_owner(f.lane, f.selected)
-        {
+        if f.now_ns != now || !f.follows() || f.owner != net::data_owner(f.lane, f.selected) {
             return Err(Error::Stale);
         }
         for slot in Slot::ALL {
@@ -180,7 +192,15 @@ impl Snapshot {
                     .registration
                     .and_then(|r| r.packet.try_into().ok())
                     .unwrap_or_default(),
-                lte: l.lte,
+                rat: if l.rat == net::PacketRat::Standalone
+                    && !l
+                        .registration
+                        .is_some_and(|r| matches!((r.packet, r.advertised), (2, 1) | (6, 5)))
+                {
+                    net::PacketRat::Unconfirmed
+                } else {
+                    l.rat
+                },
                 profile: l.profile,
             }),
         }

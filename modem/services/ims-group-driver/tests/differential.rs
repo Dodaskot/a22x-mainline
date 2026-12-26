@@ -111,7 +111,7 @@ fn run(slot: Slot) {
                             Driver::new(owner, cases, now, cfg, transfer(op, args), &mut io)
                                 .unwrap();
                         // The legacy Python reference has no in-dialog probe.
-                        group.probe_interval(0);
+                        group.legacy_rules();
                         driver = Some(group);
                         outputs
                     }

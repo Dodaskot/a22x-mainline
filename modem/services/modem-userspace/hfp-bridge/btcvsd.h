@@ -1,4 +1,4 @@
-#pragma once
+/* SPDX-License-Identifier: GPL-2.0-or-later */ #pragma once
 #include <stdbool.h>
 #include <stdint.h>
 /* MTK BTCVSD (ASoC mtk-btcvsd-snd, hw:mt6833mt6359,10): the BT firmware moves eSCO air

@@ -203,7 +203,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [cmd,image,pin,dir,list,dest,module @ ..]
-            if (cmd=="pack" || cmd=="pack-recovery-xz" || cmd=="plan") && matches!(module.len(), 0 | 2 | 4) =>
+            if (cmd=="pack" || cmd=="pack-recovery-xz" || cmd=="plan") && matches!(module.len(), 0 | 2 | 4 | 8) =>
         {
             let encoding = if cmd=="pack-recovery-xz" {
                 Some(Encoding::Recovery)
@@ -237,7 +237,7 @@ fn main() -> Result<()> {
         [cmd, image, pin, dir] if cmd == "inspect" => {
             inspect(Path::new(image), pin.to_str().ok_or("pin")?, Path::new(dir))
         }
-        _ => Err("expected inspect|source-check IMAGE PIN OUT, unit-check IMAGE PIN MM PIN, or plan|pack|pack-recovery-xz IMAGE PIN INPUTS INDEX_PIN OUT [MODULE PIN [BLUETOOTH PIN]]".into()),
+        _ => Err("expected inspect|source-check IMAGE PIN OUT, unit-check IMAGE PIN MM PIN, or plan|pack|pack-recovery-xz IMAGE PIN INPUTS INDEX_PIN OUT [MODULE PIN [BLUETOOTH PIN [WIFI PIN CONSYS PIN]]]".into()),
     }
 }
 

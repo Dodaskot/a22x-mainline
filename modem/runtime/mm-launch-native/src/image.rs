@@ -186,7 +186,7 @@ impl<'a> Set<'a> {
         require(hex(manifest.digest) == auth.manifest, "wrong-manifest")?;
         let mut canonical = String::from(r#"{"files":{"#);
         for (idx, name) in HELPERS.into_iter().enumerate() {
-            let entry = self.read(name, 0o755, MAX_FILE)?;
+            let entry = self.read(name, 0o755, MAX_ELF)?;
             require(elf(entry.data), "wrong-userspace-elf")?;
             if idx != 0 {
                 canonical.push(',');
@@ -218,7 +218,7 @@ impl<'a> Set<'a> {
             source_commit: field(text, r#""source_commit":""#, 40)?,
             lock_sha256: field(text, r#""cargo_lock_sha256":""#, 64)?,
         };
-        let binary = self.read(executable, 0o755, MAX_FILE)?;
+        let binary = self.read(executable, 0o755, MAX_ELF)?;
         require(
             hex(binary.digest) == elf_hash && elf(binary.data),
             "wrong-component-elf",

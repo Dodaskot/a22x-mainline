@@ -1,0 +1,8 @@
+# Cards on which this service works today with its first settings. A new
+# setting is tried here on a live card before it is followed.
+Telekom_DE held=on
+    26201
+    26206
+Vodafone_DE held=on
+    26202
+    26209

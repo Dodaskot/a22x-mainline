@@ -6,7 +6,8 @@ use super::{
 };
 use std::fmt::Write;
 
-const MAX_FILE: usize = 4 << 20;
+/// One program, as in the launcher and in the packer of BOOT.
+const MAX_FILE: usize = 6 << 20;
 const MAX_SET: usize = 16 << 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

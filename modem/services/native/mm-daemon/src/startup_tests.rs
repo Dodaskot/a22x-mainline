@@ -27,7 +27,7 @@ static BUS_NUMBER: AtomicU32 = AtomicU32::new(0);
 type Bindings = HashMap<ObjectPath, (ObjectPath, u32, u64, u32)>;
 type Children = HashMap<ObjectPath, (u32, u64, bool)>;
 
-struct Bus(Child);
+pub(crate) struct Bus(Child);
 impl Drop for Bus {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -35,15 +35,15 @@ impl Drop for Bus {
     }
 }
 
-struct Fixture {
-    owner: Connection,
-    observer: Connection,
+pub(crate) struct Fixture {
+    pub(crate) owner: Connection,
+    pub(crate) observer: Connection,
     uid: u32,
     _bus: Bus,
 }
 
 impl Fixture {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let cfg = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../nm-client/tests/private-bus.conf"
@@ -159,6 +159,12 @@ impl Fixture {
         active: bool,
     ) -> Result<Managed> {
         let objects: Managed = self.read(manager, ROOT, OM, "GetManagedObjects")?.read1()?;
+        // libmm-glib clients (GNOME Calls) crash on any other interface.
+        for (path, fields) in &objects {
+            for name in fields.keys() {
+                assert!(crate::bus::mm_interface(name), "{name} on {path}");
+            }
+        }
         let (version, bindings, children): (u32, Bindings, Children) =
             self.read(manager, ROOT, EXT, "GetSnapshot")?.read3()?;
         assert_eq!(version, 1);
@@ -211,6 +217,7 @@ pub(crate) fn ready() -> Lines {
             access: 1 << 14,
             packet: 2,
             packet_code: Some(2),
+            packet_act: None,
             circuit: true,
             quality: (0, false),
             modem_state: None,
@@ -254,8 +261,13 @@ fn preclaim_resampling_changes_the_baseline_without_leaking_a_signal() -> Result
         radio.access = 1 << 14;
     }
     manager.update(lines, true)?;
-    let batch = bus.sample_signals()?;
-    assert_eq!(batch.len(), 2);
+    let (status, batch): (Vec<_>, Vec<_>) = bus
+        .sample_signals()?
+        .into_iter()
+        .partition(|m| m.member().as_deref() == Some("LineStatusChanged"));
+    // Both lines moved from 3G to 4G: one word for the readers of both.
+    let told = usize::from(cfg!(all(feature = "service", not(feature = "guest"))));
+    assert_eq!((status.len(), batch.len()), (told, 2));
     for (m, slot) in batch.iter().zip(Slot::ALL) {
         assert_eq!(m.path().unwrap(), modem(slot));
         assert_eq!(m.member().as_deref(), Some("PropertiesChanged"));
@@ -461,4 +473,45 @@ pub(crate) mod first_secondary {
         changed.evidence.crosscheck = Some(changed.current);
         assert!(first().confirm(at(DUE), changed).is_none());
     }
+}
+
+/// The service of an idle phone, both SIM books read and nothing held, as
+/// serve() steps it for ten quiet minutes: one read of the state node a
+/// second, a complete turn every ten seconds, and no bus call of its own.
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[test]
+fn an_idle_service_with_both_books_read_rests_between_turns() -> Result<()> {
+    use crate::calm::simulate;
+    let bus = Fixture::new()?;
+    let mut manager = Manager::new(&bus.owner, bus.uid, None, None, RUN)?;
+    let lines = ready();
+    manager.update(lines, false)?;
+    ownership::claim(&bus.owner, &[MM], None)?;
+    manager.update(lines, true)?;
+    manager.books_read_for_test();
+    assert_eq!(manager.rest_reason(), "none");
+    assert!(manager.rest().is_some_and(|d| d >= Duration::from_secs(10)));
+    let period = manager.wait().as_nanos() as u64;
+    let mut reasons = std::collections::HashMap::new();
+    let (wakes, turns) = simulate(
+        600,
+        period,
+        |_| {
+            *reasons.entry(manager.rest_reason()).or_insert(0u32) += 1;
+            manager.rest()
+        },
+        |_| 0,
+    );
+    // The first sample counts as an event, then one turn every ten seconds.
+    assert!(
+        turns <= 3 + 60,
+        "{turns} turns in ten idle minutes: {reasons:?}"
+    );
+    // The owner's budget: two wakes a second on average, here about one.
+    assert!(
+        wakes <= 600 + 60 + 2,
+        "{wakes} wakes in ten idle minutes: {reasons:?}"
+    );
+    assert_eq!(reasons.keys().collect::<Vec<_>>(), [&"none"]);
+    Ok(())
 }

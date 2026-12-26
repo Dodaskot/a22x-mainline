@@ -58,6 +58,10 @@ fn one_owner_no_partial_inventory() {
         "a22x_mt6315_r",
         "a22x_ccb_cold_init",
         "a22x_ccci_runtime_probe",
+        // n103 on: the runtime with the owner inside
+        "a22x_ccci_modem",
+        // n106 on: the one module, the platform driver of mediatek,mddriver
+        "a22x_modem",
     ] {
         let row = format!("wifi 1 0 - Live x\n{name} 1 0 - Live x\n");
         assert!(kernel_clean(row.as_bytes()).is_err());

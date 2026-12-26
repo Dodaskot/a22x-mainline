@@ -10,8 +10,10 @@ from private_fixture import PROPS
 
 def visible(f, modem, sim):
     assert f.get(modem, MODEM, "Sim") == sim
-    assert tuple(f.get(modem, MODEM, "SimSlots")) == ((sim,) if modem == M1 else ())
-    assert f.get(modem, MODEM, "PrimarySimSlot") == int(modem == M1)
+    # Both holders on each modem; the own one is the primary slot.
+    own = (sim, "/") if modem == M1 else ("/", sim)
+    assert tuple(f.get(modem, MODEM, "SimSlots")) == own
+    assert f.get(modem, MODEM, "PrimarySimSlot") == (1 if modem == M1 else 2)
     props = f.mm(sim, PROPS, "GetAll", "s", SIM)
     assert props["Active"] and not props["SimIdentifier"] and not props["Imsi"]
 

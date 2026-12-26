@@ -318,3 +318,78 @@ fn ordinary_mm_completion_does_not_depend_on_the_adapters_grant() {
     assert_eq!(answer.msg_type(), MessageType::MethodReturn);
     assert_eq!(answer.iter_init().arg_type(), ArgType::Invalid);
 }
+
+#[test]
+fn data_preference_policy_is_a_read_only_version_not_a_line_grant() {
+    let name = "GetDataPreferencePolicy";
+    let m = Message::new_method_call(MM, ROOT, EXT, name).unwrap();
+    assert!(Manager::sensitive(&m));
+    assert!(!Manager::mutating(&m));
+    assert!(validate_with(&m, EXT, name, methods).is_ok());
+    assert!(validate_with(&m.append1(1u32), EXT, name, methods).is_err());
+    assert!(methods(EXT).contains(&(name, "", "u")));
+    assert!(methods(EXT).contains(&("GetMobileLines", "", "u a{o(outu)}")));
+    assert_eq!(mobile_rights(u32::MAX), 3);
+}
+
+#[test]
+fn voicemail_requires_the_read_only_desktop_contract() {
+    let m = Message::new_method_call(MM, ROOT, EXT, "GetVoicemail").unwrap();
+    assert!(Manager::sensitive(&m));
+    assert!(!Manager::mutating(&m));
+    assert!(validate_with(&m, EXT, "GetVoicemail", methods).is_ok());
+    let bad = m.append1(true);
+    assert!(validate_with(&bad, EXT, "GetVoicemail", methods).is_err());
+    assert!(methods(EXT).contains(&("GetVoicemail", "", "u a{o(outbbi)}")));
+    assert!(signals(EXT).contains(&("VoicemailChanged", "")));
+}
+
+#[test]
+fn desktop_ims_is_a_read_only_versioned_request() {
+    let r = Message::new_method_call(MM, ROOT, EXT, "GetImsRegistration").unwrap();
+    assert!(Manager::sensitive(&r));
+    assert!(!Manager::mutating(&r));
+    let wrong = Message::new_method_call(MM, ROOT, EXT, "GetImsRegistration")
+        .unwrap()
+        .append1(1u32);
+    assert!(validate_with(&r, EXT, "GetImsRegistration", methods).is_ok());
+    assert!(validate_with(&wrong, EXT, "GetImsRegistration", methods).is_err());
+    assert!(methods(EXT).contains(&("GetImsRegistration", "", "u a{o(outu)}")));
+    assert!(signals(EXT).contains(&("ImsRegistrationChanged", "")));
+}
+
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[test]
+fn the_status_of_the_lines_is_a_read_only_versioned_request() {
+    for member in ["GetLineStatus", "GetFlightMode"] {
+        let r = Message::new_method_call(MM, ROOT, EXT, member).unwrap();
+        assert!(Manager::sensitive(&r) && !Manager::mutating(&r));
+        assert!(validate_with(&r, EXT, member, methods).is_ok());
+    }
+    assert!(methods(EXT).contains(&("GetFlightMode", "", "b")));
+    let r = Message::new_method_call(MM, ROOT, EXT, "GetLineStatus").unwrap();
+    let wrong = r.append1(1u32);
+    assert!(validate_with(&wrong, EXT, "GetLineStatus", methods).is_err());
+    assert!(methods(EXT).contains(&("GetLineStatus", "", "u a{o(outa{sv})}")));
+    assert!(signals(EXT).contains(&("LineStatusChanged", "")));
+}
+
+#[test]
+fn desktop_line_view_has_no_children_and_cannot_dispatch_an_action() {
+    for flags in 0..=255 {
+        assert_eq!(mobile_rights(flags), flags % 4);
+    }
+    assert_eq!(mobile_rights(u32::MAX), 3);
+    let mut m = Message::new_method_call(MM, ROOT, EXT, "GetMobileLines").unwrap();
+    m.set_serial(18);
+    assert!(!Manager::mutating(&m));
+    assert!(Manager::sensitive(&m));
+    assert!(validate_with(&m, EXT, "GetMobileLines", methods).is_ok());
+    let bad = m.append1(true);
+    assert!(validate_with(&bad, EXT, "GetMobileLines", methods).is_err());
+    let methods = methods(EXT);
+    assert!(methods.contains(&("GetMobileLines", "", "u a{o(outu)}")));
+    assert!(methods.contains(&("GetSnapshot", "", "u a{o(outu)} a{o(utb)}")));
+    let invoke = invoke(Slot::Two, 7, "Initiate", modem(Slot::Two), 19);
+    assert!(Manager::mutating(&invoke));
+}

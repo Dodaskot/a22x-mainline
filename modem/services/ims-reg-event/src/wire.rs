@@ -162,7 +162,8 @@ impl Request<'_> {
             routes,
             server,
         } = self.endpoint;
-        if ps == 0 || me.parse::<Ipv6Addr>().is_err() || server.contains(['\r', '\n', '\0']) {
+        let me: Ipv6Addr = me.parse().map_err(|_| Error::InvalidArgs)?;
+        if ps == 0 || server.contains(['\r', '\n', '\0']) {
             return Err(Error::InvalidArgs);
         }
         let (target, routes) = if self.remote_tag.is_empty() {
@@ -178,7 +179,8 @@ impl Request<'_> {
         write!(out, "SUBSCRIBE {} SIP/2.0\r\n", strict.unwrap_or(target)).unwrap();
         write!(
             out,
-            "Via: SIP/2.0/UDP [{me}]:{ps};branch=z9hG4bK{};rport\r\n",
+            "Via: SIP/2.0/UDP {}:{ps};branch=z9hG4bK{};rport\r\n",
+            a22x_ims_core::address::host(me),
             self.branch
         )
         .unwrap();

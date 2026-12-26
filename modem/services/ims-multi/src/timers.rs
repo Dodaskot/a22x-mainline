@@ -76,16 +76,28 @@ pub(crate) struct Repeat {
 
 impl Repeat {
     pub fn new(packet: Packet, now: u64, kind: Kind) -> Self {
+        let end = now.saturating_add(LIFETIME);
+        // A stream delivers a request once. Only its deadline remains.
+        let reliable = !matches!(kind, Kind::Ring | Kind::Ok)
+            && super::sip::header(&packet, "Via").starts_with("SIP/2.0/TCP ");
         Self {
             packet,
             kind,
-            end: now.saturating_add(LIFETIME),
-            next: now.saturating_add(T1),
+            end,
+            next: if reliable {
+                end
+            } else {
+                now.saturating_add(T1)
+            },
             gap: T1,
         }
     }
 
-    fn deadline(&self) -> u64 {
+    pub(super) fn end(&self) -> u64 {
+        self.end
+    }
+
+    pub(super) fn deadline(&self) -> u64 {
         self.end.min(self.next)
     }
 
@@ -97,7 +109,7 @@ impl Repeat {
         self.next = now.saturating_add(self.gap);
     }
 
-    fn resend(&mut self, now: u64, io: &mut dyn Control) -> Result {
+    pub(super) fn resend(&mut self, now: u64, io: &mut dyn Control) -> Result {
         if now >= self.next {
             io.send(&self.packet).sent()?;
             self.reschedule(now);
@@ -158,6 +170,9 @@ impl State {
         }
         for tx in &self.byes {
             add(tx.deadline());
+        }
+        if let Some(due) = self.refer_deadline() {
+            add(due);
         }
         for leg in &self.legs {
             if let Some(expiry) = leg.expires {
@@ -313,6 +328,7 @@ impl State {
         for tx in &mut self.byes {
             tx.resend(now, io)?;
         }
+        self.advance_refer(io)?;
         let interval = self.probe_ns;
         for key in self.keys().into_iter().flatten() {
             let leg = self.leg_mut(key)?;
@@ -349,7 +365,7 @@ impl State {
                 && !self.offer(retry.leg, retry.kind, retry.target, true, io)?
             {
                 let key = self.alive(retry.target).unwrap_or(retry.leg);
-                Self::event(io, key, "failed", "pending");
+                self.unsettled(Some(key), "pending", io);
             }
         }
         Ok(())

@@ -22,6 +22,11 @@ impl Secret {
         &self.0
     }
 
+    /// A frame with codes in it.
+    pub(crate) fn raw(frame: Vec<u8>) -> Self {
+        Self(frame)
+    }
+
     /// IPC_SEC_PIN_STATUS for PIN1: both lengths, then both codes padded to
     /// eight bytes. For a PUK the second code is the new PIN.
     pub(crate) fn primary(first: &Self, second: Option<&Self>) -> Self {
@@ -37,12 +42,16 @@ impl Secret {
     }
 
     /// The kernel's unlock request for SIM2 names the exact card it is for.
-    pub(crate) fn secondary(key: CardKey, code: &Self) -> Self {
-        let mut body = Vec::with_capacity(32);
+    /// With a second code the first one is the PUK and that is the new PIN.
+    pub(crate) fn secondary(key: CardKey, code: &Self, second: Option<&Self>) -> Self {
+        let mut body = Vec::with_capacity(40);
         for word in [key.run_ns, key.epoch, key.card_event] {
             body.extend_from_slice(&word.to_le_bytes());
         }
         body.extend_from_slice(&code.0);
+        if let Some(pin) = second {
+            body.extend_from_slice(&pin.0);
+        }
         Self(body)
     }
 }
@@ -58,17 +67,25 @@ impl Drop for Secret {
 
 /// Airplane mode blocks Wi-Fi and Bluetooth and switches mobile data off
 /// within a few seconds. The cellular tile alone does only the latter.
+///
+/// Later the user may switch Wi-Fi or Bluetooth on again and stays in flight
+/// mode, as on every other phone. It ends with mobile broadband. The modem
+/// forgets it with a restart of the phone, so it is written down.
 const PAIR_NS: u64 = 6 * SEC;
 /// Time for IMS to sign off before the radio goes.
 const IMS_GRACE_NS: u64 = 3 * SEC;
 const FOLLOW_NS: u64 = 300_000_000;
 const FOLLOW_AGE_NS: u64 = 8 * SEC;
+/// NetworkManager, which keeps the choice of the user, starts with the phone.
+const RESUME_NS: u64 = 90 * SEC;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Switches {
     pub now_ns: u64,
     pub blocked: bool,
     pub data_off: bool,
+    /// What NetworkManager says itself, if it has done so.
+    pub mobile: Option<bool>,
     /// The marker of a radio which MM itself has switched off.
     pub radio_off: bool,
     pub ims_busy: bool,
@@ -93,29 +110,65 @@ pub(crate) struct FlightMode {
     seen: bool,
     blocked: bool,
     data_off: bool,
+    /// When everything was blocked last. That Wi-Fi comes back is no part of
+    /// the choice.
     blocked_at: Option<u64>,
     off_at: Option<u64>,
     ims_since: Option<u64>,
     follow: Option<(bool, u64)>,
+    /// The phone went off in flight mode: until then it can be confirmed.
+    resume: Option<u64>,
+    /// Flight mode was chosen and has not ended.
+    pressed: bool,
+    /// A call for help has ended it, whatever the switches still show.
+    help: bool,
 }
 
 impl FlightMode {
+    /// As Android does it: the radio comes on for a call for help and stays
+    /// on. The next choice of the user about flight mode counts again.
+    pub(crate) fn for_help(&mut self) {
+        (self.help, self.resume, self.ims_since) = (true, None, None);
+    }
+
+    /// Before the first step, with what was written down before a restart.
+    pub(crate) fn resume(&mut self, now_ns: u64) {
+        self.resume = Some(now_ns.saturating_add(RESUME_NS));
+    }
+
+    /// Nobody may switch the radio on before this is settled.
+    pub(crate) fn resuming(&self) -> bool {
+        self.resume.is_some()
+    }
+
     pub(crate) fn step(&mut self, s: Switches) -> Flight {
         if s.blocked != self.blocked {
             self.blocked = s.blocked;
-            self.blocked_at = Some(s.now_ns);
+            if s.blocked {
+                self.blocked_at = Some(s.now_ns);
+            }
         }
         // Switched off before this process started says nothing about when.
         if s.data_off && !self.data_off && self.seen {
             self.off_at = Some(s.now_ns);
+            self.help = false;
         }
+        self.help &= s.data_off;
         self.data_off = s.data_off;
         self.seen = true;
         let together = self
             .off_at
             .zip(self.blocked_at)
             .is_some_and(|(a, b)| a.abs_diff(b) < PAIR_NS);
-        let want = s.data_off && s.blocked && (s.radio_off || together);
+        if self.resume.is_some_and(|until| s.now_ns >= until) || s.mobile == Some(true) {
+            self.resume = None;
+        }
+        let resumed = self.resume.is_some() && s.mobile == Some(false);
+        // Pressed is pressed: the user may switch Wi-Fi on again while IMS still
+        // signs off and the radio has not gone yet.
+        self.pressed = s.data_off && (self.pressed || together);
+        let begins = self.pressed || resumed;
+        let want = (s.data_off || resumed) && (s.radio_off || begins) && !self.help;
         if want != s.radio_off {
             self.follow = None;
             if want && s.ims_busy {
@@ -139,7 +192,7 @@ impl FlightMode {
 
     /// The first SIM's radio was switched. The second follows once.
     pub(crate) fn switched(&mut self, off: bool, now_ns: u64) {
-        self.ims_since = None;
+        (self.ims_since, self.resume) = (None, None);
         self.follow = Some((off, now_ns + FOLLOW_NS));
     }
 }
@@ -157,6 +210,33 @@ pub(crate) struct Asleep {
     since: Option<u64>,
     done: bool,
     last: Option<(bool, bool, Option<bool>)>,
+}
+
+/// Whether the modem searches or is registered, None while that cannot be
+/// read. `state` tells of SIM1 alone: "registered" is the mask of its domains,
+/// "act" the radio technology, 255 while there is none and nothing is searched.
+/// Without a card there, it says nothing about the radio, and SIM2 decides.
+/// On 23.12. a phone with SIM2 alone had its radio switched "on" 9 s after the
+/// start, which ended the data and the VoLTE client that were already there.
+pub(crate) fn searching(
+    state: &str,
+    first: bool,
+    second: Option<a22x_profile_native::Snapshot>,
+) -> Option<bool> {
+    if !first {
+        return second.map(|s| {
+            [s.cs(), s.ps()]
+                .into_iter()
+                .flatten()
+                .any(|d| d.registered() || d.act != 255)
+        });
+    }
+    let field = |key: &str| {
+        state
+            .split_ascii_whitespace()
+            .find_map(|part| part.strip_prefix(key)?.parse::<u32>().ok())
+    };
+    Some(field("registered=")? != 0 || field("act=")? != 255)
 }
 
 impl Asleep {
@@ -209,13 +289,13 @@ impl Asleep {
 
 const RESELECT_NS: u64 = 3 * SEC;
 
-/// Whether the first slot has a card. Nothing during initialisation or an
+/// Whether a slot has a card. Nothing during initialisation or an
 /// incomplete report.
-pub(crate) fn tray(report: &str) -> Option<bool> {
+pub(crate) fn present(report: &str, slot: &str) -> Option<bool> {
     let state = report
         .lines()
         .map(|line| line.split_ascii_whitespace().collect::<Vec<_>>())
-        .find(|words| words.first() == Some(&"SIM1"))?;
+        .find(|words| words.first() == Some(&slot))?;
     match *state.get(1)? {
         "CARD_NOT_PRESENT" | "CARD_ERROR" | "ABSENT" => Some(false),
         "READY" | "PIN_REQUIRED" | "PUK_REQUIRED" | "CARD_BLOCKED" | "SIM_LOCK_REQUIRED"
@@ -232,12 +312,18 @@ pub(crate) enum Reselect {
 }
 
 /// The modem keeps a refusal of LTE under the previous card. Its radio goes
-/// off and on once, so that it selects a network for the new one.
+/// off and on once, so that it selects a network for the new one. One for
+/// each slot.
 #[derive(Default)]
 pub(crate) struct Tray {
     missing: bool,
     on_at: Option<u64>,
+    /// A card which is gone for a moment after this switch was not pulled.
+    settled_at: u64,
 }
+
+/// The radio of a slot is up and its card reported again long before.
+const SETTLE_NS: u64 = 15 * SEC;
 
 impl Tray {
     pub(crate) fn step(&mut self, card: Option<bool>, radio_off: bool, now_ns: u64) -> Reselect {
@@ -250,6 +336,9 @@ impl Tray {
         let Some(present) = card else {
             return Reselect::Keep;
         };
+        if !present && (self.on_at.is_some() || now_ns < self.settled_at) {
+            return Reselect::Keep;
+        }
         let inserted = self.missing && present;
         self.missing = !present;
         if inserted && !radio_off && self.on_at.is_none() {
@@ -260,12 +349,85 @@ impl Tray {
     }
 
     pub(crate) fn switched(&mut self, step: Reselect, sent: bool, now_ns: u64) {
+        if sent {
+            self.settled_at = now_ns.saturating_add(SETTLE_NS);
+        }
         self.on_at = match step {
             Reselect::Off if sent => Some(now_ns + RESELECT_NS),
             // The radio must not stay off because one command was refused.
             Reselect::On if !sent => Some(now_ns),
             _ => None,
         };
+    }
+}
+
+/// The LTE profile of a card which was just put in, as soon as the card can
+/// be read. The modem otherwise attaches with that of the card before: on
+/// 23.12. LTE was refused 21 s later, the card came up on 2G and had its own
+/// profile after 40 s. The stock firmware gives it 0.6 s after the card is
+/// ready, before the search for a network. Any missing answer, and a card
+/// which is registered already, take the ordinary way.
+#[derive(Default)]
+pub(crate) enum NewCard {
+    #[default]
+    Idle,
+    /// Waits for the card, or for its code.
+    Put,
+    /// Its identity was asked for. Only a newer row is the answer.
+    Asked { floor: u32, at: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NewCardStep {
+    Keep,
+    Ask,
+    /// The digits of its network have to come after this row.
+    Look(u32),
+}
+
+/// The answer comes within 10 ms.
+const IDENTITY_NS: u64 = 1_500_000_000;
+
+impl NewCard {
+    pub(crate) fn step(&mut self, ready: bool, registered: bool, now_ns: u64) -> NewCardStep {
+        match *self {
+            Self::Idle => return NewCardStep::Keep,
+            Self::Asked { at, .. } if now_ns.saturating_sub(at) >= IDENTITY_NS => {
+                *self = Self::Idle
+            }
+            _ if registered => *self = Self::Idle,
+            _ => (),
+        }
+        match *self {
+            Self::Put if ready => NewCardStep::Ask,
+            Self::Asked { floor, .. } => NewCardStep::Look(floor),
+            _ => NewCardStep::Keep,
+        }
+    }
+
+    pub(crate) fn put(&mut self) {
+        *self = Self::Put;
+    }
+
+    pub(crate) fn asked(&mut self, floor: u32, at: u64) {
+        *self = Self::Asked { floor, at };
+    }
+
+    pub(crate) fn done(&mut self) {
+        *self = Self::Idle;
+    }
+}
+
+/// Tells once that a card was put into the second slot.
+#[derive(Default)]
+pub(crate) struct Inserted {
+    missing: bool,
+}
+
+impl Inserted {
+    pub(crate) fn step(&mut self, card: Option<bool>) -> bool {
+        let Some(present) = card else { return false };
+        std::mem::replace(&mut self.missing, !present) && present
     }
 }
 
@@ -480,6 +642,8 @@ pub(crate) struct Wanted {
 }
 
 const APN_REPEAT_NS: u64 = 60 * SEC;
+/// With this many changes in one run of the modem no session is renewed.
+const RENEWALS: u32 = 3;
 
 fn protocol(kind: u8) -> Option<&'static str> {
     Some(match kind {
@@ -536,7 +700,12 @@ impl Wanted {
         .then_some(self)
     }
 
-    fn line(&self, reopen: bool) -> Option<String> {
+    /// Both address families are wanted.
+    pub(crate) fn dual(&self) -> bool {
+        self.kind == 6
+    }
+
+    pub(crate) fn line(&self, reopen: bool) -> Option<String> {
         let field = |text: &str| if text.is_empty() { "-" } else { text }.to_owned();
         Some(format!(
             "{} {} {} {}{}",
@@ -615,6 +784,12 @@ pub(crate) enum Lte {
     Ready,
 }
 
+/// Initial attach policy at the time of this data observation.
+pub(crate) struct AttachState {
+    pub(crate) body: bool,
+    pub(crate) lte: Lte,
+}
+
 pub(crate) enum ApnStep {
     Keep,
     Write(Secret),
@@ -629,6 +804,52 @@ pub(crate) struct AccessPoint {
     /// Since when SIM1 has no address although no access point was named.
     without: Option<u64>,
 }
+
+/// One attach profile for each card of SIM1 which stays on 2G or 3G.
+///
+/// The modem attaches with the profile it got last, which is none after a
+/// start and that of another card after a change. Networks refuse LTE for a
+/// wrong one. Samsung's RIL sends one with every card; here a card which
+/// reaches LTE by itself is left alone.
+pub(crate) struct CardAttach<Card> {
+    card: Option<Card>,
+    since: Option<u64>,
+    given: bool,
+}
+
+impl<Card> Default for CardAttach<Card> {
+    fn default() -> Self {
+        Self {
+            card: None,
+            since: None,
+            given: false,
+        }
+    }
+}
+
+impl<Card: Copy + PartialEq> CardAttach<Card> {
+    pub(crate) fn due(&mut self, card: Card, ready: bool, now_ns: u64) -> bool {
+        if self.card != Some(card) {
+            *self = Self {
+                card: Some(card),
+                since: None,
+                given: false,
+            };
+        }
+        if self.given || !ready {
+            self.since = None;
+            return false;
+        }
+        now_ns.saturating_sub(*self.since.get_or_insert(now_ns)) >= SETTLED_NS
+    }
+
+    pub(crate) fn sent(&mut self) {
+        self.given = true;
+    }
+}
+
+/// An older network has to hold this long before LTE is asked for.
+const SETTLED_NS: u64 = 5 * SEC;
 
 /// How long the network may take to give its own default access point.
 const DEFAULT_NS: u64 = 5 * SEC;
@@ -660,10 +881,10 @@ impl AccessPoint {
         want: Option<&Wanted>,
         current: &str,
         session: bool,
-        body: bool,
-        lte: Lte,
+        attach: AttachState,
         now_ns: u64,
     ) -> ApnStep {
+        let AttachState { body, lte } = attach;
         let Some(want) = want else {
             self.attach = None;
             return ApnStep::Keep;
@@ -710,6 +931,35 @@ impl AccessPoint {
         ApnStep::Write(secret)
     }
 
+    /// The same access point again for an open session which carries nothing.
+    /// It never leads to an attach profile. Another name in the module is
+    /// not for this place: `step` changes that one.
+    pub(crate) fn renew(
+        &mut self,
+        want: Option<&Wanted>,
+        current: &str,
+        counted: bool,
+        now_ns: u64,
+    ) -> Option<Secret> {
+        let (want, row) = (want?, Current::parse(current)?);
+        let idle = ["pending", "reopen"]
+            .iter()
+            .all(|key| row.get(key) == Some("0"));
+        // The module counts every change since its start. That count ends the
+        // repeats also when this service was restarted in between. A newer
+        // module counts them from the last change of the SIM (`counted`).
+        if !idle
+            || row.revision().is_none_or(|n| n >= RENEWALS && !counted)
+            || !(row.get("apn") == Some("") || row.same(want))
+        {
+            return None;
+        }
+        let line = want.line(true)?;
+        self.attach = None;
+        self.written = Some((line.clone(), now_ns));
+        Some(Secret(line.into_bytes()))
+    }
+
     /// Only a change which the module took may lead to an attach profile.
     pub(crate) fn refused(&mut self) {
         self.attach = None;
@@ -736,8 +986,11 @@ pub(crate) fn lte(state: &str, now_ms: u64) -> Lte {
     }
     if registered
         && matches!(get("act"), Some("1" | "2" | "3"))
-        && mask == Some(12)
-        && get("pdn") == Some("5")
+        // A network can take the calls of a card and refuse its data, and
+        // an internet session may not come on 2G. Neither is a reason to
+        // stay there. Only a session just being opened is left alone.
+        && mask.is_some_and(|m| m & 12 != 0)
+        && matches!(get("pdn"), Some("0" | "5"))
         && ["blocked", "stop", "finished", "error", "sms_bad"]
             .iter()
             .all(|k| get(k) == Some("0"))

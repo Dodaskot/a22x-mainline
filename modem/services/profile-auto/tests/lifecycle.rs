@@ -484,6 +484,144 @@ fn fresh_observation_before_begin_preserves_only_the_same_home_cut() {
 }
 
 #[test]
+fn secondary_start_can_only_advance_a_complete_known_unsent_cut() {
+    let a = cut();
+    let b = Cut {
+        head: a.head + 1,
+        ..a
+    };
+    assert!(a.same_secondary_start(a));
+    assert!(a.same_secondary_start(b));
+    assert!(!b.same_secondary_start(a));
+    assert!(!a.same_secondary_start(Cut {
+        head: a.head + 9,
+        ..a
+    }));
+    assert!(!Cut {
+        head: u32::MAX - 2,
+        ..a
+    }
+    .same_secondary_start(Cut {
+        head: u32::MAX - 1,
+        ..a
+    }));
+    assert!(!Cut {
+        head: u32::MAX - 2,
+        ..a
+    }
+    .same_secondary_start(Cut { head: 1, ..a }));
+
+    for c in [
+        Cut {
+            run: b.run - 1,
+            ..b
+        },
+        Cut {
+            source: b.source + 1,
+            ..b
+        },
+        Cut {
+            control: b.control + 1,
+            ..b
+        },
+        Cut { ps: 6, ..b },
+        Cut {
+            ps_event: b.ps_event + 1,
+            ..b
+        },
+    ] {
+        assert!(!a.same_secondary_start(c));
+    }
+    for i in [0, 1] {
+        let mut c = b;
+        c.cards[i].card_ns += 1;
+        assert!(!a.same_secondary_start(c));
+        let mut c = b;
+        c.receipts[i] = Receipt {
+            serial: 1,
+            phase: 4,
+            event: 0,
+        };
+        assert!(!a.same_secondary_start(c));
+        for (phase, serial) in [(2, 1), (4, u64::MAX - 1), (4, u64::MAX), (0, 1)] {
+            c.receipts[i] = Receipt {
+                serial,
+                phase,
+                event: 0,
+            };
+            assert!(!c.same_secondary_start(Cut {
+                head: c.head + 1,
+                ..c
+            }));
+        }
+    }
+    let answered = reply();
+    assert!(answered.same_secondary_start(answered));
+    assert!(!answered.same_secondary_start(Cut {
+        head: answered.head + 1,
+        ..answered
+    }));
+}
+
+#[test]
+fn one_secondary_preflight_keeps_the_owner_gate_and_original_deadline() {
+    #[derive(Debug, Clone, Copy)]
+    enum Case {
+        SameOwner,
+        ForgedOrigin,
+        PrimaryBusy,
+        StaleRegistration,
+        Drift,
+        Expired,
+    }
+    use Case::*;
+    for case in [
+        SameOwner,
+        ForgedOrigin,
+        PrimaryBusy,
+        StaleRegistration,
+        Drift,
+        Expired,
+    ] {
+        let mut s = State::new(true);
+        let claim = lookup(&mut s);
+        let t = s
+            .complete(
+                claim,
+                clock(START),
+                ready(),
+                Completion::Claimed(Outcome::Confirmed),
+            )
+            .unwrap()
+            .ticket
+            .unwrap();
+        let limit = s.deadline_ns();
+        let mut now = clock(START + 1);
+        let mut fresh = ready();
+        let mut previous = cut();
+        match case {
+            SameOwner => (),
+            ForgedOrigin => previous.head += 1,
+            PrimaryBusy => fresh.evidence.primary_query_done = false,
+            StaleRegistration => fresh = sample(2, 2, 3, 3, 4, 6),
+            Drift => now.boottime_ns += MAX_CLOCK_DRIFT_NS,
+            Expired => now = clock(START + HOME_TIMEOUT_NS),
+        }
+        let current = Cut {
+            head: previous.head + 1,
+            ..previous
+        };
+        let recheck = Recheck::FreshBegin { previous, current };
+        let ok = matches!(case, SameOwner);
+        assert_eq!(s.authorize(t, now, fresh, recheck), ok, "{case:?}");
+        assert!(s.origin() == Some(if ok { current } else { cut() }));
+        assert_eq!(s.deadline_ns(), limit);
+        assert!(!s.authorize(t, now, fresh, recheck));
+        assert!(!s.authorize(t, now, ready(), Recheck::Begin(cut())));
+    }
+}
+
+#[test]
 fn first_roaming_home_dispatch_keeps_the_ring_head_separate_from_both_domain_events() {
     // D18 AutomaticProfile.arm and HomeRead.begin. The cut carries the dual
     // card counters and HOME ring head, not the MM serial or the PS counter.
@@ -767,9 +905,9 @@ fn mismatched_poll_receipts_never_claim_a_pair() {
             4 => result.receipts[1].event -= 1,
             5 => result.head += 8,
             6 => result.ps_event += 1,
-            7 => result.cards[0].card_ns += 1,
+            7 => result.cards[1].card_ns += 1,
             8 => {
-                result.receipts[0] = Receipt {
+                result.receipts[1] = Receipt {
                     serial: 1,
                     phase: 4,
                     event: 0,
@@ -792,6 +930,39 @@ fn mismatched_poll_receipts_never_claim_a_pair() {
         assert!(out.ticket.is_none() && out.close_reader);
         assert_eq!(state.work(), Work::Held);
         assert!(state.home().is_none());
+    }
+}
+
+/// SIM1 gets another card, or looks up its own network, while the answer of
+/// SIM2 is on its way. That answer names only SIM2 and counts.
+#[test]
+fn nothing_of_the_other_slot_spoils_the_answer() {
+    for case in 0..3 {
+        let mut state = State::new(true);
+        let _ = begin(&mut state);
+        let now = clock(START + FIRST_POLL_NS);
+        let p = state.track(CARD, now, ready()).unwrap().ticket.unwrap();
+        let mut cut = reply();
+        if case != 1 {
+            let card = &mut cut.cards[0];
+            card.card_event += 2;
+            card.boundary = card.card_event;
+            card.epoch += 1;
+        }
+        if case != 0 {
+            cut.receipts[0] = Receipt {
+                serial: 1,
+                phase: 4,
+                event: 0,
+            };
+        }
+        let resolved = Completion::Resolved {
+            cut,
+            home: home(),
+            allowed: true,
+        };
+        let out = state.complete(p, now, ready(), resolved).unwrap();
+        assert!(matches!(out.ticket.unwrap().effect(), Effect::ClaimPair(_)));
     }
 }
 
@@ -1199,7 +1370,9 @@ fn changed_card_observation_between_pair_and_publish_is_rejected() {
         .complete(claim, now, changed, Completion::Claimed(Outcome::Confirmed))
         .unwrap();
     assert!(done.home == HomeChange::None && state.home().is_none());
-    assert_eq!(state.work(), Work::Held);
+    // Not published for the older observation, and looked at again.
+    assert!(done.ticket.is_none() && done.close_reader);
+    assert_eq!((state.gate(), state.work()), (Gate::Next, Work::Idle));
 }
 
 fn held() -> (State, Ticket) {
@@ -1388,5 +1561,162 @@ fn an_unsent_home_request_is_repeated_a_bounded_number_of_times() {
             .unwrap();
         assert!(ticket.effect() == Effect::Inspect);
         lookup = Lookup::Unpaired;
+    }
+}
+
+#[test]
+fn legacy_wait_shows_each_blocker_without_an_attach_or_a_stale_card() {
+    use LegacyBlock::*;
+    let mut state = State::new(true);
+    restore(&mut state);
+    let mut edge = ready();
+    edge.evidence.legacy.flags = Some(39);
+    edge.evidence.legacy.ims_unregistered = false;
+    let now = START + SEC;
+    for (n, flags, clear, expected) in [
+        (0, 39, false, vec![Flag1, Flag2, ImsNotClear]),
+        (1, 39, false, vec![Flag1, Flag2, ImsNotClear]),
+        (2, 39, true, vec![Flag1, Flag2]),
+        (3, 33, false, vec![ImsNotClear]),
+        (4, 33, false, vec![ImsNotClear]),
+    ] {
+        edge.evidence.legacy.flags = Some(flags);
+        edge.evidence.legacy.ims_unregistered = clear;
+        let update = state.track(CARD, clock(now + n), edge).unwrap();
+        assert!(update.ticket.is_none() && state.pending().is_none());
+        assert_eq!(state.work(), Work::Resolved);
+        assert_eq!(state.gate(), Gate::Legacy);
+        assert_eq!(state.diagnosis(), Some(Diagnosis::Reason(Gate::Legacy)));
+        let wait = state.legacy_wait().unwrap();
+        assert_eq!((wait.circuit, wait.packet), ("edge", "edge"));
+        assert_eq!(wait.reasons().collect::<Vec<_>>(), expected);
+        if n == 0 {
+            assert_eq!(
+                format!("{wait:?}"),
+                "cs=edge ps=edge blocked=[Flag1, Flag2, ImsNotClear]"
+            );
+        }
+    }
+
+    let next = Binding {
+        generation: CARD.generation + 1,
+        ..CARD
+    };
+    let mut replacement = ready();
+    let row = b"version=2 run_ns=1000000000 channel=195 boundary=7 card_event=9 cs_event=10 ps_event=11 epoch=2 events=11 status=READY cs=2 ps=2 cs_act=3 ps_act=3\n";
+    replacement.current = Observation::parse(row).unwrap();
+    replacement.evidence.crosscheck = Some(replacement.current);
+    let update = state.track(next, clock(now + 5), replacement).unwrap();
+    assert!(matches!(
+        update.ticket.map(|t| t.effect()),
+        Some(Effect::Inspect)
+    ));
+    assert!(state.legacy_wait().is_none() && state.home().is_none());
+}
+
+#[test]
+fn legacy_diagnostics_do_not_move_any_flag_or_ims_boundary() {
+    use LegacyBlock::*;
+    for flags in 0u32..=255 {
+        for clear in [false, true] {
+            let mut state = State::new(true);
+            restore(&mut state);
+            let mut s = ready();
+            s.evidence.legacy.flags = Some(flags);
+            s.evidence.legacy.ims_unregistered = clear;
+            let tick = state.track(CARD, clock(START + SEC), s).unwrap();
+            let open = clear && flags & 30 == 0;
+            assert_eq!(tick.ticket.is_some(), open);
+            if let Some(ticket) = tick.ticket {
+                assert!(matches!(ticket.effect(), Effect::ReadSettings { .. }));
+                assert!(state.legacy_wait().is_none());
+            } else {
+                assert_eq!(state.gate(), Gate::Legacy);
+                let mut causes: Vec<_> = [Flag1, Flag2, Flag3, Flag4]
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(bit, cause)| (flags & (2 << bit) != 0).then_some(cause))
+                    .collect();
+                if !clear {
+                    causes.push(ImsNotClear);
+                }
+                assert_eq!(
+                    state.legacy_wait().unwrap().reasons().collect::<Vec<_>>(),
+                    causes
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_policy_and_domain_denials_are_independent_and_rechecked() {
+    use LegacyBlock::*;
+    let mut state = State::new(true);
+    restore(&mut state);
+    let mut s = ready();
+    let l = &mut s.evidence.legacy;
+    l.flags = None;
+    l.d_run = None;
+    l.e_run = Some(2 * SEC);
+    l.no_apn_override = false;
+    l.data_enabled = false;
+    l.ims_unregistered = false;
+    l.no_initial_pending = false;
+    l.allowed_modes = 6;
+    let now = START + SEC;
+    assert!(state.track(CARD, clock(now), s).unwrap().ticket.is_none());
+    assert_eq!(
+        state.legacy_wait().unwrap().reasons().collect::<Vec<_>>(),
+        [
+            FlagsMissing,
+            DRun,
+            ERun,
+            Override,
+            DataOff,
+            ImsNotClear,
+            InitialPending,
+            LteNotAllowed
+        ]
+    );
+    let changed = sample(2, 2, 3, 33, 6, 7);
+    assert!(state
+        .track(CARD, clock(now + 1), changed)
+        .unwrap()
+        .ticket
+        .is_none());
+    let wait = state.legacy_wait().unwrap();
+    assert_eq!((wait.circuit, wait.packet), ("edge", "lte"));
+    assert_eq!(wait.reasons().collect::<Vec<_>>(), [DomainMismatch]);
+    let lte = sample(2, 2, 33, 33, 8, 9);
+    assert!(state
+        .track(CARD, clock(now + 2), lte)
+        .unwrap()
+        .ticket
+        .is_none());
+    assert_eq!(
+        state.legacy_wait().unwrap().reasons().collect::<Vec<_>>(),
+        [Not2g]
+    );
+    state.interrupt_registration();
+    assert!(state.legacy_wait().is_none());
+}
+
+#[test]
+fn a_new_ims_or_profile_block_during_settings_withdraws_the_request() {
+    use LegacyBlock::*;
+    for (flag, clear, expected) in [(2, true, Flag1), (0, false, ImsNotClear)] {
+        let mut state = State::new(true);
+        let pending = settings(&mut state);
+        let mut s = ready();
+        s.evidence.legacy.flags = Some(flag);
+        s.evidence.legacy.ims_unregistered = clear;
+        let tick = state.track(CARD, clock(START + SEC + 1), s).unwrap();
+        assert!(tick.ticket.is_none() && tick.cancel == Some(pending));
+        assert!(state.pending().is_none());
+        assert_eq!(
+            state.legacy_wait().unwrap().reasons().collect::<Vec<_>>(),
+            [expected]
+        );
     }
 }

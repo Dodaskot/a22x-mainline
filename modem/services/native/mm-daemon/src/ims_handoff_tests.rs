@@ -243,6 +243,7 @@ fn original_values_move_once_and_only_within_the_ticket_and_session() {
             client: 5000,
             proxy: 5100,
             server: "synthetic".into(),
+            naming: Default::default(),
         }));
         let mut renewal = Some(begin(refresh));
         let mut end = Some(begin(close));

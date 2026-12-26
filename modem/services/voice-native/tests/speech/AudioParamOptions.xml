@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<AudioParamOptions>
+ <Param name="SPH_PARAM_VERSION" value="3.0" />
+ <Param name="SPH_PARAM_TTY" value="yes" />
+ <Param name="SPH_PARAM_SV" value="no" />
+ <Param name="VIR_SCENE_CUSTOMIZATION_SUPPORT" value="yes" />
+</AudioParamOptions>

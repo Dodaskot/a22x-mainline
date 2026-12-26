@@ -79,6 +79,25 @@ fn secondary_claims_survive_owner_change_and_duplicate_ready() {
     profile.observe_journal().unwrap();
     assert!(profile.claim_secondary(88, Some(1)).is_err());
     profile.acquire_writer().unwrap();
+    use a22x_telephony::subscription::Slot;
+    directory_at(&profile.root.join("var/lib/a22x-modem"));
+    let path = profile.root.join(NETWORK_MODE);
+    fs::write(&path, "30 14\n").unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+    profile.mode_read = true;
+    let apply = |p: &Profile, sw, saved| p.claim_mode_apply(Slot::Two, 88, sw, saved);
+    let read = |p: &Profile, sw, saved| p.claim_mode_read(Slot::Two, 88, sw, saved);
+    assert!(apply(&profile, 0, [30, 14]).is_err());
+    assert!(apply(&profile, 3, [14, 14]).is_err());
+    assert!(read(&profile, 3, [30, 30]).is_err());
+    apply(&profile, 3, [30, 14]).unwrap();
+    read(&profile, 3, [30, 14]).unwrap();
+    fs::write(&path, "30 30\n").unwrap();
+    assert!(apply(&profile, 3, [30, 30]).is_err());
+    assert!(read(&profile, 3, [30, 30]).is_err());
+    apply(&profile, 4, [30, 30]).unwrap();
+    fs::write(&path, "30 14\n").unwrap();
+    assert!(apply(&profile, 4, [30, 14]).is_err());
     for (run, epoch) in [
         (0, None),
         (u64::MAX, None),
@@ -100,7 +119,11 @@ fn secondary_claims_survive_owner_change_and_duplicate_ready() {
         .unwrap();
     assert_eq!((md.mode() & 0o7777, md.len(), md.nlink()), (0o600, 0, 1));
     drop(profile.writer_lock.take());
+    assert!(apply(&profile, 5, [30, 14]).is_err());
     profile.acquire_writer().unwrap();
+    assert!(apply(&profile, 3, [30, 14]).is_err());
+    assert!(read(&profile, 3, [30, 14]).is_err());
+    apply(&profile, 5, [30, 14]).unwrap();
     assert!(profile.claim_secondary(88, None).is_err());
     assert!(profile.claim_secondary(88, Some(1)).is_err());
     profile.claim_secondary(88, Some(2)).unwrap();
@@ -370,4 +393,163 @@ fn stock_alias_may_name_only_the_masked_manager() {
     )
     .unwrap();
     assert!(profile.stock_units().is_err());
+}
+
+#[test]
+#[ignore = "requires an isolated UID 0 / GID 0 synthetic TMPDIR"]
+fn closed_cid6_spends_distinct_stage_claims_and_preserves_every_predecessor() {
+    use a22x_ims_runtime::{
+        iface::{Action, Generation, Intent},
+        Binding, Slot,
+    };
+    let mut profile = fixture("closed-cid6");
+    profile.observe_journal().unwrap();
+    let intent = |action| Intent {
+        binding: Binding {
+            slot: Slot::Two,
+            generation: 1,
+        },
+        generation: Generation {
+            run_ns: 81,
+            epoch: 3,
+            card_event: 1,
+        },
+        serial: 1,
+        action,
+    };
+    let d = intent(Action::Define);
+    let a = intent(Action::Activate);
+    assert!(profile.claim_pdn(d, Some(1), 0).is_err());
+    profile.acquire_writer().unwrap();
+    let run = profile.root.join("run");
+    assert!(profile.claim_pdn(d, Some(1), 0).is_err());
+    profile.claim_pdn(d, None, 0).unwrap();
+    assert!(profile.claim_pdn(d, Some(1), 0).is_err());
+    profile.claim_pdn(a, None, 0).unwrap();
+    let original = ["define", "activate"].map(|step| run.join(format!("a22x-ims2-81-3-{step}")));
+    let old = original.each_ref().map(|p| stamp(p).unwrap());
+    for bad in [0, 2, u32::MAX] {
+        assert!(profile.claim_pdn(d, Some(bad), 0).is_err());
+    }
+    for n in 1..=2 {
+        assert!(profile.claim_pdn(a, Some(n), 0).is_err());
+        assert!(profile
+            .claim_pdn(intent(Action::Configure), Some(n), 0)
+            .is_err());
+        let mut other = d;
+        other.binding.slot = Slot::One;
+        assert!(profile.claim_pdn(other, Some(n), 0).is_err());
+        profile.claim_pdn(d, Some(n), 0).unwrap();
+        assert!(profile.claim_pdn(d, Some(n), 0).is_err());
+        profile.claim_pdn(a, Some(n), 0).unwrap();
+        drop(profile.writer_lock.take());
+        profile.acquire_writer().unwrap();
+        for action in [a, d] {
+            for value in [None, Some(n)] {
+                assert!(profile.claim_pdn(action, value, 0).is_err());
+            }
+        }
+        for step in ["define", "activate"] {
+            let path = run.join(format!("a22x-ims2-81-3-closed-{n}-{step}"));
+            let md = path.symlink_metadata().unwrap();
+            assert_eq!((md.mode() & 0o7777, md.len(), md.nlink()), (0o600, 0, 1));
+        }
+    }
+    assert!(old == original.each_ref().map(|p| stamp(p).unwrap()));
+    symlink("missing", run.join("a22x-radio-off")).unwrap();
+    assert!(profile.claim_pdn(d, Some(3), 0).is_err());
+    assert!(missing(&run.join("a22x-ims2-81-3-closed-3-define")));
+}
+
+/// 24.12.: flight mode ends a session without a word, and the claim of the
+/// first one refused every next one until the phone was started again.
+#[test]
+#[ignore = "requires an isolated UID 0 / GID 0 synthetic TMPDIR"]
+fn a_session_can_always_begin_again_under_a_new_number() {
+    use a22x_ims_runtime::{
+        iface::{Action, Generation, Intent},
+        Binding, Slot,
+    };
+    let mut profile = fixture("begin-again");
+    profile.observe_journal().unwrap();
+    profile.acquire_writer().unwrap();
+    let intent = |action| Intent {
+        binding: Binding {
+            slot: Slot::Two,
+            generation: 1,
+        },
+        generation: Generation {
+            run_ns: 81,
+            epoch: 3,
+            card_event: 1,
+        },
+        serial: 1,
+        action,
+    };
+    let both = |profile: &Profile, closed, again| {
+        profile
+            .claim_pdn(intent(Action::Define), closed, again)
+            .and_then(|()| profile.claim_pdn(intent(Action::Activate), closed, again))
+    };
+    let spent = |profile: &Profile, closed, again| profile.pdn_spent(81, 3, closed, again);
+    // Whenever the claims refuse, they name a number which they allow.
+    assert_eq!(spent(&profile, None, 0), None);
+    both(&profile, None, 0).unwrap();
+    both(&profile, Some(1), 0).unwrap();
+    // Not told of the end, or of more ends than there were sessions.
+    for (closed, again) in [(None, 1), (Some(1), 2), (Some(4), 3)] {
+        assert!(both(&profile, closed, 0).is_err());
+        assert_eq!(spent(&profile, closed, 0), Some(again));
+        both(&profile, closed, again).unwrap();
+        assert_eq!(spent(&profile, closed, again), Some(again + 1));
+    }
+    // Its next ends are counted as before.
+    for n in 5..8 {
+        assert_eq!(spent(&profile, Some(n), 3), None);
+        both(&profile, Some(n), 3).unwrap();
+        assert!(both(&profile, Some(n), 3).is_err());
+    }
+    // A card with another epoch has nothing of it.
+    assert_eq!(profile.pdn_spent(81, 4, None, 0), None);
+    // The next one in the ordinary way is no reason to begin again.
+    assert_eq!(spent(&profile, Some(2), 0), None);
+}
+
+#[test]
+#[ignore = "requires an isolated UID 0 / GID 0 synthetic TMPDIR"]
+fn boot_cap_shares_the_switch_marker_with_the_ordinary_change() {
+    use a22x_telephony::subscription::Slot;
+    let mut profile = fixture("boot-cap");
+    profile.observe_journal().unwrap();
+    directory_at(&profile.root.join("var/lib/a22x-modem"));
+    let path = profile.root.join(NETWORK_MODE);
+    fs::write(&path, "14 14\n").unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+    let claim =
+        |value: &Profile, slot, run, sw, saved| value.claim_mode_boot_cap(slot, run, sw, saved);
+    profile.mode_read = true;
+    assert!(claim(&profile, Slot::One, 88, 0, [14, 14]).is_err());
+    profile.acquire_writer().unwrap();
+    for slot in Slot::ALL {
+        let sw = slot as u64;
+        for run in [0, u64::MAX] {
+            assert!(claim(&profile, slot, run, sw, [14, 14]).is_err());
+        }
+        assert!(claim(&profile, slot, 88, 1 - sw, [14, 14]).is_err());
+        assert!(claim(&profile, slot, 88, sw + 2, [14, 14]).is_err());
+        assert!(claim(&profile, slot, 88, sw, [30, 14]).is_err());
+        profile.mode_read = false;
+        assert!(claim(&profile, slot, 88, sw, [14, 14]).is_err());
+        profile.mode_read = true;
+        profile.paired = false;
+        assert!(claim(&profile, slot, 88, sw, [14, 14]).is_err());
+        profile.paired = true;
+        claim(&profile, slot, 88, sw, [14, 14]).unwrap();
+        assert!(claim(&profile, slot, 88, sw, [14, 14]).is_err());
+        fs::write(&path, "30 30\n").unwrap();
+        assert!(profile.claim_mode_apply(slot, 88, sw, [30, 30]).is_err());
+        profile.claim_mode_apply(slot, 89, sw, [30, 30]).unwrap();
+        fs::write(&path, "14 14\n").unwrap();
+        assert!(claim(&profile, slot, 89, sw, [14, 14]).is_err());
+    }
 }

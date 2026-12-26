@@ -45,7 +45,8 @@ pub(crate) struct Operation {
     pub owner: Binding,
     pub serial: u64,
     pub count: u8,
-    pub duplicate: bool,
+    /// A targetless archive (duplicate or discard-only indicator).
+    pub automatic: bool,
 }
 
 impl Operation {
@@ -56,7 +57,7 @@ impl Operation {
         bytes[7] = self.count;
         bytes[8..16].copy_from_slice(&self.owner.generation.to_le_bytes());
         bytes[16..24].copy_from_slice(&self.serial.to_le_bytes());
-        bytes[24] = u8::from(self.duplicate);
+        bytes[24] = u8::from(self.automatic);
         bytes
     }
 }

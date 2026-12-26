@@ -51,6 +51,19 @@ and any reliable provisional acknowledgement, in either order. These guards
 are stricter than the legacy single-call loop. Timing logs and call transport
 observations remain outside this library.
 
+An INVITE inside the answered dialog (hold, resume, session timer, media
+move) gets 100 and then exactly one final response, repeated until its ACK:
+
+- 200 with a mirrored direction, the codec in use and a new origin version;
+- 200 with our own description when the INVITE has none, the ACK answers it;
+- 488 for an offer that cannot be used, 491 while our offer or a channel
+  start is open, 481/482/500 for a foreign, looped or out-of-order request.
+
+None of these refusals ends the conversation. The modem channel restarts only
+for another peer address or codec. It stays as it is while the peer holds, so
+the modem keeps sending; the peer declared that it does not listen. UPDATE
+follows the same rules without 100 and without the repetition.
+
 ## Offline verification
 
 Place the sibling crates `native`, `ims-core` and `ims-call-out` alongside

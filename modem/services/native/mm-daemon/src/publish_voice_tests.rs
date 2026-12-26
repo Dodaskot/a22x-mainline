@@ -1,4 +1,5 @@
-//! In-memory calls and messages only. No transport or bus connection.
+//! In-memory calls and messages. Manager tests use a private bus and
+//! optionally a local datagram fixture. No device is attached.
 use super::*;
 use crate::voice_fixture::{token, Rig, E, N, ONE, R, TWO};
 
@@ -137,4 +138,215 @@ fn retained_ims_cause_precedes_same_batch_delete_and_never_crosses_generations()
         assert_eq!(removed[1].read1::<ObjectPath>().unwrap(), call_path(id));
         assert!(calls.before_removal(Some(line), &r.b, &events).is_empty());
     }
+}
+
+#[test]
+fn the_call_publishes_no_waiting_permission_without_a_transport() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let bus = crate::startup_tests::Fixture::new()?;
+    let mut manager = Manager::new(
+        &bus.owner,
+        std::fs::metadata(".")?.uid(),
+        None,
+        None,
+        #[cfg(not(feature = "guest"))]
+        123,
+    )?;
+    for owner in [ONE, TWO] {
+        let mut r = Rig::new(owner, true);
+        let active = r.group();
+        let waiting = r.waiting();
+        manager.backend = r.b;
+        manager.work.voice = r.s;
+        for id in [active, waiting] {
+            let view = manager.object_view(manager.backend.object(id).unwrap());
+            let fields = &view[CALL];
+            let flag = fields
+                .get("A22xCanAcceptWaiting")
+                .expect("waiting permission");
+            assert_eq!(flag.0.as_u64(), Some(0));
+            assert_eq!(&*flag.0.signature(), "b");
+        }
+    }
+    Ok(())
+}
+
+fn waiting_signal(m: Message, id: Id, expected: bool) {
+    assert_eq!(m.path().unwrap(), call_path(id));
+    assert_eq!(m.member().as_deref(), Some("PropertiesChanged"));
+    let (interface, fields, invalid) = m.read3::<String, Props, Vec<String>>().unwrap();
+    assert_eq!(interface, CALL);
+    assert!(invalid.is_empty());
+    assert_eq!(fields.len(), 1);
+    let flag = &fields[CAN_ACCEPT_WAITING].0;
+    assert_eq!(&*flag.signature(), "b");
+    assert_eq!(flag.as_u64(), Some(u64::from(expected)));
+}
+
+#[test]
+fn waiting_answer_is_withdrawn_before_replacing_a_peer_and_reoffered_only_once() {
+    for owner in [ONE, TWO] {
+        let mut r = Rig::new(owner, true);
+        let a = r.group();
+        let b = r.waiting();
+        let mut calls = PublishedCalls::default();
+        let pair = || [(owner, a), (owner, b)].into_iter();
+        calls.sync(owner.slot, Some(owner), pair());
+        let mut offer = (
+            12,
+            WaitingOffer {
+                peer: Some((a, CallState::Active)),
+                worker: Some((74, 1)),
+            },
+        );
+        waiting_signal(calls.offer_waiting(owner, b, offer).unwrap(), b, true);
+        for next in [
+            (
+                12,
+                WaitingOffer {
+                    peer: Some((a, CallState::Held)),
+                    ..offer.1
+                },
+            ),
+            (
+                12,
+                WaitingOffer {
+                    peer: None,
+                    ..offer.1
+                },
+            ),
+            (
+                12,
+                WaitingOffer {
+                    peer: None,
+                    worker: Some((74, 2)),
+                },
+            ),
+            (
+                13,
+                WaitingOffer {
+                    peer: None,
+                    worker: Some((75, 2)),
+                },
+            ),
+        ] {
+            assert!(calls.offer_waiting(owner, b, offer).is_none());
+            assert!(calls
+                .revoke_waiting(Some(owner), |id| {
+                    assert_eq!(id, b);
+                    Some(offer)
+                })
+                .is_empty());
+            let mut messages = calls.revoke_waiting(Some(owner), |_| Some(next));
+            if offer.1.peer.is_some() && next.1.peer.is_none() {
+                messages.extend(calls.sync(owner.slot, Some(owner), std::iter::once((owner, b))));
+                assert_eq!(
+                    messages[1].read3::<String, Props, Vec<String>>().unwrap().0,
+                    VOICE
+                );
+                assert_eq!(messages[2].member().as_deref(), Some("CallDeleted"));
+                assert!(calls.offer_waiting(owner, a, next).is_none());
+            } else {
+                assert_eq!(messages.len(), 1);
+            }
+            waiting_signal(messages.remove(0), b, false);
+            assert!(calls.revoke_waiting(Some(owner), |_| None).is_empty());
+            waiting_signal(calls.offer_waiting(owner, b, next).unwrap(), b, true);
+            offer = next;
+        }
+        let fresh = Binding {
+            generation: owner.generation + 1,
+            ..owner
+        };
+        calls.sync(owner.slot, Some(fresh), std::iter::once((fresh, b)));
+        assert!(calls.offer_waiting(owner, b, offer).is_none());
+        waiting_signal(calls.offer_waiting(fresh, b, offer).unwrap(), b, true);
+        assert!(calls.revoke_waiting(Some(owner), |_| None).is_empty());
+        waiting_signal(
+            calls.revoke_waiting(Some(fresh), |_| None).pop().unwrap(),
+            b,
+            false,
+        );
+    }
+}
+
+#[cfg(not(feature = "service"))]
+#[test]
+fn private_cs_waiting_permission_agrees_with_a_fresh_manager_view() -> Result<()> {
+    use crate::{
+        startup_tests,
+        transport::Configuration,
+        voice_fixture::{cs, gate, Event},
+    };
+    use std::{
+        fs,
+        os::unix::{
+            fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+            net::UnixDatagram,
+        },
+    };
+    let bus = startup_tests::Fixture::new()?;
+    for slot in Slot::ALL {
+        let root = std::env::temp_dir().join(format!("v{}-{}", std::process::id(), slot as usize));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let peer = UnixDatagram::bind(root.join("peer.sock"))?;
+        fs::set_permissions(root.join("peer.sock"), fs::Permissions::from_mode(0o600))?;
+        let mut m = Manager::new(
+            &bus.owner,
+            fs::metadata(&root)?.uid(),
+            Some(Configuration::Datagram(&root)),
+            None,
+            41_333_789_012,
+        )?;
+        m.enable_voice_fixture(false)?;
+        m.update(startup_tests::ready(), false)?;
+        let owner = m.backend.line(slot).owner;
+        m.work.voice.set_gate(gate());
+        m.work
+            .voice
+            .registration(owner, true, false, false)
+            .unwrap();
+        let frame = |m: &mut Manager<'_>, seq, bytes: &[u8]| {
+            let frame = cs::wire::Frame::new(seq, bytes).unwrap();
+            m.work
+                .voice
+                .observe(
+                    &mut m.backend,
+                    owner,
+                    seq,
+                    Event::Cs(cs::Event::Frame(frame)),
+                )
+                .unwrap()
+        };
+        let _ = frame(&mut m, 1, &[2, 2, 3]);
+        let _ = frame(&mut m, 2, &[2, 6, 2, 1, 0, 0, 7, 0, 5, 0, 0, 0]);
+        let _ = frame(&mut m, 3, &[2, 6, 2, 1, 0, 0, 7, 0, 1, 0, 0, 0]);
+        m.publish()?;
+        let _ = frame(&mut m, 4, &[2, 2, 3]);
+        let pair = &[2, 6, 2, 2, 0, 0, 7, 0, 1, 0, 0, 0, 0, 0, 8, 0, 6, 0, 0, 0];
+        let b = frame(&mut m, 5, pair).announce[0].unwrap();
+        let matches = |m: &Manager<'_>, expected: bool| {
+            assert_eq!(m.calls.0[slot as usize].ids[&b].waiting.is_some(), expected);
+            let view = m.object_view(m.backend.object(b).unwrap());
+            assert_eq!(
+                view[CALL][CAN_ACCEPT_WAITING].0.as_u64(),
+                Some(u64::from(expected))
+            );
+        };
+        m.publish()?;
+        matches(&m, true);
+        let _ = frame(&mut m, 6, &[2, 2, 3]);
+        m.publish()?;
+        matches(&m, false);
+        let _ = frame(&mut m, 7, pair);
+        m.publish()?;
+        matches(&m, true);
+        let _ = frame(&mut m, 8, &[2, 5, 3, 0, 0, 7, 4]);
+        m.publish()?;
+        matches(&m, false);
+        drop(m);
+        drop(peer);
+        fs::remove_dir_all(&root)?;
+    }
+    Ok(())
 }

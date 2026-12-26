@@ -25,6 +25,16 @@ pub enum Query<'a> {
     Disconnect,
 }
 
+/// Why an idle device with its automatic connection off may be activated.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Grant {
+    None,
+    /// The first activation after a watched and stored choice of this SIM.
+    Selected,
+    /// The caller itself caused the latch with its refusal of a Connect.
+    Refused,
+}
+
 pub(crate) enum Goal {
     Owner,
     Wwan,
@@ -270,7 +280,9 @@ impl Snapshot {
             return Err(Error::Stale);
         }
         let expected = (prior.device.as_ref(), prior.active.as_ref(), prior.state);
-        let action = self.work.target(modem, false, Some(expected))?;
+        let action = self
+            .work
+            .target(modem, false, Some(expected), Grant::None)?;
         Ok(Intent {
             scope: self.scope,
             action,
@@ -290,7 +302,10 @@ impl Snapshot {
         now_ns: u64,
         file: policy::Setting<'_>,
     ) -> Result<Option<policy::Store>, Error> {
-        self.with_choice(|choice| state.complete(self.scope.op, now_ns, Ok(choice), file))
+        let owner = self.owner();
+        self.work.with_profiles(|rows| {
+            state.complete_profiles(self.scope.op, now_ns, file, owner, rows, owner)
+        })
     }
 
     pub fn preparing(
@@ -407,10 +422,55 @@ impl Snapshot {
         }))
     }
 
+    /// Scheduling hint only. The activation still requires the complete
+    /// directed target and selection checks below.
+    pub fn latched_idle(&self) -> bool {
+        self.work.latched_idle()
+    }
+
     /// A target is always pinned to the requested slot's interface, Udi,
     /// unique device identifier and the exact re-read activation or profile.
     pub fn target(self, modem: nm::Modem<'_>, roaming: bool) -> Result<Intent, Error> {
-        let action = self.work.target(modem, roaming, None)?;
+        self.target_after_selection(modem, roaming, None, false)
+    }
+
+    /// The directed read must still refer to exactly the profile and
+    /// operation that produced the watched and persisted data-SIM change.
+    /// `refused`: the caller answered the last Connect of this device with
+    /// SimWrong, and none has been admitted since.
+    pub fn target_after_selection(
+        self,
+        modem: nm::Modem<'_>,
+        roaming: bool,
+        selected: Option<policy::SelectedProfile<'_>>,
+        refused: bool,
+    ) -> Result<Intent, Error> {
+        let grant = if let Some(selected) = selected {
+            let Goal::Target {
+                slot,
+                port,
+                path: Some(path),
+                disconnect: false,
+            } = &self.work.goal
+            else {
+                return Err(Error::Stale);
+            };
+            let profile = self.work.first.profile()?;
+            if self.scope.op.binding.slot != *slot
+                || *port != PORTS[*slot as usize]
+                || path != &profile.path
+                || profile.rechecked != Some(profile.version)
+                || !selected.matches(self.scope.op, path, profile.version)
+            {
+                return Err(Error::Stale);
+            }
+            Grant::Selected
+        } else if refused {
+            Grant::Refused
+        } else {
+            Grant::None
+        };
+        let action = self.work.target(modem, roaming, None, grant)?;
         Ok(Intent {
             scope: self.scope,
             action,

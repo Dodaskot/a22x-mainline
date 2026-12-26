@@ -108,8 +108,8 @@ def simulate(scope, persistent, case):
         events.append(" ".join(args))
 
     ims = Record(imsi="", me="2001:db8::1", pc=4321, pcscf="2001:db8::2", p_ps=5060,
-                 routes=["<sip:initial.invalid;lr>"], identity="sip:caller@example.invalid",
-                 contact=lambda: "<sip:caller@[2001:db8::1]>", server="synthetic", sdp_id=7,
+                 routes=["<sip:i.invalid;lr>"], identity="sip:caller@example.invalid",
+                 contact=lambda: "<sip:caller@[2001:db8::1]>", server="s", sdp_id=7,
                  send=emit, answer=emit, receive=recv, register=lambda: emit("register"),
                  deregister=lambda: emit("deregister") or True)
     api = sys.modules["ims"]
@@ -146,8 +146,8 @@ def run(lane):
     sys.modules["ims"] = Record(header=api["header"], headers=api["headers"], status=api["status"])
     sys.modules["volte_in"] = Record(answer_sdp=lambda *_: SDP)
     sys.modules["call_out"] = Record(
-        RTP=1234, M={"call_info": "<local>"}, v6=lambda _: "", modem=noop, pani=lambda: "example",
-        pani_header=lambda: "P-Access-Network-Info: example\r\n",
+        RTP=1234, M={"call_info": "<local>"}, v6=lambda _: "", modem=noop, pani=lambda: "e",
+        pani_header=lambda: "P-Access-Network-Info: e\r\n",
         sdp_remote=lambda msg: ("2001:db8::8", 4568) if msg.endswith(SDP) else None)
     for mcc in [*src["COUNTRY"], "", "999"]:
         for number in ["", "+1234567", "+12345678", "001234567", "0012345678", "0123456", "012345",

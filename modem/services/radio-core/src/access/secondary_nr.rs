@@ -82,6 +82,9 @@ pub fn secondary_technologies(
     after: &[u8],
     now_boot_ns: u64,
 ) -> u32 {
+    if base == NR && before == after && Snapshot::parse(after).is_ok_and(|s| s.standalone_nr()) {
+        return NR;
+    }
     with_nr(base, secondary_nr(before, nr, after, now_boot_ns))
 }
 
@@ -98,7 +101,10 @@ pub fn secondary_with_nr(
 ) -> Result<Access, Error> {
     let sample = Snapshot::parse(after).map_err(|_| Error::Protocol)?;
     let mut access = secondary(owner, confirmed, sample, available)?;
-    if access.technologies & LTE != 0 {
+    if access.technologies == NR && before != after {
+        // Never convert a transition from LTE+SCG to an SA indicator.
+        access.technologies = 0;
+    } else if access.technologies & LTE != 0 {
         access.scg = nr.and_then(|line| indication(sample, before, line, after, now_boot_ns));
         access.technologies = with_nr(access.technologies, access.scg);
     }

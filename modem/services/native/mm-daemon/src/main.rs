@@ -11,6 +11,8 @@ mod bus;
 mod bus_schema_tests;
 #[cfg(all(feature = "service", not(feature = "guest")))]
 mod calm;
+#[cfg(all(feature = "service", not(feature = "guest")))]
+mod card_choices;
 #[allow(dead_code)]
 #[path = "../../src/bin/shared/contract.rs"]
 mod contract;
@@ -20,6 +22,10 @@ mod data;
 #[cfg(all(feature = "service", not(feature = "guest")))]
 mod early_access;
 mod engine;
+#[cfg(all(feature = "service", not(feature = "guest")))]
+mod first_window;
+#[cfg(all(feature = "service", not(feature = "guest")))]
+mod home_keep;
 mod incoming;
 #[path = "../../src/bin/shared/mm_properties.rs"]
 mod mm_properties;
@@ -28,6 +34,10 @@ mod mm_signatures;
 mod mm_wait;
 #[cfg(not(feature = "guest"))]
 mod modes;
+#[cfg(all(feature = "service", not(feature = "guest")))]
+mod nm_choice;
+#[cfg(all(feature = "service", not(feature = "guest")))]
+mod sim_lock;
 #[cfg(not(feature = "guest"))]
 mod nodes;
 #[cfg(feature = "guest")]
@@ -36,17 +46,44 @@ mod nodes;
 #[allow(dead_code)]
 #[path = "../../src/bin/shared/ownership.rs"]
 mod ownership;
+#[cfg(all(feature = "service", not(feature = "guest")))]
+mod pace;
+#[cfg(all(feature = "service", not(feature = "guest")))]
+mod power_hold;
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[path = "../../../ims-worker/src/power_socket.rs"]
+mod power_socket;
 #[cfg(not(feature = "guest"))]
 mod profiles;
 mod service;
 mod sha;
+#[cfg(not(feature = "guest"))]
+#[cfg_attr(not(feature = "service"), allow(dead_code))]
+mod sim_files;
+#[cfg(not(feature = "guest"))]
+#[cfg_attr(not(feature = "service"), allow(dead_code))]
+mod sim_mailbox;
 mod source;
+#[cfg(all(feature = "service", not(feature = "guest")))]
+mod stall;
 #[cfg(test)]
 mod startup_tests;
 mod transport;
 #[cfg(test)]
 #[path = "../../../voice-service/tests/support/mod.rs"]
 mod voice_fixture;
+/// Private directories for the sound of a synthetic call.
+#[cfg(all(test, feature = "service", not(feature = "guest")))]
+#[path = "."]
+mod audio_fixture {
+    use a22x_audio_io::Config;
+    #[path = "../../../audio-io/tests/support/dir.rs"]
+    pub(crate) mod dir;
+}
+#[cfg(feature = "swu")]
+mod wifi_awake;
+#[cfg(any(test, feature = "swu"))]
+mod wifi_sound;
 mod wire;
 
 #[cfg(not(feature = "service"))]
@@ -131,7 +168,8 @@ fn run(args: &[String]) -> Result<()> {
 fn private(args: &[String]) -> Result<()> {
     let adapters = matches!(args.last(),Some(flag) if flag=="--adapter-fixture");
     let n084 = matches!(args.last(),Some(flag) if flag=="--n084-fixture");
-    let voice_fixture = matches!(args.last(),Some(flag) if flag=="--voice-fixture");
+    let groups = matches!(args.last(),Some(flag) if flag=="--voice-groups-fixture");
+    let voice_fixture = groups || matches!(args.last(),Some(flag) if flag=="--voice-fixture");
     let stage = n084 || voice_fixture || matches!(args.last(),Some(flag) if flag=="--stage-io");
     let argv = if stage || adapters {
         &args[..args.len() - 1]
@@ -192,7 +230,7 @@ fn private(args: &[String]) -> Result<()> {
     };
     let mut manager = Manager::new(&connection, uid, config, None, source.epoch().ok_or("run")?)?;
     if voice_fixture {
-        manager.enable_voice_fixture()?;
+        manager.enable_voice_fixture(groups)?;
     }
     manager.update(input, false)?;
     // Acquire the well-known name only after the initial validated image.
@@ -257,7 +295,25 @@ fn supervised(
     stage("serve");
     #[cfg(not(feature = "service"))]
     println!("READY");
-    serve(connection, &mut manager, &mut source, Some(&policy))
+    let served = serve(connection, &mut manager, &mut source, Some(&policy));
+    manager.lines_end();
+    // Without its modem this service has nothing to begin anew. It gives its
+    // lines away and only tells what has happened.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    if let Err(why) = &served {
+        if service::stopped::seen(root) {
+            eprintln!(
+                "a22x-modemd: diag err={why} stage=modem; the modem has stopped, \
+                 no mobile network until the phone starts again"
+            );
+            let before = manager.known_objects();
+            drop(manager);
+            let stop =
+                a22x_ims_runtime::Termination::install().map_err(|_| "termination handler")?;
+            return service::stopped::remain(connection, before, || stop.requested());
+        }
+    }
+    served
 }
 
 fn serve(
@@ -274,15 +330,58 @@ fn serve(
         |manager: &Manager<'_>| Deadline::after(|| manager.wait().max(Duration::from_millis(1)));
     let mut next = Deadline::after(|| period)?;
     let mut progress = progress_at(manager)?;
+    // At most four consecutive interior steps between full local scans.
+    // No credit survives an intervening message, timer or IMS wake.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    let mut walk_left = mm_wait::Walk::default();
     #[cfg(all(feature = "service", not(feature = "guest")))]
     let mut calm = calm::Calm::default();
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    let mut pace = pace::Pace::default();
+    #[cfg(feature = "swu")]
+    let mut woke: Option<u64> = None;
     loop {
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        let mut walk = std::mem::take(&mut walk_left);
         #[cfg(not(feature = "guest"))]
         let ims = manager.ims_fds();
         #[cfg(feature = "guest")]
         let ims = [];
-        let deadline = next.min(progress);
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        let scan = next.with_inspection(manager.inspection_deadline_ns());
+        #[cfg(not(all(feature = "service", not(feature = "guest"))))]
+        let scan = next;
+        let deadline = scan.min(progress);
+        #[cfg(feature = "swu")]
+        if let Some(woke) = woke.take() {
+            let now = a22x_n084_io::clock().map_or(woke, |c| c.boot_ns);
+            manager.turned(now.saturating_sub(woke));
+        }
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        let (request, ims_ready) =
+            mm_wait::wait_or_stop(connection.channel(), deadline, &ims, || stop.requested())?;
+        #[cfg(not(all(feature = "service", not(feature = "guest"))))]
         let (request, ims_ready) = mm_wait::wait(connection.channel(), deadline, &ims)?;
+        #[cfg(feature = "swu")]
+        {
+            woke = a22x_n084_io::clock().ok().map(|c| c.boot_ns);
+        }
+        if let Some(m) = &request {
+            manager.observe_names(m);
+        }
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        {
+            pace.woke(request.is_some(), ims_ready);
+            if let Some(m) = &request {
+                pace.message(m);
+            }
+            if let Some(line) = a22x_n084_io::clock()
+                .ok()
+                .and_then(|c| pace.report(c.boot_ns))
+            {
+                eprintln!("a22x-modemd: {line}");
+            }
+        }
         // A message already in libdbus' queue is not proof that the bus
         // is still connected. Process a pending disconnect before any work.
         connection
@@ -293,16 +392,35 @@ fn serve(
             return Err("bus disconnected".into());
         }
         #[cfg(all(feature = "service", not(feature = "guest")))]
-        if stop.requested() {
+        if stop.requested() && !manager.calls_end_first() {
             return manager.shutdown(source, request);
+        }
+        // Fifty packets of a call each second and each way are no reason to
+        // look at the whole phone. The rest of its work keeps its deadline.
+        #[cfg(feature = "swu")]
+        if ims_ready
+            && request.is_none()
+            && !deadline.due()?
+            && manager.carry()
+            && !mm_wait::readable(&ims)?
+        {
+            continue;
         }
         // The phone spends nearly all its time here. One small file says
         // whether anything has happened since the last complete turn.
         #[cfg(all(feature = "service", not(feature = "guest")))]
         {
             let quiet = request.is_none() && !ims_ready;
-            if calm.skip(quiet, || manager.rest(), || source.mark().ok())? {
-                next = Deadline::after(|| period)?;
+            if let Some(pause) = calm.step(
+                quiet,
+                || manager.rest(),
+                source,
+                |source| manager.idle_ims_sample(source),
+            )? {
+                next = match pause {
+                    calm::Pause::Relative(sleep) => Deadline::after(|| sleep)?,
+                    calm::Pause::Until(at) => Deadline::at(at, Duration::ZERO)?,
+                };
                 progress = next;
                 continue;
             }
@@ -314,11 +432,46 @@ fn serve(
             if let Some(message) = &request {
                 policy.watch(connection, message, || manager.generations())?
             }
-            if sensitive || next.due()? {
+            if sensitive || scan.due()? {
                 policy.current(connection)?
             }
         }
-        if next.due()? || sensitive {
+        // The preceding full turn dispatched a read on this same bus. An
+        // interior reply can only advance to another read or fail. First
+        // and last owner checks, signals, writes and errors always take
+        // the normal route. Never extend either absolute deadline.
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        let request = if data_reply
+            && !mutating
+            && !ims_ready
+            && !deadline.due()?
+            && walk.take(|| source.mark().ok())
+        {
+            manager.check_read_owner()?;
+            let point = request.as_ref().and_then(|m| manager.walk_reply(m));
+            match (request, point) {
+                (Some(message), Some(point)) if !deadline.due()? && !stop.requested() => {
+                    let reply = message.get_reply_serial();
+                    manager.accept(message)?;
+                    if point.continued(reply, manager.read_point()) {
+                        manager.check_read_owner()?;
+                        progress = progress.min(progress_at(manager)?);
+                        if !next.min(progress).due()? {
+                            walk_left = walk;
+                            continue;
+                        }
+                    }
+                    // A malformed frame, expiry or loss of the cursor has
+                    // already consumed this message. Refresh before polling.
+                    None
+                }
+                (other, _) => other,
+            }
+        } else {
+            request
+        };
+        let refreshed = scan.due()? || sensitive;
+        if refreshed {
             manager.update(
                 source.publication().map_err(|_| "source epoch ended")?,
                 true,
@@ -335,23 +488,73 @@ fn serve(
         // dispatch below. Preserve both the admission and polling schedule.
         #[cfg(all(feature = "service", not(feature = "guest")))]
         let request = match request {
-            Some(message) if due && manager.before_poll(&message) => {
+            Some(message)
+                if (due
+                    || message.msg_type() == dbus::MessageType::Signal
+                        && message.member().as_deref() == Some("Updated"))
+                    && manager.before_poll(&message) =>
+            {
                 manager.accept(message)?;
+                if !due {
+                    // A second authenticated Updated can make a full
+                    // choice survey due now. Re-enter the normal loop
+                    // so queued revocations still precede the next poll.
+                    Deadline::include_pair(
+                        &mut next,
+                        &mut progress,
+                        manager.paired_choice_deadline_ns(),
+                    );
+                }
                 None
             }
             other => other,
         };
         if due {
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            pace.turn(manager.rest_reason());
             manager.poll(source)?;
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            if refreshed {
+                calm.scanned(manager.take_registration());
+            }
             progress = progress_at(manager)?;
         }
         if let Some(message) = request {
+            // Only a read that actually issued its own next question
+            // can have no result for a second turn after this message.
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            let read = if data_reply
+                && !mutating
+                && !ims_ready
+                && message.msg_type() == dbus::MessageType::MethodReturn
+            {
+                manager.read_point().zip(message.get_reply_serial())
+            } else {
+                None
+            };
             manager.accept(message)?;
             if mutating || data_reply {
-                manager.poll(source)?;
-                progress = progress_at(manager)?;
+                #[cfg(all(feature = "service", not(feature = "guest")))]
+                let continued = read.is_some_and(|(cursor, reply)| {
+                    cursor.continued(Some(reply), manager.read_point())
+                });
+                #[cfg(not(all(feature = "service", not(feature = "guest"))))]
+                let continued = false;
+                #[cfg(all(feature = "service", not(feature = "guest")))]
+                if continued {
+                    manager.check_read_owner()?;
+                    progress = progress.min(progress_at(manager)?);
+                    walk_left = mm_wait::Walk::after_scan(source.mark().ok());
+                }
+                if !continued || next.due()? || progress.due()? {
+                    manager.poll(source)?;
+                    progress = progress_at(manager)?;
+                }
             }
         }
+        // Before the next wait: the phone may sleep in it.
+        #[cfg(all(feature = "service", not(feature = "guest")))]
+        manager.hold_turn();
         connection.channel().flush();
     }
 }

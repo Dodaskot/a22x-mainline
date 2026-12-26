@@ -11,8 +11,8 @@ mod tests;
 
 use a22x_platform_native::{Identity, Result, Root, need};
 use files::{FileSource, checked, directories};
+pub use index::{COLD, OWNER, POWER, Set, paths};
 use index::{Kind, entries};
-pub use index::paths;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -34,15 +34,21 @@ impl Record {
     }
 }
 
-/// Five read-only descriptors plus witnesses for all supporting files.
+/// Five (or three, two, one) read-only descriptors plus witnesses for all supporting files.
 pub struct Verified {
     owner: (u32, u32),
+    set: Set,
     files: Vec<Record>,
     directories: [Identity; 2],
 }
 
 impl Verified {
-    /// Accept only the five bare basenames. Verification uses positioned
+    /// The modules of this BOOT: five, or three with the owner inside runtime.ko.
+    pub fn set(&self) -> Set {
+        self.set
+    }
+
+    /// Accept only the bare basenames of the set. Verification uses positioned
     /// reads so each descriptor starts at offset zero. Consumers sharing a
     /// descriptor should also use positioned reads.
     pub fn get(&self, name: &str) -> Result<&File> {
@@ -69,7 +75,7 @@ impl Verified {
             r.check(&source.open(&r.path)?, self.owner)?;
         }
         need(
-            self.directories == directories(source)?,
+            self.directories == directories(source, self.set)?,
             "kernel-directory-replaced",
         )
     }
@@ -90,8 +96,10 @@ fn executable(file: &File) -> Result<()> {
     )
 }
 
-/// Verify the fixed group and retain its eight member descriptors. No
-/// mutable path, mode or cap is selected by data from the group index.
+/// Verify the fixed group and retain its member descriptors. No mutable
+/// path, mode or cap is selected by data from the group index; the only
+/// choice is between the two fixed sets, by the presence of the owner's
+/// first module (n103, W06 step 1).
 pub fn verify(root: &Root) -> Result<Verified> {
     verify_from(root)
 }
@@ -100,9 +108,10 @@ fn verify_from(source: &impl FileSource) -> Result<Verified> {
     let owner = source.owner();
     let mut seen = BTreeSet::new();
     let mut launcher = None;
+    let set = files::set(source);
     let mut files = Vec::new();
-    let dirs = directories(source)?;
-    for e in entries() {
+    let dirs = directories(source, set)?;
+    for e in entries(set) {
         let f = source.open(&e.path)?;
         let mode = e.mode();
         let m = checked(&f, owner, mode, false)?;
@@ -135,6 +144,7 @@ fn verify_from(source: &impl FileSource) -> Result<Verified> {
     }
     let mut verified = Verified {
         owner,
+        set,
         files,
         directories: dirs,
     };

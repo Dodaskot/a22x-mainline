@@ -1,5 +1,8 @@
 use a22x_radio_core::{
-    access::{primary, secondary_nr, secondary_technologies, secondary_with_nr, Changes, LTE, NR},
+    access::{
+        primary, primary_with_ps, secondary_nr, secondary_technologies, secondary_with_nr, Changes,
+        LTE, NR,
+    },
     modes::Modes,
     Binding, Error, Slot,
 };
@@ -15,6 +18,53 @@ const B: Binding = Binding {
 };
 const V2:&str = "version=2 run_ns=100 channel=195 boundary=2 card_event=2 cs_event=3 ps_event=4 epoch=2 events=4 status=READY cs=2 ps=2 cs_act=3 ps_act=33\n";
 const BASE: u32 = LTE | 16;
+
+#[test]
+fn nr_packet_registration_is_independent_of_scg_and_circuit_access() {
+    for code in ["2", "6"] {
+        let current = V2
+            .replace("ps_act=33", "ps_act=36")
+            .replace("cs_act=3", "cs_act=33")
+            .replace("ps=2", &format!("ps={code}"));
+        let raw = current.as_bytes();
+        let key = Snapshot::parse(raw).unwrap().key();
+        let old_scg = record(V2, "100", "1");
+        for scg in [None, Some(old_scg.as_slice())] {
+            let access = secondary_with_nr(B, key, true, raw, scg, raw, 100).unwrap();
+            assert_eq!(access.technologies(), NR);
+            assert_eq!(access.scg(), None);
+            assert_eq!(secondary_technologies(NR, raw, scg, raw, 100), NR);
+            assert_eq!(secondary_technologies(0, raw, scg, raw, 100), 0);
+            assert_eq!(
+                secondary_with_nr(B, key, false, raw, scg, raw, 100)
+                    .unwrap()
+                    .technologies(),
+                0
+            );
+            assert_eq!(secondary_technologies(NR, V2.as_bytes(), scg, raw, 100), 0);
+            assert_eq!(
+                secondary_with_nr(B, key, true, V2.as_bytes(), scg, raw, 100)
+                    .unwrap()
+                    .technologies(),
+                0
+            );
+        }
+    }
+}
+
+#[test]
+fn a_circuit_event_or_unregistered_packet_cannot_claim_standalone_nr() {
+    for current in [
+        V2.replace("cs_act=3", "cs_act=36"),
+        V2.replace("ps=2", "ps=1").replace("ps_act=33", "ps_act=36"),
+    ] {
+        let raw = current.as_bytes();
+        let key = Snapshot::parse(raw).unwrap().key();
+        let access = secondary_with_nr(B, key, true, raw, None, raw, 100).unwrap();
+        assert_eq!(access.technologies() & NR, 0);
+        assert_eq!(secondary_technologies(NR, raw, None, raw, 100), 0);
+    }
+}
 
 fn record(v2: &str, observed: &str, scg: &str) -> Vec<u8> {
     let source = v2
@@ -65,7 +115,7 @@ fn identical_lte_samples_can_change_scg_independently_on_both_slots() {
                 off.as_slice()
             }
         });
-        let a = primary(A, true, 33, first).unwrap();
+        let a = primary_with_ps(A, true, true, 33, first).unwrap();
         let b = secondary_with_nr(B, card, true, v2, line, v2, 200).unwrap();
         assert_eq!(b.scg(), second);
         let expected1 = LTE | if first == 1 { NR } else { 0 };

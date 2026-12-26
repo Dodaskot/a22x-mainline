@@ -19,6 +19,10 @@ Port owns the shared plan serial allocator and the transport. Port::submit consu
 
 A channel switch requires a confirmed strict stop before strict prepare, strict media start and a call-list update. Each receipt must match the binding, dialog, serial, step and expected command. Only the call-list plan accepts a queued acknowledgement. A known partial-start refusal permits one cleanup. An unknown packet submission prevents another signaling submission, while independent teardown of the owned media remains possible.
 
+## Queued owner
+
+`Queued` serves an owner whose plans and packets finish later. It hands out one plan at a time, keeps commands while a plan is out and asks the owner to keep packets while `blocked`. The next call starts only after the confirmed stop of the previous one, and `multi done` leaves only after the last receipt. `Input::Dial` runs a second outgoing call with the ordinary outgoing driver. A cancelled one stays `detached` for the late answer of the network and does not occupy the line.
+
 ## Offline verification
 
 Build from packaging/a22x with the sibling crates, including ims-worker/adapters. Run cargo test --offline --locked -j1 -- --nocapture --test-threads=1 in this directory. The differential tests use both synthetic Python oracles from ims-multi and compare callback and returned-output order separately. The integration tests exercise real Rust incoming and outgoing handoffs plus synthetic CP verdicts. The package excludes the tests. No physical behavior or deployed service is inferred.

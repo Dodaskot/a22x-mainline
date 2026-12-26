@@ -70,6 +70,7 @@ struct Bus {
     nm: Connection,
     client: Client,
     mock: Mock,
+    intermediate: usize,
     _daemon: Daemon,
 }
 
@@ -115,6 +116,7 @@ impl Bus {
             nm,
             client: Client::new(),
             mock: Mock::new(slot),
+            intermediate: 0,
             _daemon: daemon,
         }
     }
@@ -139,6 +141,13 @@ impl Bus {
                 assert_eq!(m.sender().as_deref(), Some(&*self.conn.unique_name()));
                 assert!(!m.get_auto_start());
                 if let Some(reply) = self.mock.reply(&m) {
+                    // A profile edit of the user while the action is on its way.
+                    if self.mock.edit_during_write
+                        && m.member().as_deref() == Some("ActivateConnection")
+                    {
+                        let updated = Message::new_signal(PATH, SETTINGS, "Updated").unwrap();
+                        self.nm.send(updated).unwrap();
+                    }
                     self.nm.send(reply).unwrap();
                     self.nm.channel().flush();
                 } else {
@@ -154,8 +163,27 @@ impl Bus {
                 .blocking_pop_message(Duration::from_millis(1))
                 .unwrap()
             {
+                let part = self.client.walk_reply(&self.conn, 1, &m);
+                if part.is_some() {
+                    self.intermediate += 1;
+                    assert_eq!(m.msg_type(), MessageType::MethodReturn);
+                    assert_eq!(m.sender().as_deref(), Some(&*self.nm.unique_name()));
+                    let due = self.client.deadline_ns().unwrap();
+                    assert!(self.client.walk_reply(&self.conn, due, &m).is_none());
+                    assert!(self.client.walk_reply(&self.mm, 1, &m).is_none());
+                }
                 if let Some(notice) = self.client.dispatch(&self.conn, 1, &m) {
+                    if let Some(expected) = part {
+                        assert!(
+                            matches!(&notice, Notice::Complete(Completion::Failed { op, .. })
+                            if *op == expected)
+                        );
+                    }
                     return notice;
+                }
+                if part.is_some() {
+                    assert!(self.client.walk_reply(&self.conn, 1, &m).is_none());
+                    assert_ne!(self.client.reply_serial(), m.get_reply_serial());
                 }
             }
         }
@@ -201,6 +229,7 @@ enum Response {
 }
 
 struct Mock {
+    edit_during_write: bool,
     slot: Slot,
     profile: Slot,
     profile_device: Option<&'static str>,
@@ -242,6 +271,7 @@ impl Mock {
             online: true,
             response: Response::Ok,
             writes: 0,
+            edit_during_write: false,
             get_settings: 0,
             reason: 0,
         }
@@ -364,6 +394,7 @@ impl Mock {
                 }
                 gsm.insert("unrelated-field".into(), arg(vec![1u8, 2, 3]));
                 let mut ip = PropMap::new();
+                ip.insert("method".into(), arg("auto".to_string()));
                 ip.insert("route-metric".into(), arg(1040i64));
                 Some(reply.append1(HashMap::from([
                     ("connection", con),
@@ -406,6 +437,24 @@ impl Mock {
             _ => panic!("unexpected method"),
         }
     }
+}
+
+#[test]
+fn only_directed_interior_reads_may_share_the_last_local_sample() {
+    let mut b = Bus::new(Slot::Two);
+    b.snapshot(op(Slot::Two, 1), Query::Owner);
+    b.snapshot(op(Slot::Two, 2), Query::Wwan);
+    assert_eq!(b.intermediate, 0);
+    b.snapshot(op(Slot::Two, 3), Query::Choice);
+    assert!(b.intermediate >= 4);
+    b.mock.state = 30;
+    let s = b.snapshot(op(Slot::Two, 4), reconnect());
+    let n = b.intermediate;
+    assert!(n > 4);
+    let intent = s.target(modem(Slot::Two), false).unwrap();
+    assert_eq!(b.apply(intent), Outcome::Confirmed);
+    assert_eq!(b.intermediate, n);
+    assert_eq!(b.mock.writes, 1);
 }
 
 #[test]
@@ -775,6 +824,38 @@ fn changed_or_duplicate_choice_cannot_publish_partial_settings() {
         })
     ));
     assert_eq!(b.mock.get_settings, 1);
+}
+
+#[test]
+fn a_profile_edit_does_not_cancel_an_activation_already_sent() {
+    let mut b = Bus::new(Slot::Two);
+    b.mock.state = 30;
+    b.mock.profile = Slot::Two;
+    let id = op(Slot::Two, 2);
+    let intent = b
+        .snapshot(id, reconnect())
+        .target(modem(Slot::Two), false)
+        .unwrap();
+    b.mock.edit_during_write = true;
+    b.client
+        .apply(&b.conn, &b.mm.unique_name(), id, 1, 5 * S, intent)
+        .unwrap();
+    // The edit is seen, but the activation on its way stays in flight.
+    assert!(matches!(
+        b.drive(),
+        Notice::SettingsChanged { cancelled: None }
+    ));
+    assert!(b.client.uncertain().is_none());
+    // Its own reply completes it.
+    assert!(matches!(
+        b.drive(),
+        Notice::Complete(Completion::Applied {
+            outcome: Outcome::Confirmed,
+            ..
+        })
+    ));
+    assert_eq!(b.mock.writes, 1);
+    assert!(b.client.uncertain().is_none());
 }
 
 #[test]

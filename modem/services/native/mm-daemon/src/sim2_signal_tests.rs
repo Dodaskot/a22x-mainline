@@ -326,4 +326,24 @@ fn real_pair_expires_a_valid_record_and_clears_quality_when_ps_moves_during_nsa(
     // The record is void and 5G is gone, but the line is still registered:
     // the measurement of 15_200 ms stands until the next one.
     assert_eq!((changed.quality, changed.access), ((50, true), LTE));
+
+    // The same LTE measurement must not describe a standalone NR cell.
+    // The optional SCG record still belongs to the old LTE anchor.
+    let sa = moved
+        .replace("ps_event=6", "ps_event=7")
+        .replace("events=6", "events=7")
+        .replace("ps_act=33", "ps_act=36");
+    let stale = || Some(Metric::Direct(direct(tick(15_203).boot_ns, 75)));
+    let crossed = at(&mut s, &moved, &sa, stale(), 15_204);
+    assert_eq!((crossed.access, crossed.quality), (0, (0, false)));
+    let standalone = at(&mut s, &sa, &sa, stale(), 15_205);
+    assert_eq!((standalone.access, standalone.quality), (NR, (0, false)));
+    assert_eq!(standalone.packet_code, Some(2));
+    assert_eq!(standalone.status, LineState::Home);
+    let next = sa
+        .replace("ps_event=7", "ps_event=8")
+        .replace("events=7", "events=8")
+        .replace("ps_act=36", "ps_act=33");
+    let restored = at(&mut s, &next, &next, stale(), 15_206);
+    assert_eq!((restored.access, restored.quality), (LTE, (0, false)));
 }

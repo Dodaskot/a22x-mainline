@@ -10,6 +10,18 @@ The library implements the two-dialog control path shared by both SIMs. It has n
 * Use CLOCK_BOOTTIME nanoseconds for every entry point. Wake by `deadline_ns`, and call `tick` immediately on registration changes. Implement `Control::now_ns` after blocking work. Check `active` after each transition. The final transition clears the call list and emits `multi done` once.
 * `drop-all` releases speech immediately and waits for crossed transactions. Use `stop` for immediate local shutdown and `session_lost` for loss of the signaling path. Retire stale bindings before admitting a new owner.
 
+## Queue rules
+
+* A local end, and a second call that never connected, return to the held call once. After the other side or the network ends a conversation the held call stays held and reports `held kept`, because the user has a resume control. `return_after_remote(true)` restores the automatic return for an owner without one.
+* If the current peer leaves while it is being put on hold, the call the user already accepted, chose or dialed takes the channel.
+* A re-INVITE or UPDATE with sendonly, recvonly or inactive is answered with the mirrored direction. An active call reports `active held-by-peer` and `active resumed-by-peer`. A two-way stream that moved to another address gets a new channel.
+* `dial` reserves a position, reports `dialing` and holds the current call. The owner sends the INVITE when `take_dial` returns true and reports through `dial_event`. A refusal without a position is `multi refused CAUSE`.
+* `protected_server` makes this state's requests name the reachable port and use TCP when a datagram would be too long. `legacy_rules` keeps the exact Python behavior for the parity replay.
+
+## Queued media
+
+An owner that cannot finish a plan inside the callback returns `Acquired::Pending` from `acquire_media`. The state then admits only `stop` and `session_lost` until `media_result`. A refused release goes to `media_lost`, which ends the calls and never starts audio again.
+
 ## Adapter requirements
 
 Provide fresh random bits. Use the incoming answer generator with a fresh origin, SDP version 1 and ready=true. The adapter supplies the registration rejection predicate and the already queued CANCEL for an INVITE. No recursive reads are needed.

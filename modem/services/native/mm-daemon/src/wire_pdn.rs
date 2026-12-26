@@ -114,7 +114,7 @@ impl Wire {
     fn confirm_packet(&self, owner: a22x_n084_io::Binding, sample: Sample) -> Result<()> {
         if owner.slot != Slot::Two
             || self.run != sample.generation.run_ns
-            || self.sms.is_some()
+            || self.sms_open.is_some()
             || self.io.uncertain().is_some()
         {
             return Err(Error::Stale);
@@ -152,15 +152,24 @@ impl Wire {
             channel: FileName::Calls1,
             deadline_ns: expires,
         };
+        // The command has a tenth of a second to reach the port. That time
+        // begins here and not with the turn: the turn has just put two claims
+        // on the disk, and right after a change of the card that alone takes
+        // longer (24.12., SIM2 without VoLTE until the service was restarted).
+        let issued = clock()?.boot_ns.max(now);
         let mut writer = Writer {
             wire: self,
             sample,
-            issued_ns: now,
+            issued_ns: issued,
             allowed: Some(key),
         };
-        match machine.submit_pdn(key, now, sample, &mut writer)? {
-            Delivery::Written => Ok(key),
-            _ => Err(Error::Aborted),
+        // Every refusal comes before the write. `Aborted` alone says that
+        // something may have left.
+        match machine.submit_pdn(key, issued, sample, &mut writer) {
+            Ok(Delivery::Written) => Ok(key),
+            Ok(_) => Err(Error::Aborted),
+            Err(Error::Aborted) => Err(Error::Rejected),
+            Err(error) => Err(error),
         }
     }
 

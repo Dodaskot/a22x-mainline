@@ -60,11 +60,15 @@ pub enum Decision {
     Start,
 }
 
+const SOON_NS: u64 = 2 * SECOND;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Cooldown {
     pub(crate) started: Option<u64>,
     next: u64,
     until: u64,
+    /// When the pause was cut short the last time.
+    soon: Option<u64>,
 }
 impl Default for Cooldown {
     fn default() -> Self {
@@ -72,6 +76,7 @@ impl Default for Cooldown {
             started: None,
             next: 30,
             until: 0,
+            soon: None,
         }
     }
 }
@@ -90,9 +95,22 @@ impl Cooldown {
         self.until = now.saturating_add(self.next * SECOND);
         self.next = (2 * self.next).min(600);
     }
+    /// The lost client has left a sound in the modem, and only the next one
+    /// can end it. It comes at once, but a modem which stays silent does not
+    /// get a client every few seconds for it.
+    pub(crate) fn soon(&mut self, now: u64) {
+        let again = |last: u64| now.saturating_sub(last) >= 600 * SECOND;
+        if self.until > now && self.soon.is_none_or(again) {
+            self.until = now.saturating_add(SOON_NS);
+            self.soon = Some(now);
+        }
+    }
     pub(crate) fn exited(&mut self, now: u64, planned: bool) {
         if planned {
-            *self = Self::default();
+            *self = Self {
+                soon: self.soon,
+                ..Self::default()
+            };
             return;
         }
         if self
@@ -121,5 +139,73 @@ impl Cooldown {
             return Decision::Wait(Wait::Interface);
         }
         Decision::Start
+    }
+}
+
+#[test]
+fn unplanned_exit_does_not_replace_a_fresh_admission() {
+    let demand = Demand {
+        selected: true,
+        switch_on: true,
+        sim_ready: true,
+        sim2_ready: true,
+        ..Demand::default()
+    };
+    for slot in Slot::ALL {
+        let mut cooldown = Cooldown::default();
+        let mut now = 0;
+        for delay in [30, 60, 120, 240, 480, 600, 600] {
+            cooldown.started(now);
+            now += SECOND;
+            cooldown.exited(now, false);
+            let until_ns = now + delay * SECOND;
+            assert_eq!(
+                cooldown.candidate(slot, until_ns - 1, demand),
+                Decision::Wait(Wait::Cooldown { until_ns })
+            );
+            now = until_ns;
+            assert_eq!(
+                cooldown.candidate(
+                    slot,
+                    now,
+                    Demand {
+                        switch_on: false,
+                        ..demand
+                    }
+                ),
+                Decision::Disabled
+            );
+            assert_eq!(
+                cooldown.candidate(
+                    slot,
+                    now,
+                    Demand {
+                        standalone_call: true,
+                        ..demand
+                    }
+                ),
+                Decision::Wait(Wait::Standalone)
+            );
+            if slot == Slot::Two {
+                assert_eq!(
+                    cooldown.candidate(
+                        slot,
+                        now,
+                        Demand {
+                            sim2_ready: false,
+                            ..demand
+                        }
+                    ),
+                    Decision::Wait(Wait::Interface)
+                );
+            }
+            assert_eq!(cooldown.candidate(slot, now, demand), Decision::Start);
+        }
+        cooldown.started(now);
+        now += 601 * SECOND;
+        cooldown.exited(now, false);
+        assert_eq!(cooldown.until_ns(), Some(now + 30 * SECOND));
+        cooldown.exited(now, true);
+        assert_eq!(cooldown, Cooldown::default());
     }
 }

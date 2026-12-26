@@ -7,8 +7,12 @@
 //! No file, device, timer or network access occurs inside the library.
 #![forbid(unsafe_code)]
 
+// The one address type of the service, see there.
+#[allow(dead_code)]
+#[path = "../../ims-core/src/address.rs"]
+pub mod address;
 mod sdp;
-pub use sdp::{audio_codec, sdp_endpoint, sdp_remote, AudioCodec};
+pub use sdp::{audio_codec, audio_codec_near, sdp_endpoint, sdp_remote, AudioCodec};
 
 pub const RTP: u16 = 1234;
 
@@ -20,6 +24,7 @@ pub enum Error {
     UnsupportedMode,
     InvalidProfile,
     InvalidPort,
+    InvalidAddress,
     InvalidTimestamp,
     InvalidNumber,
     Stale,
@@ -30,8 +35,12 @@ pub enum Error {
 pub use a22x_telephony::subscription::{Binding, Slot};
 mod profile;
 pub use profile::{
-    channel_profile, negotiated, ChannelProfile, MediaParameters, Profile, Selection, Templates,
+    channel_profile, negotiated, selection, ChannelProfile, MediaParameters, Profile, Selection,
+    Templates,
 };
+
+mod sound;
+pub use sound::Sound;
 
 mod plan;
 pub use plan::{
@@ -40,7 +49,10 @@ pub use plan::{
 };
 
 mod state;
-pub use state::{Event, Intent, MediaState, Receipt, Report, State, Token, Update, Verdict};
+pub use state::{
+    ChannelState, Event, Intent, MediaState, OutgoingStart, Receipt, Report, State, Token, Update,
+    Verdict, MAX_STEPS,
+};
 
 impl std::fmt::Display for Error {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -51,6 +63,7 @@ impl std::fmt::Display for Error {
             Self::UnsupportedMode => "unsupported AMR mode",
             Self::InvalidProfile => "invalid media profile",
             Self::InvalidPort => "invalid audio port",
+            Self::InvalidAddress => "audio address of another IP version",
             Self::InvalidTimestamp => "invalid registration timestamp",
             Self::InvalidNumber => "invalid call-list number",
             Self::Stale => "stale binding, token or clock",

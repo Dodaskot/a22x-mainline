@@ -8,7 +8,7 @@
 
 use a22x_ims_ports::{
     dispatch::{
-        adapters::{incoming, incoming_sdp},
+        adapters::{incoming, incoming_sdp, sip},
         mt,
     },
     Context, Entropy, Error, Incoming,
@@ -41,10 +41,7 @@ impl Incoming for State {
         }
         let reg = context.registration;
         let me: Ipv6Addr = reg.me.parse().map_err(|_| Error::InvalidArgs)?;
-        if me.is_unspecified()
-            || me.is_multicast()
-            || me.is_loopback()
-            || me.to_ipv4_mapped().is_some()
+        if !sip::address::usable(me)
             || reg.port == 0
             || context.policy.ringing == 0
             || context.sdp_ver == 0

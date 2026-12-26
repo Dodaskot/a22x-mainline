@@ -1,4 +1,4 @@
-#include "plc.h"
+/* SPDX-License-Identifier: GPL-2.0-or-later */ #include "plc.h"
 #include <string.h>
 
 void plc_init(struct plc *p) { memset(p,0,sizeof *p); }

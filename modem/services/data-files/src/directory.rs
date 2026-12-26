@@ -221,11 +221,14 @@ impl Directory {
         let fd = self.root.as_raw_fd();
         // SAFETY: both names are fixed C strings and fd is kept open.
         let ret = unsafe {
-            libc::syscall(libc::SYS_renameat2, fd,
+            libc::syscall(
+                libc::SYS_renameat2,
+                fd,
                 Node::NewChoice.name().as_ptr(),
                 fd,
                 Node::Choice.name().as_ptr(),
-                flags) as libc::c_int
+                flags,
+            ) as libc::c_int
         };
         if ret != 0 {
             return Err(Error::Io);

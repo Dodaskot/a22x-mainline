@@ -38,9 +38,9 @@ pub(super) struct Reader<S: Store> {
 }
 
 impl<S: Store> Reader<S> {
-    pub fn new(owner: Binding, clock: Clock, store: S) -> io::Result<Self> {
+    pub fn new(owner: Binding, clock: Clock, store: S, floor: u64) -> io::Result<Self> {
         Ok(Self {
-            service: Service::new(owner, clock, store)?,
+            service: Service::after_ticket(owner, clock, store, floor)?,
             commands: Commands::new(),
             frames: Lines::default(),
             buffer: [0; MAX_LINE],

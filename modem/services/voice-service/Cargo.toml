@@ -25,3 +25,8 @@ lto = true
 codegen-units = 1
 strip = "symbols"
 overflow-checks = true
+
+# tests/owner.rs includes mm-daemon's ims_adapter.rs. Its two build
+# configurations are known to rustc but never enabled for this fixture.
+[lints.rust]
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(feature, values("service", "guest"))'] }

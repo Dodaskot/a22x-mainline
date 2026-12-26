@@ -4,7 +4,10 @@
 //! module owns the other end and the bounded queues between both sides.
 use crate::{
     agreement::{Client, Server},
+    carriage::Carriage,
+    digest::Version,
     esp::Esp,
+    outbound::Outbound,
     secret::Sensitive,
     sip,
     stream::Inbound,
@@ -29,20 +32,38 @@ const QUEUE: usize = 64;
 pub(crate) struct Association {
     pub(crate) client: Client,
     pub(crate) server: Server,
-    /// The complete Security-Server list, returned as Security-Verify.
+    /// The complete Security-Server list, returned as Security-Verify, or
+    /// UNSECURED.
     pub(crate) verify: String,
-    pub(crate) esp: Esp,
+    /// None: the operator does without associations, SIP is plain.
+    pub(crate) esp: Option<Esp>,
     pub(crate) realm: String,
     pub(crate) nonce: String,
-    pub(crate) res: Sensitive,
+    pub(crate) password: Sensitive,
+    pub(crate) version: Version,
     pub(crate) count: u32,
     pub(crate) inbound: Inbound,
+    pub(crate) outbound: Option<Outbound>,
+    /// The operator never opened a connection of this registration.
+    pub(crate) deaf: Deaf,
+}
+
+/// What a connection that never opened has already cost.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Deaf {
+    #[default]
+    No,
+    /// An operator with TCP alone: asked for a second connection.
+    Again,
+    /// Its long requests go as datagrams until the next registration.
+    Datagrams,
 }
 
 pub(crate) enum Way {
     /// Unprotected, for REGISTER only. One socket can own port 5060, so it
-    /// is opened with the first request and closed with the challenge.
-    Offer(Option<Box<dyn Socket>>),
+    /// is opened with the first request and closed with the challenge. An
+    /// operator with TCP alone has a connection instead.
+    Offer(Option<Box<dyn Socket>>, Option<Outbound>),
     Protected(Box<Association>),
 }
 
@@ -58,6 +79,7 @@ pub(crate) struct Link {
     /// Via of the last INVITE, with the access value it was sent with.
     pub(crate) invite: Option<(String, Option<String>)>,
     pub(crate) gone: bool,
+    pub(crate) carriage: Carriage,
 }
 
 impl Link {
@@ -75,6 +97,7 @@ impl Link {
             outgoing: VecDeque::new(),
             invite: None,
             gone: false,
+            carriage: Carriage::default(),
         })
     }
 
@@ -138,13 +161,13 @@ impl Link {
     }
 
     pub(crate) fn owns(&self, packet: &[u8]) -> bool {
-        matches!(&self.way, Way::Protected(a) if a.esp.owns(packet))
+        matches!(&self.way, Way::Protected(a) if a.esp.as_ref().is_some_and(|e| e.owns(packet)))
     }
 
     pub(crate) fn association(&mut self) -> Option<&mut Association> {
         match &mut self.way {
             Way::Protected(a) => Some(a),
-            Way::Offer(_) => None,
+            Way::Offer(..) => None,
         }
     }
 }

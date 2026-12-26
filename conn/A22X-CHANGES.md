@@ -34,3 +34,10 @@ Base: Samsung SM-A226B GPL release A226BXXSBDYA1 (kernel 4.14). Oldest first.
 - wifi: axi: keep the HIF IRQ as a PM wake source during the suspend_fw_own handshake (`suspend_hif_wake`, default on)
 - Bluetooth: btmtk_stp: leave the skb to hci_send_frame() on send errors (double free); fail the faked Read Sync Train Params on allocation failure (after v135, not in conn95)
 - conn-start: fail on any failed step; report a partial bring-up instead of exiting 0 (after v135)
+- v149 (26.12.2026), the modules of the BOOT image v149:
+  - function pointers called with the type they have (CFI): CSA timer, OID table, platform callbacks of wmt
+  - wlan: no second wait for a main_thread that is gone
+  - wlan: packet filter and power save in a sleep that keeps the Wi-Fi connection; order of radio and AXI in suspend and resume
+  - wlan: a hotspot with several key managements; only SAE authentications go to the supplicant
+  - wlan: no wext events for an interface that is not registered yet
+  - Bluetooth: btmtk_stp: answer the last voice packet of a headset call, so that the controller sleeps again

@@ -87,7 +87,7 @@ fn each_permission_is_bound_to_one_dialog_and_issued_once() {
         ));
         assert!(owner.step(Input::Tick).is_empty());
         assert!(owner.confirm().is_empty());
-        assert_eq!(owner.driver.deadline_ns(), Some(owner.now + SECOND + 1));
+        assert_eq!(owner.driver.deadline_ns(), Some(owner.now + SECOND / 2));
         assert!(matches!(
             owner
                 .driver
@@ -512,24 +512,73 @@ fn known_refusal_before_and_after_first_invite() {
             owner.confirm();
             owner.step(Input::Permit(true));
         }
-        let rejected = owner.complete(Outcome::Rejected);
-        assert!(rejected
-            .iter()
-            .all(|o| !matches!(o, Output::Inviting | Output::Packet { .. })));
-        assert!(matches!(
-            rejected.as_slice(),
-            [
-                Output::Failed {
-                    error: Error::Rejected,
-                    uncertain: false,
-                    ..
-                },
-                Output::Plan { .. }
-            ]
-        ));
+        if stage == 2 {
+            refused(&owner.complete(Outcome::Rejected));
+            // The call activity is taken back, then the modem is asked again.
+            assert!(matches!(owner.confirm().as_slice(), [Output::Plan { .. }]));
+        }
+        refused(&owner.complete(Outcome::Rejected));
+        // Take back the call activity and the call list, then say it.
         assert!(matches!(owner.confirm().as_slice(), [Output::Plan { .. }]));
-        assert_eq!(reports(&owner.confirm()), ["ended failed:RuntimeError"]);
+        let said = reports(&owner.confirm());
+        if stage < 3 {
+            // No INVITE existed. The registration is not at fault.
+            assert_eq!(said, ["fallback not-registered"]);
+        } else {
+            // It never left the phone, so that says nothing either.
+            assert_eq!(said, ["ended failed:not-sent"]);
+        }
         assert!(owner.driver.done());
+    }
+}
+
+fn refused(out: &[Output]) {
+    assert!(matches!(
+        out,
+        [
+            Output::Failed {
+                error: Error::Rejected,
+                uncertain: false,
+                ..
+            },
+            Output::Plan { .. }
+        ]
+    ));
+}
+
+#[test]
+fn a_second_answer_of_the_modem_lets_the_same_call_go_on() {
+    for binding in [ONE, TWO] {
+        let mut owner = Owner::new(binding, false);
+        owner.step(Input::Tick);
+        owner.confirm();
+        refused(&owner.complete(Outcome::Rejected));
+        // Also when taking the activity back is refused.
+        refused(&owner.complete(Outcome::Rejected));
+        assert!(matches!(owner.confirm().as_slice(), [Output::Inviting]));
+        let out = owner.step(Input::Permit(true));
+        assert!(packet(&out).starts_with("INVITE "));
+    }
+}
+
+#[test]
+fn a_hangup_during_a_refused_preparation_ends_the_call_here() {
+    for binding in [ONE, TWO] {
+        for again in [false, true] {
+            let mut owner = Owner::new(binding, false);
+            owner.step(Input::Tick);
+            owner.confirm();
+            if again {
+                owner.complete(Outcome::Rejected);
+                owner.confirm();
+            }
+            owner.step(hangup());
+            let mut said = reports(&owner.complete(Outcome::Rejected));
+            while !owner.driver.done() {
+                said.extend(reports(&owner.confirm()));
+            }
+            assert_eq!(said, ["ended local"]);
+        }
     }
 }
 
@@ -1054,23 +1103,22 @@ fn wrong_generation_profile_is_rejected_by_the_plan_owner_before_permit() {
         ]
     ));
     assert!(!driver.awaiting_permit());
-    for last in [false, true] {
+    // The second attempt is just as foreign to the plan owner.
+    for outcome in [
+        Outcome::Confirmed,
+        Outcome::Rejected,
+        Outcome::Confirmed,
+        Outcome::Confirmed,
+    ] {
+        assert!(!driver.done() && !driver.awaiting_permit());
         let serial = driver.pending().unwrap();
         let out = driver
-            .step(
-                ONE,
-                DIALOG,
-                READY,
-                Input::Complete {
-                    serial,
-                    outcome: Outcome::Confirmed,
-                },
-            )
+            .step(ONE, DIALOG, READY, Input::Complete { serial, outcome })
             .unwrap();
-        if last {
-            assert_eq!(reports(&out), ["ended failed:RuntimeError"]);
+        if driver.pending().is_none() {
+            assert_eq!(reports(&out), ["fallback not-registered"]);
         } else {
-            assert!(matches!(out.as_slice(), [Output::Plan { .. }]));
+            assert!(reports(&out).is_empty());
         }
     }
     assert!(driver.done());
@@ -1391,15 +1439,23 @@ fn invalid_local_offer_and_invalid_answer_are_distinct_from_cp_media_refusal() {
         let invalid = SDP.replace("AMR/", "other/");
         for method in ["INVITE", "UPDATE", "answer"] {
             let mut owner = Owner::new(binding, false);
-            let stop = if method == "answer" {
+            if method != "answer" {
+                // The answered call goes on without the refused update.
+                owner.active();
+                let no = owner.step(Input::Packet(&request(method, 3, &invalid, "")));
+                assert!(packet(&no).starts_with("SIP/2.0 488 "));
+                assert!(owner.confirm().is_empty() && !owner.driver.done());
+                assert_eq!(owner.driver.next_sdp_version(), 2);
+                let ok = owner.step(Input::Packet(&request(method, 4, SDP, "")));
+                assert!(packet(&ok).starts_with("SIP/2.0 200 "));
+                continue;
+            }
+            let stop = {
                 owner.invite();
                 let ack = owner.step(Input::Packet(&response(200, &invalid, "")));
                 assert!(packet(&ack).starts_with("ACK "));
                 assert!(packet(&owner.confirm()).starts_with("BYE "));
                 owner.confirm()
-            } else {
-                owner.active();
-                owner.step(Input::Packet(&request(method, 3, &invalid, "")))
             };
             assert!(matches!(stop.as_slice(), [Output::Plan { .. }]));
             assert!(matches!(owner.confirm().as_slice(), [Output::Plan { .. }]));
@@ -1723,5 +1779,83 @@ fn early_offers_from_a_wrong_local_tag_never_consume_the_shared_sdp_version() {
         assert!(owner.confirm().is_empty());
         assert!(owner.driver.done());
         assert_eq!(owner.driver.next_sdp_version(), initial + 2);
+    }
+}
+
+/// The peer of an outgoing call holds, returns and refreshes. Each request
+/// gets one final response and none of them touches the modem.
+#[test]
+fn every_update_of_an_answered_call_gets_a_final_response_and_keeps_it() {
+    for binding in [ONE, TWO] {
+        for multi in [false, true] {
+            let mut owner = Owner::new(binding, multi);
+            owner.active();
+            if multi {
+                // The group did not take the call; the single owner stays.
+                assert!(owner.complete(Outcome::Rejected).is_empty());
+            }
+            let (mut version, mut holds) = (0, false);
+            let mut seq = 10;
+            for method in ["INVITE", "UPDATE"] {
+                for (ours, theirs, code) in [
+                    ("a=sendonly\r\n", "a=recvonly\r\n", 200),
+                    ("a=sendrecv\r\n", "a=sendrecv\r\n", 200),
+                    ("a=inactive\r\n", "a=inactive\r\n", 200),
+                    (
+                        "m=video 9 RTP/AVP 34\r\na=inactive\r\n",
+                        "m=video 0 RTP/AVP 34\r\n",
+                        200,
+                    ),
+                    ("", "a=sendrecv\r\n", 200),
+                    ("codec", "", 488),
+                    ("address", "", 488),
+                ] {
+                    seq += 1;
+                    let offer = match ours {
+                        "codec" => SDP.replace("AMR/", "other/"),
+                        "address" => SDP.replace("c=IN IP6", "c=IN IP7"),
+                        line => format!("{SDP}{line}"),
+                    };
+                    let text = request(method, seq, &offer, "");
+                    let out = owner.step(Input::Packet(&text));
+                    let reply = packet(&out);
+                    if code == 200 {
+                        holds = theirs.contains("recvonly") || theirs.contains("inactive");
+                    }
+                    assert_eq!(owner.driver.peer_holds(), holds);
+                    assert!(out.len() == 1 && reply.contains(&format!("CSeq: {seq} {method}")));
+                    assert!(reply.starts_with(&format!("SIP/2.0 {code} ")), "{reply}");
+                    assert!(reply.contains(theirs), "{reply}");
+                    if code == 200 {
+                        let origin = reply.lines().find(|l| l.starts_with("o=")).unwrap();
+                        let next: u64 = origin.split(' ').nth(2).unwrap().parse().unwrap();
+                        assert!(next > version);
+                        version = next;
+                    }
+                    // Even a refused send leaves the conversation alone.
+                    let done = owner.complete(if seq % 2 == 0 {
+                        Outcome::Rejected
+                    } else {
+                        Outcome::Confirmed
+                    });
+                    assert!(!done.iter().any(|o| matches!(
+                        o,
+                        Output::Plan { .. } | Output::Report(_) | Output::Packet { .. }
+                    )));
+                }
+            }
+            // Without an offer: ours goes out and stays open until the ACK.
+            let out = owner.step(Input::Packet(&request("INVITE", 40, "", "")));
+            assert!(packet(&out).starts_with("SIP/2.0 200 ") && packet(&out).contains("m=audio "));
+            owner.confirm();
+            let out = owner.step(Input::Packet(&request("INVITE", 41, SDP, "")));
+            assert!(packet(&out).starts_with("SIP/2.0 491 "));
+            owner.confirm();
+            assert!(owner
+                .step(Input::Packet(&request("ACK", 40, SDP, "")))
+                .is_empty());
+            owner.step(Input::Packet(&request("BYE", 42, "", "")));
+            assert_eq!(reports(&owner.confirm()), ["ended remote"]);
+        }
     }
 }

@@ -384,3 +384,99 @@ fn claim_is_one_shot_across_gate_changes_and_the_exact_handoff_deadline() {
         assert_eq!(r.s.current_call(&r.b, other), Ok(None));
     }
 }
+
+#[test]
+fn end_and_resume_uses_the_existing_pair_action_and_waits_for_inventory() {
+    for owner in [ONE, TWO] {
+        for resume in [false, true] {
+            let mut r = Rig::new(owner, false);
+            let (held, active) = pair(&mut r);
+            let mut list = WAITING.to_vec();
+            list[8] = 2;
+            list[16] = 1;
+            let _ = r.frame(4, &list).unwrap();
+            let request = if resume {
+                R::HangupAndAccept
+            } else {
+                R::Hangup(active)
+            };
+            let Some(Intent::Cs(intent)) = r.req(request).unwrap().intent else {
+                panic!()
+            };
+            r.s.check_cs(&r.b, r.now, &intent).unwrap();
+            let cs::Intent::Manage(c) = &intent else {
+                panic!()
+            };
+            assert_eq!(c.binding, owner);
+            assert_eq!(
+                c.operation,
+                if resume {
+                    cs::Manage::ReleaseAndAccept
+                } else {
+                    cs::Manage::Release(8)
+                }
+            );
+            let _ = r
+                .event(Event::Cs(cs::Event::Management {
+                    serial: c.serial,
+                    outcome: Outcome::Confirmed,
+                }))
+                .unwrap();
+            assert!(r.req(R::HangupAndAccept).is_err());
+            assert_eq!(
+                (r.state(held), r.state(active)),
+                (Phase::Held, Phase::Active)
+            );
+            r.now += 800 * MS;
+            assert!(matches!(
+                r.event(Event::Tick).unwrap().intent,
+                Some(Intent::Cs(cs::Intent::Read(_)))
+            ));
+            list[16] = 7;
+            if resume {
+                list[8] = 1;
+            }
+            let result = r.frame(5, &list).unwrap();
+            assert!(result.intent.is_none() && result.automatic.is_none());
+            assert_eq!(r.state(active), Phase::Ended);
+            assert_eq!(
+                r.state(held),
+                if resume { Phase::Active } else { Phase::Held }
+            );
+            assert_eq!(roster(&r).current, Some(held));
+            assert_eq!(r.s.active(&r.b), resume.then_some((owner, held)));
+            assert!(r.req(R::HangupAndAccept).is_err());
+        }
+    }
+}
+
+#[test]
+fn ims_end_and_resume_targets_the_held_leg_and_waits_for_its_confirmation() {
+    for owner in [ONE, TWO] {
+        let mut r = Rig::new(owner, true);
+        let held = r.group();
+        let active = r.waiting();
+        let answer = token(r.req(R::Answer(active)).unwrap());
+        let _ = r.write(answer);
+        let _ = r.leg(A, LegState::Held, None);
+        let _ = r.leg(B, LegState::Active, None);
+        let replace = token(r.req(R::HangupAndAccept).unwrap());
+        assert_eq!(
+            replace.operation,
+            Operation::Multi {
+                key: A,
+                action: MultiAction::Replace
+            }
+        );
+        let _ = r.write(replace);
+        assert!(r.req(R::HangupAndAccept).is_err());
+        let release = r.leg(B, LegState::Ended, Some("local"));
+        assert!(release.intent.is_none() && release.automatic.is_none());
+        assert_eq!(r.state(active), Phase::Ended);
+        assert_eq!(r.state(held), Phase::Held);
+        assert!(r.s.action_pending(held));
+        let _ = r.leg(A, LegState::Active, None);
+        assert_eq!(r.s.active(&r.b), Some((owner, held)));
+        assert!(!r.s.action_pending(held));
+    }
+}

@@ -132,6 +132,13 @@ def standalone(source, dialog=False):
     return ua
 
 
+def first_identity(ua, response):
+    """The Python service looked for a tel URI first. The Rust one names itself
+    with the first identity, as stock does. Everything else has to agree."""
+    first = re.search(r"P-Associated-URI: <([^>]*)>", response)
+    return first[1] if first and ua.identity.startswith("tel:") else ua.identity
+
+
 def projection_cases():
     for index, (home, prefix, domain, peer) in enumerate([
         ("00101", True, DOMAIN, 2), ("001001", True, DOMAIN, 3),
@@ -183,7 +190,7 @@ def projection_cases():
         except ValueError:
             events = ["binding-error"]
         emit("_accepted", index, [response, expires, override],
-             [*counts, *events, "identity " + ua.identity, *("route " + r for r in ua.routes)])
+             [*counts, *events, "identity " + first_identity(ua, response), *("route " + r for r in ua.routes)])
 
     for index, head in enumerate([
         "SIP/2.0 200 Test\r\n\r\nbody", "message", "\r\n\r\n",

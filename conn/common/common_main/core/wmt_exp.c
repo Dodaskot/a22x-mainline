@@ -225,8 +225,9 @@ EXPORT_SYMBOL(mtk_wcn_wmt_func_on);
 *enable/disable thermal sensor function: true(1)/false(0)
 *read thermal sensor function:thermal value
 */
-VOID mtk_wcn_wmt_func_ctrl_for_plat(UINT32 on, ENUM_WMTDRV_TYPE_T type)
+VOID mtk_wcn_wmt_func_ctrl_for_plat(UINT32 on, UINT32 drv_type)
 {
+	ENUM_WMTDRV_TYPE_T type = drv_type;
 	MTK_WCN_BOOL ret;
 
 	if (on)

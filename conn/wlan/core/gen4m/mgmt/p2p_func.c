@@ -4310,21 +4310,32 @@ p2pFuncParseBeaconContent(IN struct ADAPTER *prAdapter,
 					pucIE, IE_SIZE(pucIE));
 				prP2pSpecificBssInfo->u2RsnIeLen
 					= IE_SIZE(pucIE);
-				if (rsnParseRsnIE(prAdapter,
+				if (!rsnParseRsnIE(prAdapter,
 					RSN_IE(pucIE), &rRsnIe)) {
-					prP2pBssInfo->u4RsnSelectedGroupCipher =
-						RSN_CIPHER_SUITE_CCMP;
-					prP2pBssInfo
-						->u4RsnSelectedPairwiseCipher =
-							RSN_CIPHER_SUITE_CCMP;
-					prP2pBssInfo->u4RsnSelectedAKMSuite =
-						RSN_AKM_SUITE_PSK;
-					prP2pBssInfo->u2RsnSelectedCapInfo =
-						rRsnIe.u2RsnCap;
-					DBGLOG(RSN, TRACE,
-						"RsnIe CAP:0x%x\n",
-						rRsnIe.u2RsnCap);
+					DBGLOG(P2P, ERROR,
+						"RSN IE is not understood\n");
+					prP2pSpecificBssInfo
+						->u4KeyMgtSuiteCount = 0;
+					break;
 				}
+				prP2pBssInfo->u4RsnSelectedGroupCipher =
+					RSN_CIPHER_SUITE_CCMP;
+				prP2pBssInfo->u4RsnSelectedPairwiseCipher =
+					RSN_CIPHER_SUITE_CCMP;
+				prP2pBssInfo->u4RsnSelectedAKMSuite =
+					rsnApSelectAkm(
+						rRsnIe.au4AuthKeyMgtSuite,
+						rRsnIe.u4AuthKeyMgtSuiteCount);
+				prP2pBssInfo->u2RsnSelectedCapInfo =
+					rRsnIe.u2RsnCap;
+				prP2pSpecificBssInfo->u4KeyMgtSuiteCount =
+					min_t(uint32_t,
+						rRsnIe.u4AuthKeyMgtSuiteCount,
+						P2P_MAX_AKM_SUITES);
+				kalMemCopy(prP2pSpecificBssInfo->au4KeyMgtSuite,
+					rRsnIe.au4AuthKeyMgtSuite,
+					prP2pSpecificBssInfo->u4KeyMgtSuiteCount
+					* sizeof(uint32_t));
 
 #if CFG_SUPPORT_802_11W
 				/* AP PMF */
@@ -4334,54 +4345,24 @@ p2pFuncParseBeaconContent(IN struct ADAPTER *prAdapter,
 				prP2pBssInfo->rApPmfCfg.fgMfpr =
 					(rRsnIe.u2RsnCap
 						& ELEM_WPA_CAP_MFPR) ? 1 : 0;
-				prP2pSpecificBssInfo->u4KeyMgtSuiteCount
-					= (rRsnIe.u4AuthKeyMgtSuiteCount
-					< P2P_MAX_AKM_SUITES)
-					? rRsnIe.u4AuthKeyMgtSuiteCount
-					: P2P_MAX_AKM_SUITES;
+				prP2pBssInfo->rApPmfCfg.fgSha256 = FALSE;
 				for (i = 0;
 					i < rRsnIe.u4AuthKeyMgtSuiteCount;
 					i++) {
-					if ((rRsnIe.au4AuthKeyMgtSuite[i]
-					== RSN_AKM_SUITE_PSK_SHA256) ||
-					(rRsnIe.au4AuthKeyMgtSuite[i]
-					== RSN_AKM_SUITE_802_1X_SHA256)) {
-						DBGLOG(RSN, INFO,
-							"SHA256 support\n");
-						/* over-write
-						 * u4RsnSelectedAKMSuite
-						 * by SHA256 AKM
-						 */
-						prP2pBssInfo
-						->u4RsnSelectedAKMSuite
-						= rRsnIe.au4AuthKeyMgtSuite[i];
-						prP2pBssInfo
-						->rApPmfCfg.fgSha256
-						= TRUE;
-						break;
-					} else if (rRsnIe.au4AuthKeyMgtSuite[i]
-					== RSN_AKM_SUITE_SAE)
-						prP2pBssInfo
-						->u4RsnSelectedAKMSuite
-						= rRsnIe.au4AuthKeyMgtSuite[i];
-					else if (rRsnIe.au4AuthKeyMgtSuite[i]
-					== RSN_AKM_SUITE_OWE)
-						prP2pBssInfo
-						->u4RsnSelectedAKMSuite
-						= rRsnIe.au4AuthKeyMgtSuite[i];
-
-					if (i < P2P_MAX_AKM_SUITES) {
-						prP2pSpecificBssInfo
-						->au4KeyMgtSuite[i]
-						= rRsnIe.au4AuthKeyMgtSuite[i];
-					}
+					if (rRsnIe.au4AuthKeyMgtSuite[i] ==
+						RSN_AKM_SUITE_PSK_SHA256 ||
+					    rRsnIe.au4AuthKeyMgtSuite[i] ==
+						RSN_AKM_SUITE_802_1X_SHA256)
+						prP2pBssInfo->rApPmfCfg.fgSha256
+							= TRUE;
 				}
-				DBGLOG(RSN, ERROR,
-					"bcn mfpc:%d, mfpr:%d, sha256:%d, 0x%04x\n",
+				DBGLOG(RSN, WARN,
+					"bcn mfpc:%d, mfpr:%d, sha256:%d, akm 0x%08x of %u\n",
 					prP2pBssInfo->rApPmfCfg.fgMfpc,
 					prP2pBssInfo->rApPmfCfg.fgMfpr,
 					prP2pBssInfo->rApPmfCfg.fgSha256,
-					prP2pBssInfo->u4RsnSelectedAKMSuite);
+					prP2pBssInfo->u4RsnSelectedAKMSuite,
+					rRsnIe.u4AuthKeyMgtSuiteCount);
 #endif
 
 				break;

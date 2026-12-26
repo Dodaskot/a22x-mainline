@@ -163,6 +163,17 @@ pub fn close<E: Entropy, I: Inline>(
     Ok(())
 }
 
+/// The owner has closed the registration of a client that ended for good. The
+/// next client of the same card starts its own count of calls.
+pub fn next_client<E: Entropy, I: Inline>(
+    ports: &mut LivePorts<'_, E, I>,
+    binding: Binding,
+) -> Result<(), Error> {
+    ports.next_client(binding)?;
+    ports.outgoing_mut(binding.slot).next_client(binding);
+    Ok(())
+}
+
 /// Offer a completed, authorized snapshot for this outbound call only.
 /// The owner supplies None on loss of its source. Without an offer a call
 /// can proceed normally, with no P-Access-Network-Info header.

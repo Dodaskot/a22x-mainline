@@ -8,6 +8,57 @@ use routing::{Family, Routes, Stamped};
 use std::collections::VecDeque;
 use std::net::Ipv6Addr;
 
+// A local gate can decline a retransmission before the channel learns
+// its dispatch key. Retire the channel still watching the earlier send
+// by the exact initial ticket, before the worker starts its retry delay.
+// This notice authorizes no new I/O. Unknown delivery stays fenced.
+fn refused_initial(owner: Binding, epoch: Option<u64>, value: &Feedback) -> Option<Notice> {
+    let Feedback::Complete {
+        ticket,
+        result: ResultOf::Refused,
+    } = value
+    else {
+        return None;
+    };
+    (ticket.kind == Kind::Initial
+        && ticket.owner == owner
+        && ticket.serial != 0
+        && epoch == Some(ticket.serial))
+    .then(|| {
+        Notice::action(
+            owner,
+            Output::Cancel {
+                binding: owner,
+                ticket: *ticket,
+            },
+        )
+    })
+}
+
+// A response (including a normal timeout) retires the leg through
+// its own input. Require the exact negative delivery and both outputs
+// from this dispatch step. No completion from a different turn counts.
+fn unsent_initial(
+    owner: Binding,
+    epoch: Option<u64>,
+    key: Key,
+    outputs: &[Output],
+) -> Option<Notice> {
+    let [Output::Declined(f), Output::Observe { binding, value }] = outputs else {
+        return None;
+    };
+    if f.key != key
+        || key.binding != owner
+        || key.serial == 0
+        || *binding != owner
+        || f.uncertain
+        || f.source != dispatch::Source::Registration
+    {
+        return None;
+    }
+    refused_initial(owner, epoch, value)
+}
+
 struct Packet {
     epoch: u64,
     text: String,
@@ -216,10 +267,12 @@ pub(super) struct Lane {
     activation: Option<Activation>,
     packet: Option<Packet>,
     dial_wait: Option<u64>,
+    /// The modem does not carry out its commands, see [Service::apart].
+    pub(crate) apart: bool,
 }
 
 impl Lane {
-    pub fn new(owner: Binding, config: Config, now: u64) -> Result<Self, Error> {
+    pub fn new(owner: Binding, config: Config, now: u64, floor: u64) -> Result<Self, Error> {
         Ok(Self {
             owner,
             now,
@@ -228,7 +281,7 @@ impl Lane {
             last_pipe: 0,
             last_refresh: None,
             dispatch: Dispatcher::new(owner)?,
-            client: Client::spawn(owner, now, config)?,
+            client: Client::spawn_after(owner, now, config, floor)?,
             routes: Routes::default(),
             ussi: None,
             backlog: VecDeque::new(),
@@ -239,6 +292,7 @@ impl Lane {
             activation: None,
             packet: None,
             dial_wait: None,
+            apart: false,
         })
     }
     pub fn ready(&self) -> bool {
@@ -513,7 +567,21 @@ impl Lane {
             }
             _ => {
                 let mut out = Vec::new();
+                let rejected = match &value {
+                    Input::Delivery {
+                        key,
+                        outcome: Outcome::Rejected,
+                    } => Some(*key),
+                    _ => None,
+                };
                 let outputs = self.dispatch.step(self.owner, now, wall, value, ports)?;
+                if self.dispatch.active() && !self.dispatch.online() {
+                    if let Some(close) = rejected.and_then(|key| {
+                        unsent_initial(self.owner, self.dispatch.epoch(), key, &outputs)
+                    }) {
+                        out.push(close);
+                    }
+                }
                 self.outputs(outputs, None, None, &mut out);
                 Ok(out)
             }
@@ -975,6 +1043,106 @@ mod terminal_tests {
         Binding {
             slot,
             generation: 7,
+        }
+    }
+
+    #[test]
+    fn release_requires_the_unsent_key_and_feedback_from_one_step() {
+        let binding = owner(Slot::Two);
+        let other = owner(Slot::One);
+        let key = Key { binding, serial: 8 };
+        let ticket = client::Ticket {
+            owner: binding,
+            serial: 2,
+            kind: Kind::Initial,
+        };
+        let failed = dispatch::Failure {
+            key,
+            source: dispatch::Source::Registration,
+            error: Error::Rejected,
+            uncertain: false,
+        };
+        let result = |b| Output::Observe {
+            binding: b,
+            value: Feedback::Complete {
+                ticket,
+                result: ResultOf::Refused,
+            },
+        };
+        let recover = |events: &[Output]| unsent_initial(binding, Some(2), key, events).is_some();
+        assert!(recover(&[Output::Declined(failed), result(binding)]));
+        assert!(!recover(&[result(binding)]));
+        assert!(!recover(&[Output::Declined(failed)]));
+        assert!(!recover(&[Output::Declined(failed), result(other)]));
+        assert!(!recover(&[result(binding), Output::Declined(failed)]));
+        for failure in [
+            dispatch::Failure {
+                uncertain: true,
+                ..failed
+            },
+            dispatch::Failure {
+                source: dispatch::Source::Control,
+                ..failed
+            },
+            dispatch::Failure {
+                key: Key {
+                    binding: other,
+                    ..key
+                },
+                ..failed
+            },
+            dispatch::Failure {
+                key: Key { serial: 9, ..key },
+                ..failed
+            },
+        ] {
+            assert!(!recover(&[Output::Declined(failure), result(binding)]));
+        }
+    }
+
+    #[test]
+    fn only_a_definitive_current_initial_refusal_releases_the_watch() {
+        for binding in [owner(Slot::One), owner(Slot::Two)] {
+            let ticket = client::Ticket {
+                owner: binding,
+                serial: 3,
+                kind: Kind::Initial,
+            };
+            let value = Feedback::Complete {
+                ticket,
+                result: ResultOf::Refused,
+            };
+            let notice = refused_initial(binding, Some(3), &value).unwrap();
+            assert!(notice.serial.is_none() && notice.operation.is_none());
+            assert!(matches!(notice.kind, NoticeKind::Action(Output::Cancel {
+                binding: b, ticket: t
+            }) if b == binding && t == ticket));
+            for other in [
+                owner(Slot::One),
+                owner(Slot::Two),
+                Binding {
+                    generation: 8,
+                    ..binding
+                },
+            ] {
+                if other != binding {
+                    assert!(refused_initial(other, Some(3), &value).is_none());
+                }
+            }
+            for epoch in [None, Some(0), Some(2), Some(4)] {
+                assert!(refused_initial(binding, epoch, &value).is_none());
+            }
+            for kind in [Kind::Confirm, Kind::Refresh, Kind::Withdraw] {
+                let other = Feedback::Complete {
+                    ticket: client::Ticket { kind, ..ticket },
+                    result: ResultOf::Refused,
+                };
+                assert!(refused_initial(binding, Some(3), &other).is_none());
+            }
+            for result in [ResultOf::Unknown, ResultOf::Confirmed, ResultOf::Withdrawn] {
+                let other = Feedback::Complete { ticket, result };
+                assert!(refused_initial(binding, Some(3), &other).is_none());
+            }
         }
     }
 

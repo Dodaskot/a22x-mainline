@@ -99,7 +99,7 @@ impl Active {
         };
         let rt::Output::Send {
             key,
-            transmission: rt::service::dispatch::Transmission::Packet { epoch, .. },
+            transmission: rt::service::dispatch::Transmission::Packet { epoch, text, .. },
             ..
         } = &output
         else {
@@ -114,6 +114,9 @@ impl Active {
         let (reg, native) = self.signal.parts_mut();
         match native.send(reg, self.session, at, scope.worker_epoch, &output) {
             Ok(input) => {
+                if let rt::Input::Delivery { outcome, .. } = &input {
+                    crate::engine::ims_ingress::trace_dialog(scope.binding, text, Some(*outcome));
+                }
                 self.packet = Some((d.action, input));
                 Handoff::Submitted
             }
@@ -125,7 +128,9 @@ impl Active {
     fn inline(&mut self, value: channel::Inline<'_>, at: u64) -> rt::Outcome {
         // The first SUBSCRIBE of a grant precedes its CP confirmation, as in
         // ims.py. A refusal here would end reg-event for the whole epoch.
-        let allowed = self.registered || value.source == channel::Source::Subscription;
+        let allowed = self.registered
+            || value.source == channel::Source::Subscription
+            || (value.source == channel::Source::Sms && value.answer);
         let Some(scope) = self.scope(at).filter(|_| allowed && self.available(at)) else {
             return rt::Outcome::Rejected;
         };
@@ -137,7 +142,10 @@ impl Active {
             return rt::Outcome::Rejected;
         }
         let (reg, native) = self.signal.parts_mut();
-        native.inline(reg, self.session, at, scope.worker_epoch, value)
+        let text = value.packet;
+        let outcome = native.inline(reg, self.session, at, scope.worker_epoch, value);
+        crate::engine::ims_ingress::trace_dialog(scope.binding, text, Some(outcome));
+        outcome
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -342,6 +350,35 @@ impl Wire {
         Ok(())
     }
 
+    /// Tell the other side of each call that it is over. Best effort, once.
+    pub(super) fn farewell(&self, words: &[String], at: u64) {
+        let _ = self.with(|active| {
+            let session = active.session;
+            let binding = active.signal.scope().binding;
+            let (reg, native) = active.signal.parts_mut();
+            for text in words {
+                let sent = native.farewell(reg, session, at, text);
+                crate::engine::ims_ingress::trace_dialog(binding, text, Some(sent));
+            }
+            Ok(())
+        });
+    }
+
+    /// The worker has ended. No answer to its packets can be used any more.
+    pub(super) fn abandon(&self) -> Result<()> {
+        let mut slot = self.0.try_borrow_mut().map_err(|_| Error::InProgress)?;
+        if let Some(active) = slot.as_mut() {
+            let b = active.signal.scope().binding;
+            let (reg, _) = active.signal.parts_mut();
+            if !reg.stopped() {
+                // Closes the paths. A doubt about a packet stays with them.
+                let _ = reg.interrupt(b);
+            }
+        }
+        *slot = None;
+        Ok(())
+    }
+
     pub(super) fn observe(&self, record: &Record, at: u64) -> Result<()> {
         self.with(|active| {
             active.signal.observe(record, at);
@@ -396,6 +433,13 @@ impl Wire {
             packet: None,
         });
         Ok(())
+    }
+
+    /// A request of the registration is on its way through this line, which
+    /// has no room for a packet beside it.
+    pub(super) fn occupied(&self) -> bool {
+        self.with(|active| Ok(active.signal.pending()))
+            .is_ok_and(|pending| pending == Some(true))
     }
 
     pub(super) fn handoff(&self, d: Dispatch, process: Process, lane: &Lane, at: u64) -> Handoff {

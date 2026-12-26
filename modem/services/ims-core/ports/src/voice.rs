@@ -73,7 +73,8 @@ impl View<'_> {
         Ok(mo::Config {
             session: outgoing::Session {
                 me: c.local,
-                port: reg.port,
+                // Advertise the same protected receiving port as REGISTER.
+                port: c.policy.server,
                 pcscf: self.0.path.peer,
                 proxy_port: reg.proxy_port,
                 routes: reg.routes.to_owned(),

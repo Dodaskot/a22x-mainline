@@ -22,6 +22,8 @@ pub use wwan::WwanChange;
 
 const INTERNAL: u64 = 1 << 63;
 const SEC: u64 = 1_000_000_000;
+/// Between two series of activations of a SIM which was refused before.
+const REFUSED_PAUSE_NS: u64 = 60 * SEC;
 
 fn peer(slot: Slot) -> Slot {
     match slot {
@@ -34,13 +36,25 @@ fn peer(slot: Slot) -> Slot {
 enum SetupPhase {
     Queued,
     External,
+    // Settings changed after link-io started. Only the exact receipt
+    // remains due. Never publish or recheck this activation.
+    Retiring,
     Confirmed,
     // The final NM identity was confirmed, but the file read preceding
     // that confirmation is insufficient for publication.
     Rechecked(u64),
 }
 
+#[derive(Default)]
+struct ConnectTime {
+    start: u64,
+    peer: Option<u64>,
+    setup: Option<u64>,
+    done: Option<u64>,
+}
+
 struct Call {
+    timing: ConnectTime,
     op: Operation,
     request: Request,
     sender: Box<str>,
@@ -92,6 +106,11 @@ struct Flight {
 /// external action. A retained SIM2 request may wait for a lane switch.
 #[derive(Default)]
 pub struct Service {
+    choice_time: Option<manager::ChoiceTime>,
+    release: Option<policy::Release>,
+    target_time: Option<manager::TargetTime>,
+    #[cfg(test)]
+    last_timing: Option<String>,
     // MM holds the effect until a later turn. Direct users hand it off
     // immediately and must continue to fence an unacknowledged operation.
     staged_links: bool,
@@ -113,7 +132,7 @@ pub struct Service {
     primary_session: bool,
     network: net::State,
     dwell_broken: bool,
-    secondary_since_ms: Option<(bool, u64)>,
+    secondary_since_ms: Option<((net::PacketRat, u32), u64)>,
     settings: Option<net::Settings>,
     // Connection and earliest settings walk after NM owner lookup failed.
     choice_delay: Option<(Box<str>, u64)>,
@@ -124,6 +143,15 @@ pub struct Service {
     old_peer: Option<Binding>,
     old_link: Option<nm::PeerLink>,
     reconnect: Option<Binding>,
+    /// Connects which the MM owner holds while the data moves, per SIM.
+    held: [bool; 2],
+    /// Our answer to the last Connect of this SIM was SimWrong. It keeps
+    /// NetworkManager from asking again, also after the SIM is chosen.
+    refused: [bool; 2],
+    /// See `connect_failed`.
+    late: [bool; 2],
+    /// The earliest next activation of a SIM which was refused before.
+    refused_next: u64,
     wwan: Option<bool>,
     monitor: wwan::Monitor,
 }
@@ -135,6 +163,12 @@ impl Service {
     pub fn with_staged_links(mut self) -> Self {
         self.staged_links = true;
         self
+    }
+
+    /// Whether NetworkManager has mobile broadband switched on. None: it has
+    /// not said so yet.
+    pub fn mobile_broadband(&self) -> Option<bool> {
+        self.wwan
     }
 
     /// Capture when Update.wwan_enabled is present. If the owner needs to
@@ -151,8 +185,33 @@ impl Service {
     pub fn bearer(&self) -> &bearer::State {
         &self.bearer
     }
+    /// Replace the radio proof for the current primary bearer, independent
+    /// of the regular packet registration required for any new action.
+    pub fn set_primary_watch(&mut self, proof: Option<(Binding, u8)>) -> bool {
+        self.bearer.set_primary_watch(proof)
+    }
+
     pub fn selected(&self) -> Option<Slot> {
         self.current.as_ref()?.files.selected
+    }
+    /// The line is there, and its packet registration is not known (yet).
+    pub fn unregistered(&self, slot: Slot) -> bool {
+        self.current
+            .as_ref()
+            .and_then(|s| s.lines[slot as usize].as_ref())
+            .is_some_and(|line| line.registration.is_none())
+    }
+    /// This SIM is registered for packet data: the data can move to it now.
+    pub fn attached(&self, slot: Slot) -> bool {
+        self.current
+            .as_ref()
+            .and_then(|s| s.lines[slot as usize].as_ref()?.registration)
+            .is_some_and(|r| matches!(r.packet, 2 | 6))
+    }
+
+    /// What the user chose, whether or not that card is in the phone.
+    pub fn stored_choice(&self) -> Option<Slot> {
+        net::data_choice(self.current.as_ref()?.files.setting())
     }
     pub fn owner(&self) -> Option<Slot> {
         self.current.as_ref()?.files.owner
@@ -172,15 +231,16 @@ impl Service {
         let Some(current) = &self.current else {
             return false;
         };
-        let [Some(one), Some(two)] = &current.lines else {
+        // SIM2 may be missing. If it is there, it has to be at rest as well.
+        let [Some(one), two] = &current.lines else {
             return false;
         };
         let files = current.files;
         owner.slot == Slot::One
             && owner.generation != 0
             && one.binding == owner
-            && self.cards == [Some(owner), Some(two.binding)]
-            && [one, two].into_iter().all(|l| {
+            && self.cards == [Some(owner), two.as_ref().map(|l| l.binding)]
+            && [Some(one), two.as_ref()].into_iter().flatten().all(|l| {
                 l.ready && l.present && l.visible && l.unlock_required == 1 && !l.mms_present
             })
             && !one.held
@@ -228,6 +288,52 @@ impl Service {
         )
     }
 
+    /// Observation only. A Connect still needs its own directed peer check.
+    /// No held peer, settling delay, absent PDN or implicit choice qualifies.
+    pub fn secondary_sa_packet(&self, binding: Binding, sampled_ns: u64) -> Option<u32> {
+        let current = self.current.as_ref()?;
+        let f = current.files;
+        let view = current.view(Slot::Two, self.wwan == Some(true));
+        let line = view.secondary?;
+        let radio = current.lines[1].as_ref()?;
+        (self.staged_links
+            && self.monitor.active
+            && self.nm.owner().is_some()
+            && self.nm.wwan_event().is_some_and(|e| e.enabled())
+            && self
+                .settings
+                .as_ref()
+                .is_some_and(|s| s.enabled()[1] == Some(true) && s.derived() == Some(Slot::Two))
+            && !self.checking_wwan()
+            && !self.choice_unsettled()
+            && self.uncertain().is_none()
+            && self.pending().is_none()
+            && self.reply_serial().is_none()
+            && self.old_peer.is_none()
+            && self.old_link.is_none()
+            && !self.held[0]
+            && self.cards[0].is_some()
+            && self.cards[1] == Some(binding)
+            && line.card == binding
+            && line.eligible()
+            && line.rat == net::PacketRat::Standalone
+            && line.profile == net::ProfileWork::Resolved(binding)
+            && !radio.held
+            && radio.state == 8
+            && radio.unlock_required == 1
+            && view.present
+            && !view.blocked
+            && f.now_ns == sampled_ns
+            && f.explicit == Some(Slot::Two)
+            && f.owner == f.explicit
+            && f.lane?.fail == 0
+            && f.status.pdn == Some(5)
+            && f.status.faults == [Some(0); 4]
+            && f.session?.family().is_some()
+            && self.bearer.can_inspect_target(binding))
+        .then_some(line.packet_state)
+    }
+
     pub fn secondary_state(&self) -> i32 {
         self.current
             .as_ref()
@@ -256,8 +362,105 @@ impl Service {
             .or_else(|| self.call.as_ref().map(|c| c.op))
     }
 
+    /// The one outstanding MM Connect, never an internal survey, a
+    /// superseded activation, or a request waiting on a different lane.
+    pub fn connecting(&self) -> Option<Operation> {
+        let call = self.call.as_ref()?;
+        let op = call.op;
+        (self.pending() == Some(op)
+            && self.now < call.deadline
+            && call.setup != SetupPhase::Retiring
+            && self.selected() == Some(op.binding.slot)
+            && self.owner() == self.selected()
+            && !self.choice_unsettled()
+            && self.uncertain().is_none())
+        .then_some(op)
+    }
+
     pub fn in_flight(&self) -> bool {
         self.flight.is_some()
+    }
+
+    /// The MM owner holds a Connect of these SIMs. The activation which
+    /// follows a data move waits for it instead of competing with it.
+    pub fn set_held(&mut self, held: [bool; 2]) {
+        if held != [false; 2] {
+            self.release = None;
+        }
+        self.held = held;
+    }
+
+    /// The MM owner refused a Connect of this SIM with SimWrong, because
+    /// the other one has the data. NetworkManager then latches its device.
+    pub fn connect_refused(&mut self, slot: Slot) {
+        self.refused[slot as usize] = true;
+    }
+
+    /// A Connect of this SIM was refused for the moment. After four of them
+    /// NetworkManager asks again in five minutes only, so the data comes back
+    /// from here once the line is at home, see `lift_refusal`.
+    pub fn connect_failed(&mut self, slot: Slot) {
+        self.late[slot as usize] = true;
+    }
+
+    /// The data choice in the settings may be on its way: profiles changed
+    /// and not yet read, read now, or the new choice is being stored.
+    pub fn choice_unsettled(&self) -> bool {
+        self.settings.as_ref().is_some_and(|s| {
+            s.unsettled()
+                // Stored, but the next sample does not show it yet.
+                || s.derived().is_some_and(|d| Some(d) != self.stored_choice())
+        }) || matches!(
+            self.flight,
+            Some(Flight {
+                stage: Stage::Store(_),
+                ..
+            })
+        )
+    }
+
+    /// The data switch of each SIM in its profile, as last read.
+    pub fn profiles_enabled(&self) -> [Option<bool>; 2] {
+        self.settings
+            .as_ref()
+            .map_or([None; 2], net::Settings::enabled)
+    }
+
+    /// Neither the radio nor mobile data as a whole is off.
+    pub fn mobile_data_on(&self) -> bool {
+        self.wwan != Some(false)
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|c| c.files.radio_on && c.files.mobile_enabled)
+    }
+
+    /// The SIM which carries mobile data now: its bearer is up, or else the
+    /// data lane is on it. This is what the modem does, not the choice.
+    pub fn carrier(&self) -> Option<Slot> {
+        [Slot::One, Slot::Two]
+            .into_iter()
+            .find(|&s| self.bearer.connected(s))
+            .or_else(|| self.current.as_ref()?.files.lane.map(|l| l.slot))
+    }
+
+    /// The SIM which mobile data is moving to right now: the user's new
+    /// choice is being stored, or the switch of the lane to it is under way.
+    /// A choice which the lane does not follow is no move: nothing would
+    /// end the wait of a request for it.
+    pub fn moving_to(&self) -> Option<Slot> {
+        match self.flight {
+            Some(Flight {
+                stage: Stage::Store(slot),
+                ..
+            }) => Some(slot),
+            Some(Flight {
+                stage: Stage::Switch,
+                op,
+                ..
+            }) => Some(op.binding.slot),
+            _ => None,
+        }
     }
 
     fn clock(&mut self, now: u64) -> Result<(), Error> {
@@ -303,6 +506,7 @@ impl Service {
         }
         self.cards[slot] = Some(binding);
         self.monitor.rebind();
+        self.release = None;
         self.current = None;
         out.resample = true;
         Ok(out)
@@ -334,6 +538,7 @@ impl Service {
             self.absorb(update, &mut out)?;
         }
         self.sampled[i] = false;
+        self.release = None;
         self.cards[i] = None;
         self.monitor.rebind();
         self.retired[i] = binding.generation;
@@ -399,11 +604,33 @@ impl Service {
             self.nm.reconciled(op, outcome)?;
         }
         self.cancel_reconnect();
+        self.release = None;
         self.current = None;
         Ok(Update {
             resample: true,
             ..Default::default()
         })
+    }
+
+    /// Scheduling only, immediately after dispatching a watched edit.
+    /// A due pair still needs the entire fresh NM walk before any Store.
+    pub fn paired_choice_deadline_ns(&self) -> Option<u64> {
+        let at = self.settings.as_ref()?.paired_deadline_ns()?;
+        let files = self.current.as_ref()?.files;
+        (self.now == at
+            && self.monitor.active
+            && self.nm.owner().is_some()
+            && self.cards.iter().all(Option::is_some)
+            && self.wwan == Some(true)
+            && files.mobile_enabled
+            && files.radio_on
+            && self.pending().is_none()
+            && self.uncertain().is_none()
+            && self.old_peer.is_none()
+            && self.held == [false; 2]
+            && !self.checking_wwan()
+            && self.choice_deadline() == Some(at))
+        .then_some(at)
     }
 
     fn choice_deadline(&self) -> Option<u64> {
@@ -413,6 +640,55 @@ impl Service {
                 .as_ref()
                 .map_or(due, |(_, until)| due.max(*until)),
         )
+    }
+
+    /// A dormant MM normally waits until the three-second reconnect.
+    /// If the peer drain ends first, ask for a new local sample at that
+    /// boundary. Expire this hint only on a fresh cut, not a clock tick.
+    fn inspection_deadline(&self) -> Option<u64> {
+        let binding = self.reconnect?;
+        let fallback = self.network.deadline_ns()?;
+        let at = self.bearer.inspection_at(binding)?;
+        let f = self.current.as_ref()?.files;
+        (self.flight.is_none()
+            && self.uncertain().is_none()
+            && !self.wwan_pending()
+            && f.now_ns < at
+            && at < fallback
+            && self.cards[binding.slot as usize] == Some(binding)
+            && self.held == [false; 2]
+            && self.call.is_none()
+            && self.wwan != Some(false)
+            && f.mobile_enabled
+            && f.radio_on
+            && f.explicit == Some(binding.slot)
+            && f.selected == f.explicit
+            && self.settings.as_ref()?.derived() == f.selected)
+            .then_some(at)
+    }
+
+    /// BOOTTIME scheduling hint only. The watched owner may align its next
+    /// publication with this existing timer, never authorize a target from it.
+    pub fn target_sample_deadline_ns(&self) -> Option<u64> {
+        let at = self.inspection_deadline()?;
+        (self.staged_links
+            && self.monitor.active
+            && self.nm.owner().is_some()
+            && self.wwan == Some(true)
+            && !self.choice_unsettled())
+        .then_some(at)
+    }
+
+    /// The last resample came from one of these timers, not from an event.
+    pub fn sample_due(&self) -> bool {
+        [
+            self.network.deadline_ns(),
+            self.primary.deadline_ns(),
+            self.inspection_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|d| d <= self.now)
     }
 
     pub fn deadline_ns(&self) -> Option<u64> {
@@ -439,6 +715,7 @@ impl Service {
                 }
             }),
             queued.then_some(self.now),
+            self.inspection_deadline(),
             idle.then(|| self.network.deadline_ns()).flatten(),
             idle.then(|| self.choice_deadline()).flatten(),
         ]
@@ -452,3 +729,145 @@ impl Service {
 mod internet_tests;
 #[cfg(test)]
 mod recovery_tests;
+
+/// Opaque position in a directed, read-only NM survey. No bus authority,
+/// activation, permission or result is conveyed by a position.
+#[derive(Clone, Copy)]
+pub struct ReadPoint {
+    task: Task,
+    deadline: u64,
+    serial: u32,
+}
+
+impl ReadPoint {
+    /// Only nm-client can advance to a new serial on the same read. A
+    /// rejected frame, completion, queued effect or replacement cannot.
+    pub fn continued(self, reply: Option<u32>, next: Option<Self>) -> bool {
+        reply == Some(self.serial)
+            && next.is_some_and(|p| {
+                self.task == p.task && self.deadline == p.deadline && self.serial != p.serial
+            })
+    }
+}
+
+impl Service {
+    /// An interior NM reply on this exact service read. This cannot be
+    /// used as a receipt or a reason to run a task. Always dispatch the
+    /// message, then check continued() again before keeping the old turn.
+    pub fn walk_reply(&self, conn: &Connection, now: u64, message: &Message) -> Option<ReadPoint> {
+        let point = self.read_point()?;
+        (self.now <= now
+            && now < point.deadline
+            && self.nm.walk_reply(conn, now, message) == Some(point.task.op))
+        .then_some(point)
+    }
+
+    pub fn read_point(&self) -> Option<ReadPoint> {
+        if self.uncertain().is_some() {
+            return None;
+        }
+        self.flight?.read_point(self.now, self.nm.reply_serial()?)
+    }
+}
+
+impl Flight {
+    fn read_point(self, now: u64, serial: u32) -> Option<ReadPoint> {
+        let Stage::Read(task) = self.stage else {
+            return None;
+        };
+        (serial != 0
+            && self.op == task.op
+            && now < self.deadline
+            && !matches!(task.work, Work::Wwan))
+        .then_some(ReadPoint {
+            task,
+            deadline: self.deadline,
+            serial,
+        })
+    }
+}
+
+#[test]
+fn read_point_recognizes_only_the_next_reply_of_the_same_survey() {
+    let point = ReadPoint {
+        task: Task {
+            op: Operation {
+                binding: Binding {
+                    slot: Slot::One,
+                    generation: 1,
+                },
+                serial: 4,
+            },
+            work: Work::Choice,
+        },
+        deadline: 9 * SEC,
+        serial: 7,
+    };
+    let next = ReadPoint {
+        serial: 12,
+        ..point
+    };
+    assert!(point.continued(Some(7), Some(next)));
+    assert!(!point.continued(Some(7), None));
+    assert!(!point.continued(Some(7), Some(point)));
+    assert!(!point.continued(Some(8), Some(next)));
+    assert!(!point.continued(None, Some(next)));
+    for changed in 0..5 {
+        let mut other = next;
+        match changed {
+            0 => other.task.op.binding.generation += 1,
+            1 => other.task.op.binding.slot = Slot::Two,
+            2 => other.task.op.serial += 1,
+            3 => other.task.work = Work::Recheck,
+            _ => other.deadline -= 1,
+        }
+        assert!(!point.continued(Some(7), Some(other)));
+    }
+}
+
+#[test]
+fn no_read_point_can_bridge_a_write_a_queue_or_a_deadline() {
+    let op = Operation {
+        binding: Binding {
+            slot: Slot::Two,
+            generation: 1,
+        },
+        serial: 3,
+    };
+    for work in [
+        Work::Choice,
+        Work::Start,
+        Work::CheckPeer,
+        Work::Recheck,
+        Work::Reconnect,
+        Work::Disconnect,
+        Work::Prepare(bearer::Check::Initial),
+        Work::OldPeer,
+    ] {
+        let task = Task { op, work };
+        let f = Flight {
+            op,
+            stage: Stage::Read(task),
+            deadline: SEC,
+        };
+        let cursor = f.read_point(1, 7).unwrap();
+        assert!(cursor.continued(Some(7), f.read_point(SEC - 1, 8)));
+        assert!(f.read_point(SEC, 8).is_none());
+        assert!(f.read_point(1, 0).is_none());
+        for stage in [
+            Stage::Apply(task),
+            Stage::Offer(task),
+            Stage::Queue(task),
+            Stage::Setup(None),
+            Stage::Switch,
+            Stage::Store(op.binding.slot),
+            Stage::Read(Task {
+                work: Work::Wwan,
+                ..task
+            }),
+        ] {
+            let other = Flight { stage, ..f };
+            assert!(other.read_point(1, 8).is_none());
+        }
+    }
+}

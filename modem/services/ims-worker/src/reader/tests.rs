@@ -194,7 +194,7 @@ fn cold_signal_and_owner_eof_finish_once_unless_input_or_work_is_outstanding() {
             (true, true, false),
             (true, false, true),
         ] {
-            let mut reader = Reader::new(owner, at(1), Memory::default()).unwrap();
+            let mut reader = Reader::new(owner, at(1), Memory::default(), 0).unwrap();
             if partial {
                 reader.frames.feed(b"1 ", |_| unreachable!()).unwrap();
             }
@@ -333,7 +333,7 @@ fn startup_stop_precedes_the_first_reply_and_preserves_a_buffered_command() {
             assert_eq!(pipe.start(&startup).unwrap(), expected);
             if expected {
                 assert_eq!(wire.take(), [frame(owner, "ready 1")]);
-                let mut reader = Reader::new(owner, at(1), Memory::default()).unwrap();
+                let mut reader = Reader::new(owner, at(1), Memory::default(), 0).unwrap();
                 let status = Trace::default();
                 let mut alarm = Alarm::<Timer>::open(false, || unreachable!());
                 supervise(
@@ -399,7 +399,7 @@ fn suspend_at_first_response_or_unknown_receipt_never_restarts_the_same_session(
             let wire = Trace::default();
             let status = Trace::default();
             let mut pipe = Pipe::new(wire.clone(), owner, None).unwrap();
-            let mut reader = Reader::new(owner, at(1), Memory::default()).unwrap();
+            let mut reader = Reader::new(owner, at(1), Memory::default(), 0).unwrap();
             let mut alarm = Alarm::<Timer>::open(false, || unreachable!());
             supervise(
                 owner,
@@ -495,7 +495,7 @@ fn scenario(owner: Binding, receipt: Receipt, stop: Stop, local: bool) {
     let mut pipe =
         Actions::new(wire.clone(), owner, local.then(|| source(&calls, receipt))).unwrap();
     let mut alarm = Alarm::open(local, || Ok(Timer(alarm_log.clone(), OneShot::default())));
-    let mut reader = Reader::new(owner, at(1), Memory::default()).unwrap();
+    let mut reader = Reader::new(owner, at(1), Memory::default(), 0).unwrap();
     let mut diagnostics = Diagnostics(owner, Vec::new());
     supervise(
         owner,
@@ -867,7 +867,7 @@ fn clock_race_retains_signal_and_receipt_without_claiming_wake() {
                 assert_eq!(clock.reads, 1);
                 assert_eq!(alarm.timer().unwrap().reads, 1);
                 assert_eq!(alarm.due(), Some(5));
-                let mut reader = Reader::new(owner, at(1), Memory::default()).unwrap();
+                let mut reader = Reader::new(owner, at(1), Memory::default(), 0).unwrap();
                 reader
                     .receive(
                         at(1),
@@ -994,7 +994,7 @@ pub(crate) fn faults() {
         }
         assert_eq!(wire.0, 2);
         assert_eq!(trace.take(), [HOLD, RELEASE]);
-        let mut reader = Reader::new(owner, at(1), Memory::default()).unwrap();
+        let mut reader = Reader::new(owner, at(1), Memory::default(), 0).unwrap();
         let messages = Trace::default();
         {
             let mut pipe =

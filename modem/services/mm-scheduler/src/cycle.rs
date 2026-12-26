@@ -13,6 +13,8 @@ use a22x_telephony::subscription::LineState;
 #[derive(Clone, Copy, Default)]
 pub struct Sample<'a> {
     pub status: Status,
+    /// Domain of the latest registration report, if individually observed.
+    pub domain: Option<u8>,
     pub act: u8,
     pub scg: u8,
     pub rsrp: Option<i32>,
@@ -61,6 +63,11 @@ pub struct Properties<'a> {
 impl<'a> Sample<'a> {
     fn properties(self, frame: &Frame<'_>, data2: bool) -> Result<Properties<'a>, Error> {
         let reg = self.status.registered.unwrap_or_default() != 0;
+        let packet = self.domain == Some(3)
+            && matches!(self.status.registered, Some(8 | 12))
+            && matches!(self.status.state, Some(2 | 6));
+        let technologies =
+            access::primary_with_ps(frame.primary, reg, packet, self.act, self.scg)?.technologies();
         let up = frame.connected && !self.link_missing;
         let line = match (reg, self.status.state) {
             (false, _) => LineState::Searching,
@@ -80,8 +87,13 @@ impl<'a> Sample<'a> {
             } else {
                 2
             },
-            technologies: access::primary(frame.primary, reg, self.act, self.scg)?.technologies(),
-            quality: signal::primary(Slot::One, line, self.rsrp, self.nr_rsrp).as_tuple(),
+            technologies,
+            quality: if technologies == access::NR {
+                signal::primary(Slot::One, line, self.nr_rsrp, None)
+            } else {
+                signal::primary(Slot::One, line, self.rsrp, self.nr_rsrp)
+            }
+            .as_tuple(),
             registration: match line {
                 LineState::Home => 1,
                 LineState::Roaming => 5,

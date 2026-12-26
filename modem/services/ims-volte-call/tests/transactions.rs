@@ -104,18 +104,203 @@ fn preflight_and_one_way_fallback_gate() {
         .is_empty());
 }
 
+/// Refused in the phone, an INVITE is no news of the registration. A later
+/// copy changes nothing, because the first one is on its way.
+#[test]
+fn an_invite_which_never_left_costs_no_registration() {
+    let (mut call, _) = inviting(PERSIST);
+    assert!(call.invite_only());
+    let out = call.observe(START, Event::InviteNotSent).unwrap();
+    assert_eq!(reports(&out), [Report::Ended(End::NotSent)]);
+    assert!(sent(&out).is_empty() && !call.invite_only());
+
+    let (mut call, _) = inviting(PERSIST);
+    let at = call.deadline_ns().unwrap();
+    assert_eq!(sent(&call.observe(at, Event::Tick).unwrap()).len(), 1);
+    assert!(call.observe(at, Event::InviteNotSent).unwrap().is_empty());
+    let next = call.deadline_ns().unwrap();
+    assert!(next > at);
+    assert_eq!(sent(&call.observe(next, Event::Tick).unwrap()).len(), 1);
+}
+
+fn large_request() -> (Outgoing, Arc<str>) {
+    let (mut call, _) = Outgoing::new(PERSIST, 0, true, Some(NUMBER));
+    let mut path = session();
+    for i in 0..10 {
+        path.routes.push(format!("<sip:hop{i}.example.invalid;lr>"));
+    }
+    call.observe(0, Event::Ready(path)).unwrap();
+    call.observe(START, Event::Tick).unwrap();
+    let out = call.observe(START, Event::Prepared(true)).unwrap();
+    (call, sent_arc(&out).clone())
+}
+
+#[test]
+fn large_invite_uses_a_reliable_path_without_timer_a() {
+    let (mut call, invite) = large_request();
+    assert!(invite.len() > 1300);
+    assert!(invite.contains("\r\nVia: SIP/2.0/TCP [2001:db8::1]:4321;"));
+    assert!(!invite.contains(";rport"));
+    for half_seconds in [1, 3, 7, 15, 19] {
+        assert_eq!(call.deadline_ns(), Some(START + 10 * SECOND));
+        let out = call
+            .observe(START + half_seconds * SECOND / 2, Event::Tick)
+            .unwrap();
+        assert!(out.is_empty());
+    }
+    let out = call.observe(START + 10 * SECOND, Event::Tick).unwrap();
+    assert!(sent(&out).is_empty());
+    assert_eq!(reports(&out), [Report::Ended(End::NoAnswer)]);
+    // It can still be on the way. Nobody is left ringing after that.
+    for (code, request) in [(180, "CANCEL "), (200, "ACK ")] {
+        let (mut call, _) = large_request();
+        call.observe(START + 10 * SECOND, Event::Tick).unwrap();
+        let out = call
+            .observe(START + 40 * SECOND, Event::Response(response(code)))
+            .unwrap();
+        assert!(sent(&out)[0].starts_with(request));
+        assert!(reports(&out).is_empty());
+    }
+}
+
+/// Penny, 23.12.: INVITE at 440.9, no connection and no answer. Seen from the
+/// dialog the clock starts with the INVITE and not with the dialing.
+#[test]
+fn an_answer_after_the_end_of_a_silent_call_leaves_nobody_ringing() {
+    let end = START + 10 * SECOND;
+    for late in [100, 180, 183] {
+        let (mut call, _) = large_request();
+        assert!(call.observe(end - 1, Event::Tick).unwrap().is_empty());
+        let out = call.observe(end, Event::Tick).unwrap();
+        assert_eq!(reports(&out), [Report::Ended(End::NoAnswer)]);
+        assert!(sent(&out).is_empty());
+        let mut at = end + 700 * SECOND / 1000;
+        let out = call.observe(at, Event::Response(response(late))).unwrap();
+        assert_eq!(sent(&out).len(), 1);
+        assert!(sent(&out)[0].starts_with("CANCEL "));
+        // The peer accepts in the same moment: the conversation ends at once.
+        at += SECOND;
+        let out = call.observe(at, Event::Response(response(200))).unwrap();
+        assert!(sent(&out)[0].starts_with("ACK ") && sent(&out)[1].starts_with("BYE "));
+        // Or the CANCEL was in time.
+        let (mut call, _) = large_request();
+        call.observe(end, Event::Tick).unwrap();
+        call.observe(end + 1, Event::Response(response(late)))
+            .unwrap();
+        let out = call.observe(at, Event::Response(response(487))).unwrap();
+        assert_eq!(sent(&out).len(), 1);
+        assert!(sent(&out)[0].starts_with("ACK ") && reports(&out).is_empty());
+    }
+}
+
+#[test]
+fn a_single_100_takes_the_call_out_of_the_silence_limit() {
+    let (mut call, _) = large_request();
+    let at = START + 9 * SECOND;
+    assert!(call
+        .observe(at, Event::Response(response(100)))
+        .unwrap()
+        .is_empty());
+    assert!(call
+        .observe(START + 10 * SECOND, Event::Tick)
+        .unwrap()
+        .is_empty());
+    let out = call
+        .observe(START + 18 * SECOND, Event::Response(response(180)))
+        .unwrap();
+    assert_eq!(reports(&out), [Report::Ringing]);
+}
+
+/// Telekom, 24.12., both phones in a cellar: INVITE at 13.63, 100 at 15.63
+/// and nothing more, because the network looked for the other phone. We sent
+/// CANCEL at 25.65. The second attempt had its 100 after 0.4 s.
+#[test]
+fn a_call_the_network_has_taken_waits_for_the_other_phone() {
+    for trying in [2 * SECOND, 400 * SECOND / 1000] {
+        for found in [11, 45, 170] {
+            let (mut call, _) = large_request();
+            let heard = START + trying;
+            assert!(call
+                .observe(heard, Event::Response(response(100)))
+                .unwrap()
+                .is_empty());
+            // Not a word to the network or to the user until it is found.
+            for second in 1..=found {
+                let out = call.observe(heard + second * SECOND, Event::Tick).unwrap();
+                assert!(out.is_empty(), "{second}");
+            }
+            let at = heard + found * SECOND + 1;
+            let ring = call.observe(at, Event::Response(response(180))).unwrap();
+            assert_eq!(reports(&ring), [Report::Ringing]);
+            // It rings its whole time, however long the search was.
+            assert_eq!(call.deadline_ns(), Some(at + 120 * SECOND + 1));
+        }
+    }
+}
+
+#[test]
+fn a_search_ends_with_timer_c_or_with_the_user() {
+    let trying = || {
+        let (mut call, _) = large_request();
+        call.observe(START, Event::Response(response(100))).unwrap();
+        call
+    };
+    let mut call = trying();
+    let end = START + 180 * SECOND;
+    assert!(call.observe(end, Event::Tick).unwrap().is_empty());
+    let out = call.observe(end + 1, Event::Tick).unwrap();
+    assert!(sent(&out)[0].starts_with("CANCEL "));
+    let out = call
+        .observe(end + SECOND, Event::Response(response(487)))
+        .unwrap();
+    assert_eq!(reports(&out), [Report::Ended(End::NoProgress)]);
+    let mut call = trying();
+    let out = call.observe(START + 30 * SECOND, Event::Hangup).unwrap();
+    assert!(sent(&out)[0].starts_with("CANCEL "));
+    assert_eq!(reports(&out), [Report::Ended(End::Local)]);
+}
+
+#[test]
+fn a_tcp_dialog_keeps_its_transport_for_ack_cancel_and_bye() {
+    for code in [200, 486] {
+        let (mut call, _) = large_request();
+        let out = call
+            .observe(START, Event::Response(response(code)))
+            .unwrap();
+        let requests = sent(&out);
+        assert_eq!(requests.len(), if code == 200 { 2 } else { 1 });
+        for request in requests {
+            assert!(request.contains("\r\nVia: SIP/2.0/TCP "));
+        }
+    }
+    let (mut call, invite) = large_request();
+    call.observe(START, Event::Response(response(180))).unwrap();
+    let out = call.observe(START, Event::Hangup).unwrap();
+    let via = invite
+        .lines()
+        .find(|line| line.starts_with("Via:"))
+        .unwrap();
+    assert!(sent(&out)
+        .iter()
+        .any(|text| text.starts_with("CANCEL ") && text.contains(via)));
+}
+
 #[test]
 fn no_answer_resends_only_the_original_transaction() {
     for mode in [Mode::Standalone, PERSIST] {
         let (mut call, invite) = inviting(mode);
+        assert!(invite.contains("\r\nVia: SIP/2.0/UDP "));
         assert!(invite.starts_with("INVITE tel:+12025550123 SIP/2.0\r\n"));
         assert!(invite.contains("CSeq: 1 INVITE\r\n"));
-        for _ in 0..3 {
+        let (limit, repeats) = if mode == PERSIST { (10, 4) } else { (32, 6) };
+        for half_seconds in [1, 3, 7, 15, 31, 63].into_iter().take(repeats) {
             let due = call.deadline_ns().unwrap();
+            assert_eq!(due, START + half_seconds * SECOND / 2);
             assert!(call.observe(due - 1, Event::Tick).unwrap().is_empty());
             let retry = call.observe(due, Event::Tick).unwrap();
             assert!(Arc::ptr_eq(&invite, sent_arc(&retry)));
         }
+        assert_eq!(call.deadline_ns(), Some(START + limit * SECOND));
         let out = call
             .observe(call.deadline_ns().unwrap(), Event::Tick)
             .unwrap();
@@ -130,26 +315,74 @@ fn no_answer_resends_only_the_original_transaction() {
 }
 
 #[test]
-fn delayed_silence_checks_the_final_response_window_before_ringback() {
+fn delayed_ticks_never_catch_up_or_postpone_the_absolute_deadline() {
+    let (mut call, original) = inviting(PERSIST);
+    for offset in [2, 4, 9] {
+        let out = call.observe(START + offset * SECOND, Event::Tick).unwrap();
+        assert_eq!(sent(&out).len(), 1);
+        assert!(Arc::ptr_eq(&original, sent_arc(&out)));
+    }
+    let at = START + 10 * SECOND;
+    let end = call.observe(at, Event::Tick).unwrap();
+    assert_eq!(reports(&end), [Report::Ended(End::NoAnswer)]);
+    assert!(sent(&end).is_empty());
+    assert_eq!(call.phase(), Phase::Detached);
+    let late = call
+        .observe(at + 1, Event::Response(response(200)))
+        .unwrap();
+    assert!(sent(&late)[0].starts_with("ACK "));
+    assert!(sent(&late)[1].starts_with("BYE "));
+    assert_eq!(late.len(), 2);
+    let repeat = call
+        .observe(at + 2, Event::Response(response(200)))
+        .unwrap();
+    assert_eq!(sent(&repeat).len(), 1);
+    assert!(sent(&repeat)[0].starts_with("ACK "));
+    assert!(call
+        .observe(START + 64 * SECOND, Event::Tick)
+        .unwrap()
+        .is_empty());
+    assert_eq!(call.phase(), Phase::Done);
+}
+
+#[test]
+fn delayed_trying_stops_retries_without_renewing_progress_on_duplicates() {
+    let (mut call, _) = inviting(PERSIST);
+    let at = START + 8 * SECOND;
+    for delay in [0, 3, 6] {
+        let out = call
+            .observe(at + delay * SECOND, Event::Response(response(100)))
+            .unwrap();
+        assert!(out.is_empty());
+        assert_eq!(call.deadline_ns(), Some(at + 180 * SECOND + 1));
+    }
+    let ring = call
+        .observe(at + 7 * SECOND, Event::Response(response(180)))
+        .unwrap();
+    assert_eq!(reports(&ring), [Report::Ringing]);
+    assert!(call
+        .observe(START + 32 * SECOND, Event::Tick)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn silence_ends_before_the_shortest_ringback_and_keeps_the_late_reply_path() {
     let mode = Mode::Persistent {
         ringback_secs: 20,
         multi: false,
     };
-    for (fourth_at, result) in [
-        (6 * SECOND, End::NoAnswer),
-        (18 * SECOND + SECOND / 2, End::NoAnswer),
-        (19 * SECOND, End::Local),
-    ] {
+    for fourth_at in [6 * SECOND, 8 * SECOND + SECOND / 2, 9 * SECOND] {
         let (mut call, original) = inviting(mode);
         for offset in [2 * SECOND, 4 * SECOND, fourth_at] {
             let sent = call.observe(START + offset, Event::Tick).unwrap();
             assert!(Arc::ptr_eq(&original, sent_arc(&sent)));
         }
-        let late = START + 20 * SECOND + 1;
+        let late = START + 10 * SECOND;
         let out = call.observe(late, Event::Tick).unwrap();
-        assert_eq!(reports(&out), [Report::Ended(result)]);
+        assert_eq!(reports(&out), [Report::Ended(End::NoAnswer)]);
         assert!(sent(&out).is_empty());
-        assert_eq!(call.phase(), Phase::Done);
+        assert_eq!(call.phase(), Phase::Detached);
         assert!(call.observe(late + SECOND, Event::Tick).unwrap().is_empty());
     }
 }
@@ -239,7 +472,7 @@ fn stalled_or_rejected_setup_never_redials() {
     ] {
         let (mut call, _) = inviting(PERSIST);
         call.observe(START, Event::Response(response(100))).unwrap();
-        assert_eq!(call.deadline_ns(), Some(START + 10 * SECOND + 1));
+        assert_eq!(call.deadline_ns(), Some(START + 180 * SECOND + 1));
         let at = call.deadline_ns().unwrap();
         let cancel = call.observe(at, Event::Tick).unwrap();
         assert!(sent(&cancel)[0].starts_with("CANCEL "));
@@ -281,7 +514,7 @@ fn original_transaction_survives_path_change() {
     let ack = call.observe(START, Event::Response(response(486))).unwrap();
     for packet in [sent(&cancel)[0], sent(&ack)[0]] {
         assert!(packet.contains("]:4321;branch=z9hG4bK123;"));
-        assert!(packet.contains("Security-Verify: synthetic"));
+        assert!(packet.contains("Security-Verify: s\r\n"));
         assert!(!packet.contains("Require: sec-agree"));
         assert!(packet.contains("Route: <sip:[2001:db8::2]:5060;lr>"));
     }
@@ -1010,7 +1243,63 @@ fn any_other_answer_or_silence_keeps_the_call_and_probes_again() {
 fn our_own_session_refresh_needs_no_probe() {
     let mut call = active_without_own_refresh(PERSIST, Some("90;refresher=uac"));
     assert_eq!(call.deadline_ns(), Some(START + 45 * 1_000_000_000 + 1));
-    let out = call.observe(START + 45 * 1_000_000_000 + 1, Event::Tick).unwrap();
+    let out = call
+        .observe(START + 45 * 1_000_000_000 + 1, Event::Tick)
+        .unwrap();
     assert!(sent(&out)[0].starts_with("UPDATE "));
     assert!(!sent(&out).iter().any(|p| p.starts_with("OPTIONS ")));
+}
+
+#[test]
+fn an_ipv4_session_writes_ipv4_and_takes_no_other_audio_endpoint() {
+    let ip = |v: &str| v.parse::<std::net::Ipv6Addr>().unwrap();
+    let four = || Session {
+        me: ip("::ffff:10.20.30.40"),
+        pcscf: ip("::ffff:10.0.0.5"),
+        contact: "<sip:caller@10.20.30.40:4321>".into(),
+        ..session()
+    };
+    let invite = |session: Session| {
+        let (mut call, _) = Outgoing::new(PERSIST, 0, true, Some(NUMBER));
+        call.observe(0, Event::Ready(session)).unwrap();
+        call.observe(START, Event::Tick).unwrap();
+        let out = call.observe(START, Event::Prepared(true)).unwrap();
+        let text = sent_arc(&out).to_string();
+        (call, text)
+    };
+    let (_, six) = invite(session());
+    let (mut call, text) = invite(four());
+    // Exactly the addresses differ, and the length of the body with them.
+    let body = |s: &str| s.split_once("\r\n\r\n").unwrap().1.len();
+    let expected = six
+        .replace("IP6 2001:db8::1", "IP4 10.20.30.40")
+        .replace(
+            "<sip:caller@[2001:db8::1]>",
+            "<sip:caller@10.20.30.40:4321>",
+        )
+        .replace("[2001:db8::1]", "10.20.30.40")
+        .replace("[2001:db8::2]", "10.0.0.5")
+        .replace(
+            &format!("Content-Length: {}", body(&six)),
+            &format!("Content-Length: {}", body(&text)),
+        );
+    assert_eq!(text, expected);
+    let far = (ip("::ffff:192.0.2.8"), 4568);
+    let answer = Response {
+        remote: Some(far),
+        ..answered()
+    };
+    let out = call.observe(START, Event::Response(answer)).unwrap();
+    assert!(out
+        .iter()
+        .any(|i| matches!(i, Intent::StartMedia { remote, .. } if *remote == far)));
+    for (session, remote) in [(four(), endpoint()), (session(), far)] {
+        let (mut call, _) = invite(session);
+        let answer = Response {
+            remote: Some(remote),
+            ..answered()
+        };
+        let out = call.observe(START, Event::Response(answer)).unwrap();
+        assert!(!out.iter().any(|i| matches!(i, Intent::StartMedia { .. })));
+    }
 }

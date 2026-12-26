@@ -3,6 +3,28 @@ use a22x_profile_policy::*;
 const EMPTY: &[u8] = b"<empty/>";
 
 #[test]
+fn malformed_fields_cannot_borrow_digits_from_the_other_component() {
+    // Either concatenation would otherwise produce a plausible home network.
+    let mbpi = br#"<list>
+        <network-id mcc="00" mnc="101"/>
+        <network-id mcc="0010" mnc="02"/>
+        <network-id mnc="00103"/>
+        <network-id mcc="00104"/>
+        <network-id mcc="001" mnc="05"/>
+    </list>"#;
+    let android = br#"<apns>
+        <apn mcc="0" mnc="01001"/>
+        <apn mcc="0010" mnc="3"/>
+        <apn mcc="001" mnc="006"/>
+    </apns>"#;
+    let keys = networks(mbpi, android, Some(&["00107"])).unwrap();
+    assert_eq!(
+        keys.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+        ["001006", "00105", "00107"]
+    );
+}
+
+#[test]
 fn combines_exact_tags_and_index_keys_preserving_leading_zeroes() {
     let mbpi = br#"<?xml version="1.0"?>
     <catalogue>

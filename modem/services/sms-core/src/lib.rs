@@ -19,6 +19,9 @@ use a22x_telephony::{
 };
 use std::collections::{BTreeSet, VecDeque};
 
+/// TS 24.011 TR1M, the longest wait for a submission report, is 45 s. The
+/// margin covers the modem's own retransmissions.
+pub const QUARANTINE_NS: u64 = 300_000_000_000;
 pub const TIMEOUT_NS: u64 = 30_000_000_000;
 
 /// Take a passive snapshot just before issuing a request. The caller must
@@ -148,6 +151,8 @@ pub struct State {
     skipped_references: u8,
     adjusted: Option<sms_submit::Submission>,
     uncertain: [Option<Ticket>; 2],
+    // Until when a lane with a lost reply takes no further Send.
+    fenced_until: [Option<u64>; 2],
     last_ns: u64,
     last_serial: u64,
 }
@@ -204,6 +209,41 @@ impl State {
         } else {
             Ok(())
         }
+    }
+
+    /// The lane alone: the other SIM has its own replies.
+    pub fn require_lane(&self, slot: Slot) -> Result<(), Error> {
+        if self.uncertain(slot) {
+            Err(Error::WrongState)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Call on a healthy transport only. The unknown result stays with its
+    /// own request: the backend is freed at once, and the lane which lost the
+    /// reply takes no Send until no reply to it can still be outstanding, so
+    /// a late one cannot be matched to a later request.
+    pub fn release_uncertain(&mut self, core: &mut Backend, now_ns: u64) -> Result<(), Error> {
+        for slot in Slot::ALL {
+            let lane = slot as usize;
+            let Some(ticket) = self.uncertain[lane] else {
+                self.fenced_until[lane] = None;
+                continue;
+            };
+            if core.unresolved() == Some(ticket) {
+                core.abandon_sms(ticket)?;
+            }
+            match self.fenced_until[lane] {
+                None => self.fenced_until[lane] = Some(now_ns.saturating_add(QUARANTINE_NS)),
+                Some(until) if now_ns >= until => {
+                    self.uncertain[lane] = None;
+                    self.fenced_until[lane] = None;
+                }
+                Some(_) => (),
+            }
+        }
+        Ok(())
     }
 
     /// Take one callback. A partial iteration cannot discard the others.
@@ -574,6 +614,36 @@ impl State {
             return Err(Error::Stale);
         }
         self.interrupt(core, issued.ticket.owner(), now_ns)
+    }
+
+    /// The network's word about a part which did not go through the modem.
+    /// Some carries the reference of the accepted part, None a refusal.
+    pub fn settle(
+        &mut self,
+        core: &mut Backend,
+        issued: Issued,
+        accepted: Option<u8>,
+        now_ns: u64,
+    ) -> Result<Step, Error> {
+        if self.issued(core) != Some(issued) {
+            return Err(Error::Stale);
+        }
+        self.clock(now_ns)?;
+        let phase = self.phase();
+        let step = self
+            .protocol
+            .settle(core, issued.ticket, accepted, now_ns)?;
+        self.handle(step, phase);
+        Ok(step)
+    }
+
+    /// The unknown part of this lane was never given to the modem. No late
+    /// reply can be matched to a later request, so the lane needs no pause.
+    /// Its own result stays unknown.
+    pub fn no_late_reply(&mut self, slot: Slot) {
+        if self.uncertain(slot) {
+            self.fenced_until[slot as usize] = Some(0);
+        }
     }
 
     /// Match only the original card generation. Other commands are left for

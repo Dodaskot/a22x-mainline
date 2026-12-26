@@ -91,6 +91,17 @@ impl Live {
     }
 }
 
+impl super::State {
+    /// A hold toggle may resume the other leg. Evaluate the live route as
+    /// Manager::begin does, leaving the structural can_hold query intact.
+    pub fn can_change_hold(&self, id: Id, local_audio_ready: bool, tone_on: bool) -> bool {
+        !tone_on
+            && self.leg(id).is_some()
+            && self.can_hold()
+            && self.live().admits(Manage::HoldAndAccept, local_audio_ready)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Operation {
     before: Live,
@@ -468,5 +479,25 @@ impl Manager {
             }
         }
         None
+    }
+}
+
+impl super::State {
+    /// Live CS counterpart for an addressed waiting-call answer. This is a
+    /// read-only UI hint. The normal management checks still run on submit.
+    pub fn waiting_peer(&self, owner: Binding, waiting: Id, gate: super::Gate) -> Option<Id> {
+        let live = self.live();
+        if self.binding != Some(owner)
+            || !self.multi
+            || self.manager.busy()
+            || self.flight.is_some()
+            || !gate.available()
+            || gate.tone_on
+            || live.get(Phase::Waiting)?.id != waiting
+            || !live.admits(Manage::HoldAndAccept, gate.local_audio_ready)
+        {
+            return None;
+        }
+        Some(live.get(Phase::Active)?.id)
     }
 }

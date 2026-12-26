@@ -31,7 +31,7 @@ const RETIRE_ARGS: &[u8] =
 const MM_UNIT: &str = "/run/systemd/system/a22x-modemd.service";
 const OWNER_UNIT: &str = "/run/systemd/system/a22x-ofono.service";
 const LOCK: &str = "/run/a22x-selector.lock";
-const MAX_ELF: u64 = 4 << 20;
+const MAX_ELF: u64 = 6 << 20;
 const MM_DROP: &str = "/run/systemd/system/a22x-modemd.service.d/00-a22x-boot-layout.conf";
 const UNITS: [(&str, &str); 3] = [
     (

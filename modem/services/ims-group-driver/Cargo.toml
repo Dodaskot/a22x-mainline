@@ -9,6 +9,7 @@ description = "Bound IMS call group handoff and strict media plan adapter"
 
 [dependencies]
 a22x-ims-adapters = { path = "../ims-worker/adapters", default-features = false }
+a22x-ims-mo-driver = { path = "../ims-mo-driver", default-features = false }
 
 [dev-dependencies]
 a22x-ims-multi = { path = "../ims-multi", default-features = false }

@@ -382,3 +382,189 @@ fn lost_grant_or_drift_cannot_dispatch_or_reuse_a_ticket() {
         assert!(!p.uncertain());
     }
 }
+
+/// In DSDS the SIM without data is often not attached for packets, above
+/// all a roaming SIM on 2G. Its data can only move back with its home and
+/// access point, so both stay known without the packet registration. The
+/// manual policy and the initial profile still wait for it.
+#[test]
+fn the_home_and_access_point_of_sim1_stay_while_it_is_not_attached() {
+    let rev = Arc::new(());
+    let (mut p, peer, data) = resolved();
+    let t = now(data.t + STEP);
+    let mut s = manual(&peer, &rev, false);
+    s.inputs.override_exists = false;
+    s.radio.packet = 1;
+    assert!(p.advance(s, t, true, true).unwrap().is_none());
+    assert!(p.confirmed_home(OWNER).is_some());
+    assert!(p.checked(OWNER, RUN, INPUTS, true).is_some());
+    assert!(p.pending.is_none());
+}
+
+/// The home code from SIM1's own files is taken only when the modem's
+/// lookup has none (here: SIM1 not attached, so it cannot start), only for
+/// the same card, and never in place of a lookup result.
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[test]
+fn sim1_takes_the_home_of_its_own_files_only_without_a_lookup_result() {
+    let rev = Arc::new(());
+    let (_, peer, data) = resolved();
+    let detached = |t| {
+        let mut s = manual(&peer, &rev, false);
+        s.inputs.override_exists = false;
+        s.radio.packet = 1;
+        let _ = t;
+        s
+    };
+    let mut p = Primary::default();
+    p.bind(OWNER, RUN, 3).unwrap();
+    let _ = p.advance(detached(0), now(data.t + STEP), true, true);
+    assert!(p.confirmed_home(OWNER).is_none());
+    let home = profile::Home::new("00101").unwrap();
+    // The code of another card is never taken.
+    let other = Binding {
+        generation: OWNER.generation + 1,
+        ..OWNER
+    };
+    p.card_home(other, home);
+    assert!(p.take_card_home().is_none());
+    p.card_home(OWNER, home);
+    assert!(p.take_card_home().is_some());
+    assert!(p.take_card_home().is_none());
+    let _ = p.advance(detached(1), now(data.t + 2 * STEP), true, true);
+    assert_eq!(
+        p.confirmed_home(OWNER)
+            .map(|h| h.as_str().to_owned())
+            .as_deref(),
+        Some("00101")
+    );
+    // A line whose lookup gave a home keeps it.
+    let (mut p, _, _) = resolved();
+    p.card_home(OWNER, profile::Home::new("00102").unwrap());
+    assert!(p.take_card_home().is_none());
+}
+
+#[test]
+fn automatic_home_and_a_blank_template_do_not_grant_session_loss() {
+    // All profile inputs and the identity come from the in-memory HOME fixture.
+    let blank = "type=0x06 apn= auth=0x00 user_len=0 pass_len=0 pending=0 set=0 reopen=0\n";
+    let (mut p, peer, data) = resolved();
+    let t = now(data.t + STEP);
+    let automatic = || Sample {
+        proof: Some(pair(3)),
+        ..sample(&peer)
+    };
+    // In production the return-switch observer sees the template, while the
+    // profile owner only receives the policy. There is no session grant.
+    let observed = read(blank).unwrap().control;
+    assert!(p.advance(automatic(), t, true, false).unwrap().is_none());
+    assert!(p.pending.is_none());
+    let selected = p.checked(OWNER, RUN, INPUTS, true).unwrap();
+    assert!(selected.fields().2.is_none());
+    assert!(observed.network_default());
+    assert!(!observed.matches_apn(&selected));
+    // A valid APN is only an encodable candidate, never an AuthorizedApnSet.
+    assert!(a22x_n084_io::ApnSet::from_fields(selected.fields(), false).is_ok());
+    let manual = primary::Inputs {
+        override_exists: true,
+        ..INPUTS
+    };
+    assert!(p.checked(OWNER, RUN, manual, true).is_none());
+    assert!(!p.profile.initial_pending());
+
+    // Feeding the same readback into the generic, dormant planner would
+    // create a mutating ticket even without a session grant. It cannot be
+    // admitted by the service's HOME-only writer. Never dispatch it here.
+    let mut hypothetical = automatic();
+    hypothetical.control = Some(observed);
+    assert!(p
+        .advance(hypothetical, now(data.t + 2 * STEP), true, false)
+        .unwrap()
+        .is_none());
+    let ticket = p.pending.unwrap();
+    assert!(matches!(ticket.step, Step::Profile(t) if t.effect() == primary::Effect::Set));
+    assert!(ticket.mutating() && !ticket.begin());
+}
+
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[test]
+fn failed_drain_rejoins_only_a_later_verified_read_of_the_same_card() {
+    let (mut p, peer, mut data) = inspect();
+    begin(&mut p, &peer, &mut data, Outcome::Confirmed).unwrap();
+    data.serial = 1;
+    data.phase = 4;
+    assert!(step(&mut p, &peer, &mut data).is_err());
+    assert!(p.uncertain());
+    let home = profile::Home::new("00101").unwrap();
+    p.card_home(OWNER, home);
+    assert!(p.take_card_home().is_none());
+    assert!(p.abandon_reading());
+    assert!(p.take_card_home().is_some());
+    assert!(!p.recovered_for(OWNER, RUN, 3));
+    step(&mut p, &peer, &mut data).unwrap();
+    assert!(p.recovered_for(OWNER, RUN, 3));
+    assert!(!p.recovered_for(OWNER, RUN + 1, 3));
+    assert!(!p.recovered_for(OWNER, RUN, 4));
+    let replacement = Binding {
+        generation: OWNER.generation + 1,
+        ..OWNER
+    };
+    assert!(!p.recovered_for(replacement, RUN, 3));
+    assert!(!p.reading() && p.pending.is_none());
+    assert!(!p.preparing_begin());
+    p.interrupt(OWNER).unwrap();
+    assert!(!p.recovered_for(OWNER, RUN, 3));
+    assert!(p.card_home.is_none());
+    let (p, _, _) = resolved();
+    assert!(!p.recovered_for(OWNER, RUN, 3));
+}
+
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[test]
+fn primary_home_after_peer_renewal_needs_independent_matching_card_evidence() {
+    let (mut p, peer, mut data) = resolved();
+    let home = p.confirmed_home(OWNER).unwrap();
+    let other = Binding {
+        generation: OWNER.generation + 1,
+        ..OWNER
+    };
+    assert!(!p.recovered_for(OWNER, RUN, 3));
+    p.card_home(other, home);
+    assert!(!p.recovered_for(OWNER, RUN, 3));
+    p.card_home(OWNER, profile::Home::new("00102").unwrap());
+    assert!(!p.recovered_for(OWNER, RUN, 3));
+    assert!(p.confirmed_home(OWNER) == Some(home));
+    p.card_home(OWNER, home);
+    assert!(p.recovered_for(OWNER, RUN, 3));
+    assert!(!p.recovered_for(other, RUN, 3));
+    assert!(!p.recovered_for(OWNER, RUN + 1, 3));
+    assert!(!p.recovered_for(OWNER, RUN, 4));
+    // The pair is sampled again without repeating a modem lookup.
+    step(&mut p, &peer, &mut data).unwrap();
+    assert!(p.recovered_for(OWNER, RUN, 3));
+    assert!(!p.reading() && !p.preparing_begin() && p.pending.is_none());
+    p.interrupt(OWNER).unwrap();
+    assert!(!p.recovered_for(OWNER, RUN, 3));
+}
+
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[test]
+fn an_early_card_home_waits_while_the_modem_lookup_is_in_flight() {
+    let (mut p, peer, mut data) = inspect();
+    begin(&mut p, &peer, &mut data, Outcome::Confirmed).unwrap();
+    assert!(p.reading());
+    let home = profile::Home::new("00101").unwrap();
+    p.card_home(OWNER, home);
+    assert!(p.take_card_home().is_none());
+    assert!(p.reading() && p.confirmed_home(OWNER).is_none());
+    // Loss of access to the pending read consumes the modem attempt.
+    assert!(p.abandon_reading());
+    assert_eq!(p.tries, u8::MAX);
+    assert!(p.take_card_home().is_some());
+    assert!(!p.recovered_for(OWNER, RUN, 3));
+    step(&mut p, &peer, &mut data).unwrap();
+    assert!(p.recovered_for(OWNER, RUN, 3));
+    assert!(!p.reading() && !p.preparing_begin());
+    assert!(p.pending.is_none());
+    assert_eq!(p.tries, u8::MAX);
+}

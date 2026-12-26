@@ -2,7 +2,7 @@
 //! The private action stream also authenticates the binding in every frame.
 use super::*;
 use a22x_ims_ussi::wire as ussi;
-use a22x_ims_worker::wire::{positive, Control, MAX_COMMANDS, MAX_LINE};
+use a22x_ims_worker::wire::{address, positive, Control, MAX_COMMANDS, MAX_LINE};
 use a22x_ussd_core as mm;
 
 pub fn validate_frame(line: String) -> Result<String, Error> {
@@ -14,6 +14,15 @@ pub fn validate_frame(line: String) -> Result<String, Error> {
 fn number(s: &str) -> bool {
     let digits = s.strip_prefix('+').unwrap_or(s);
     (1..=32).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+}
+/// A caller without a usable number stays anonymous but keeps its mark.
+fn reported(text: &str) -> Option<String> {
+    let (caller, forwarded) = crate::caller(Some(text));
+    let known = caller.filter(|n| number(n));
+    let mark = |on, text| if on { text } else { "" };
+    let conference = mark(crate::conference(Some(text)), crate::CONFERENCE);
+    let forwarded = mark(forwarded, crate::FORWARDED);
+    Some(format!("{}{conference}{forwarded}", known.unwrap_or(""))).filter(|t| !t.is_empty())
 }
 fn detail(s: &str) -> bool {
     (1..=48).contains(&s.len())
@@ -36,13 +45,14 @@ fn bit(value: &str) -> Result<bool, Error> {
 
 impl LegKey {
     pub fn valid(self) -> bool {
-        matches!(self.position, 1 | 2) && (1..1_000_000_000_000_000_000).contains(&self.serial)
+        matches!(self.position, 1..=3) && (1..1_000_000_000_000_000_000).contains(&self.serial)
     }
     fn parse(value: &str) -> Result<Self, Error> {
         let (p, v) = value.split_once('-').ok_or(Error::Protocol)?;
         let position = match p {
             "1" => 1,
             "2" => 2,
+            "3" => 3,
             _ => return Err(Error::Protocol),
         };
         let key = Self {
@@ -68,6 +78,9 @@ impl LegState {
             Self::Active => "active",
             Self::Waiting => "waiting",
             Self::Held => "held",
+            Self::Dialing => "dialing",
+            Self::Alerting => "alerting",
+            Self::Joined => "joined",
             Self::Ended => "ended",
             Self::Failed => "failed",
         }
@@ -155,6 +168,8 @@ pub fn command(cmd: &Command<'_>, serial: u64, now_ns: u64) -> Result<String, Er
         Command::Hangup => "hangup".into(),
         Command::EnableMulti => "multi enable".into(),
         Command::DropAll => "multi drop-all".into(),
+        Command::DialLeg(n) if number(n) => format!("multi dial {n}"),
+        Command::Join(uri) if address(uri) => format!("multi join {uri}"),
         Command::Multi { action, key } if key.valid() => {
             format!("multi {} {}-{}", action.name(), key.position, key.serial)
         }
@@ -165,7 +180,9 @@ pub fn command(cmd: &Command<'_>, serial: u64, now_ns: u64) -> Result<String, Er
 fn report(value: &Report<'_>) -> Result<String, Error> {
     Ok(match value {
         Report::Incoming(None) => "incoming".into(),
-        Report::Incoming(Some(n)) if number(n) => format!("incoming {n}"),
+        Report::Incoming(Some(n)) if reported(n).as_deref() == Some(*n) => {
+            format!("incoming {n}")
+        }
         Report::Progress => "progress".into(),
         Report::Ringing => "ringing".into(),
         Report::Active => "active".into(),
@@ -174,6 +191,7 @@ fn report(value: &Report<'_>) -> Result<String, Error> {
             format!("fallback {}", f.name())
         }
         Report::MultiDone => "multi done".into(),
+        Report::MultiRefused(cause) if detail(cause) => format!("multi refused {cause}"),
         Report::Leg {
             key,
             state,
@@ -224,6 +242,7 @@ pub fn observation(owner: Binding, event: &Observation<'_>) -> Result<String, Er
                 (Kind::Withdraw, ResultOf::Withdrawn) => "withdrawn".into(),
                 (Kind::Confirm, ResultOf::Confirmed) => "confirmed".into(),
                 (_, ResultOf::Refused) => "refused".into(),
+                (Kind::Refresh, ResultOf::Later) => "later".into(),
                 (_, ResultOf::Unknown) => "unknown".into(),
                 _ => return Err(Error::InvalidArgs),
             };
@@ -310,7 +329,7 @@ pub fn legacy(line: &str) -> Result<EventKind, Error> {
         "registered" if args.is_empty() => EventKind::Registered,
         "unregistered" if args == "crashed" => EventKind::Fault(Fault::WorkerCrash),
         "unregistered" => EventKind::Unregistered(reason(args)?),
-        "incoming" => EventKind::Incoming(number(args).then(|| args.to_owned())),
+        "incoming" => EventKind::Incoming(reported(args)),
         "active" if args.is_empty() => EventKind::Active,
         "ended" if detail(args) => EventKind::Ended(args.into()),
         "out" => {
@@ -322,6 +341,9 @@ pub fn legacy(line: &str) -> Result<EventKind, Error> {
         }
         "multi" if args == "ready" => EventKind::MultiReady,
         "multi" if args == "done" => EventKind::MultiDone,
+        "multi" if args.strip_prefix("refused ").is_some_and(detail) => {
+            EventKind::MultiRefused(args[8..].into())
+        }
         "multi" => {
             let (key, rest) = split(args)?;
             let (status, value) = rest
@@ -331,6 +353,9 @@ pub fn legacy(line: &str) -> Result<EventKind, Error> {
                 "active" => LegState::Active,
                 "held" => LegState::Held,
                 "waiting" => LegState::Waiting,
+                "dialing" => LegState::Dialing,
+                "alerting" => LegState::Alerting,
+                "joined" => LegState::Joined,
                 "failed" => LegState::Failed,
                 "ended" => LegState::Ended,
                 _ => return Err(Error::Protocol),
@@ -394,6 +419,12 @@ fn voice(line: &str) -> Result<Voice, Error> {
                 }
                 "incoming" => Voice::Incoming { multi: bit(value)? },
                 "removed" => Voice::BindingRemoved(loss(value)?),
+                "multi"
+                    if value.strip_prefix("dial ").is_some_and(number)
+                        || value.strip_prefix("join ").is_some_and(address) =>
+                {
+                    Voice::Multi(value.into())
+                }
                 "multi" => {
                     let (op, key) = split(value)?;
                     LegKey::parse(key)?;
@@ -557,4 +588,54 @@ fn registration(owner: Binding, body: &str) -> Result<Action, Error> {
         return Err(Error::Protocol);
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod caller_tests {
+    use super::*;
+
+    #[test]
+    fn a_forwarded_caller_keeps_its_mark_with_or_without_a_number() {
+        for (text, number, forwarded) in [
+            ("456", Some("456"), false),
+            ("+456;forwarded", Some("+456"), true),
+            (";forwarded", None, true),
+        ] {
+            let line = report(&Report::Incoming(Some(text))).unwrap();
+            assert_eq!(line, format!("incoming {text}"));
+            let Ok(EventKind::Incoming(seen)) = legacy(&line) else {
+                panic!("an incoming call");
+            };
+            assert_eq!(crate::caller(seen.as_deref()), (number, forwarded));
+        }
+        for (text, number, forwarded) in [
+            ("456;conference", Some("456"), false),
+            (";conference", None, false),
+            ("+456;conference;forwarded", Some("+456"), true),
+        ] {
+            let line = report(&Report::Incoming(Some(text))).unwrap();
+            let Ok(EventKind::Incoming(seen)) = legacy(&line) else {
+                panic!("an incoming call");
+            };
+            assert_eq!(seen.as_deref(), Some(text));
+            assert_eq!(crate::caller(seen.as_deref()), (number, forwarded));
+            assert!(crate::conference(seen.as_deref()));
+        }
+        assert!(!crate::conference(Some("456;forwarded")) && !crate::conference(None));
+        // Damaged text never reaches MM, but the mark is no part of it.
+        for (line, seen) in [
+            ("incoming", None),
+            ("incoming hidden", None),
+            ("incoming 456;other", None),
+            ("incoming 456;forwarded;forwarded", Some(";forwarded")),
+            ("incoming hidden;forwarded", Some(";forwarded")),
+        ] {
+            let Ok(EventKind::Incoming(value)) = legacy(line) else {
+                panic!("an incoming call");
+            };
+            assert_eq!(value.as_deref(), seen, "{line}");
+        }
+        assert!(report(&Report::Incoming(Some("hidden;forwarded"))).is_err());
+        assert!(report(&Report::Incoming(Some(""))).is_err());
+    }
 }

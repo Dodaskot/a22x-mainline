@@ -60,6 +60,12 @@ impl Controller {
     pub(crate) fn settled(&self, lines: [(Binding, bool); 2]) -> bool {
         !self.failed && settled(self.profile_ports(), lines)
     }
+
+    /// The same for one line, whatever the other one waits for.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn settled_on(&self, (owner, visible): (Binding, bool)) -> bool {
+        !self.failed && self.profile_ports()[owner.slot as usize].quiet(owner, visible)
+    }
 }
 
 #[cfg(any(test, all(feature = "service", not(feature = "guest"))))]

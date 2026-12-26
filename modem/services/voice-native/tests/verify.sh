@@ -34,6 +34,8 @@ print(path)
 PY
 )
 python3 -IB tests/isolated_elf.py "$binary" "${qemu[@]}"
+# The workers start this ELF again by its path, which needs the native target.
+[ ${#qemu[@]} -gt 0 ] || python3 -IB tests/ear_session.py "$binary"
 stat -c 'ELF bytes %s mode %a' "$binary"
 sha256sum Cargo.lock "$binary"
 readelf -W -h "$binary" | grep -E 'Type:|Machine:'

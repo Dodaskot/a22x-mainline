@@ -132,7 +132,7 @@ fn entropy_failure_retires_the_dialog_without_publication_or_retry() {
 #[test]
 fn rejected_early_submission_releases_one_private_dialog_and_no_call() {
     for slot in Slot::ALL {
-        for stage in [100, 180, 5] {
+        for stage in [100, 180] {
             let b = binding(slot);
             let mut ports = registered(false, false);
             let mut t = offered(b, &request("INVITE"));
@@ -168,16 +168,6 @@ fn rejected_early_submission_releases_one_private_dialog_and_no_call() {
                             Outcome::Confirmed
                         };
                         queue.extend(send(&mut t, &mut ports, Input::Delivery { key, outcome }));
-                    }
-                    Output::Cp(i) if i.command == cp::Command::CallList => {
-                        assert_eq!(stage, 5);
-                        assert!(!failed);
-                        assert_eq!(i.wait, cp::Wait::Immediate);
-                        queue.extend(send(
-                            &mut t,
-                            &mut ports,
-                            Input::Cp(cp::Event::SendFailed(i.token)),
-                        ));
                     }
                     Output::Cp(i) => {
                         assert!(!failed);
@@ -220,6 +210,90 @@ fn rejected_early_submission_releases_one_private_dialog_and_no_call() {
                 }]
             ));
         }
+    }
+}
+
+/// The call list only describes the call. Its owner refuses it before each
+/// write: the caller is shown all the same, and the gap is on record.
+#[test]
+fn an_unsent_call_list_is_tried_five_times_and_the_call_is_still_offered() {
+    for slot in Slot::ALL {
+        let b = binding(slot);
+        let mut ports = registered(false, false);
+        let mut t = offered(b, &request("INVITE"));
+        let mut queue: VecDeque<_> = send(
+            &mut t,
+            &mut ports,
+            command(b, Voice::Incoming { multi: false }),
+        )
+        .into();
+        let mut codes = vec![];
+        let mut refused = vec![];
+        let (mut declined, mut offers) = (0, 0);
+        for _ in 0..64 {
+            let Some(effect) = queue.pop_front() else {
+                match t.d.deadline_ns() {
+                    Some(at) if at <= t.now + SECOND => t.now = t.now.max(at),
+                    _ => break,
+                }
+                queue.extend(send(&mut t, &mut ports, Input::Tick));
+                continue;
+            };
+            ports.observe(&effect).unwrap();
+            match effect {
+                Output::Send {
+                    key,
+                    transmission: Transmission::Packet { text, .. },
+                    ..
+                } => {
+                    // Each provisional once; its later repeats are the SIP
+                    // timer of a peer without PRACK.
+                    let code = sip::status(&text);
+                    if codes.last() != Some(&code) {
+                        codes.push(code);
+                    }
+                    let outcome = Outcome::Confirmed;
+                    queue.extend(send(&mut t, &mut ports, Input::Delivery { key, outcome }));
+                }
+                Output::Cp(i) if i.command == cp::Command::CallList => {
+                    assert_eq!((declined, i.token.step), (0, 0));
+                    refused.push(t.now);
+                    queue.extend(send(
+                        &mut t,
+                        &mut ports,
+                        Input::Cp(cp::Event::SendFailed(i.token)),
+                    ));
+                }
+                Output::Cp(i) => queue.extend(t.accept(i)),
+                Output::ControlReceipt { .. } => {}
+                Output::Declined(f) => {
+                    assert!(!f.uncertain);
+                    assert_eq!(refused.len(), 5);
+                    declined += 1;
+                }
+                Output::Observe {
+                    value:
+                        Feedback::Voice {
+                            dialog: DIALOG,
+                            report: VoiceReport::Incoming(_),
+                        },
+                    ..
+                } => offers += 1,
+                Output::Observe {
+                    value: Feedback::Unannounced { .. },
+                    ..
+                } => panic!("a waiting caller is not given up for a state report"),
+                _ => panic!("unexpected output"),
+            }
+        }
+        assert!(queue.is_empty() && t.d.uncertain().is_none() && t.d.online());
+        let pauses: Vec<_> = refused
+            .windows(2)
+            .map(|w| (w[1] - w[0]) / 1_000_000)
+            .collect();
+        assert_eq!(pauses, [100, 200, 400, 800]);
+        assert_eq!((declined, offers), (1, 1));
+        assert_eq!(codes, [100, 180]);
     }
 }
 
@@ -567,6 +641,11 @@ fn ack_waits_for_the_reliable_reply_and_group_acceptance_is_one_shot() {
                         assert!(active && !closed);
                         closed = true;
                     }
+                    Output::Publish(Event {
+                        kind: EventKind::Media(_),
+                        binding,
+                        ..
+                    }) => assert_eq!(binding, b),
                     _ => panic!("unexpected output"),
                 }
             }

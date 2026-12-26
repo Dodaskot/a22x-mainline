@@ -19,7 +19,9 @@ impl Family {
             Command::Dial(_) => Self::Dial,
             Command::Answer | Command::Busy | Command::Hangup => Self::Control,
             Command::EnableMulti => Self::Enable,
-            Command::Multi { .. } | Command::DropAll => Self::Multi,
+            Command::Multi { .. } | Command::DialLeg(_) | Command::Join(_) | Command::DropAll => {
+                Self::Multi
+            }
             Command::Ussi(UssiCommand::Cancel { .. }) => Self::Cancel,
             Command::Ussi(_) => Self::Ussi,
         }
@@ -170,6 +172,7 @@ impl Notice {
             | EventKind::Active
             | EventKind::Ended(_)
             | EventKind::Leg { .. }
+            | EventKind::MultiRefused(_)
             | EventKind::MultiDone => NoticeKind::Voice(event.kind),
             _ => NoticeKind::Publish(event.kind),
         };
@@ -197,6 +200,7 @@ impl Notice {
                     Output::ControlReceipt { .. }
                         | Output::InlineReceipt { .. }
                         | Output::Cancel { .. }
+                        | Output::Sms(_)
                         | Output::Declined(_)
                         | Output::Lease {
                             lease: client::Lease::Release,

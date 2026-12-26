@@ -70,6 +70,168 @@ fn expired_waiter_cannot_replace_the_playing_leg_before_a_timer_wakeup() {
     }
 }
 
+fn waiting_pair(owner: Binding, reliable: bool) -> (State, Fake) {
+    let mut group = State::new(owner, config(), 0).unwrap();
+    let mut io = Fake::new();
+    group.start(owner, 0, primary(), &mut io).unwrap();
+    let extra = if reliable {
+        "Require: 100rel\r\nPrivacy: id\r\n"
+    } else {
+        "Privacy: id\r\n"
+    };
+    group.inbound(owner, 1, &incoming(extra), &mut io).unwrap();
+    assert!(has_line(&io, "multi 2-2 waiting"));
+    (group, io)
+}
+
+fn primary_bye(group: &mut State, owner: Binding, io: &mut Fake) {
+    let bye = concat!(
+        "BYE sip:a@example.invalid SIP/2.0\r\n",
+        "Via: SIP/2.0/UDP [2001:db8::2]:5060;branch=z9hG4bKbye\r\n",
+        "Call-ID: first\r\nCSeq: 4 BYE\r\n",
+        "From: <sip:b@example.invalid>;tag=b\r\n",
+        "To: <sip:a@example.invalid>;tag=a\r\n\r\n"
+    );
+    group.inbound(owner, 3, bye, io).unwrap();
+    assert!(has_line(io, "multi 1-1 ended remote"));
+    assert!(!io.playing);
+}
+
+// Acknowledge the actual reliable ringing response of the synthetic peer.
+fn ringing_prack(io: &Fake) -> String {
+    let provisional = &io
+        .events
+        .iter()
+        .find(|e| e[0] == "answer" && e[1].starts_with("SIP/2.0 180 "))
+        .unwrap()[1];
+    let field = |key: &str| provisional.lines().find(|s| s.starts_with(key)).unwrap();
+    let from = field("From:");
+    let to = field("To:");
+    let rseq = field("RSeq:").trim_start_matches("RSeq:").trim();
+    format!("PRACK sip:a@example.invalid SIP/2.0\r\nVia: SIP/2.0/UDP [2001:db8::3]:5060;branch=z9hG4bKprack\r\nCall-ID: other\r\nCSeq: 9 PRACK\r\n{from}\r\n{to}\r\nRAck: {rseq} 8 INVITE\r\n\r\n")
+}
+
+#[test]
+fn replace_never_becomes_an_answer_or_a_resume_without_an_active_peer() {
+    for slot in Slot::ALL {
+        let owner = Binding { slot, ..OWNER };
+        for held in [false, true] {
+            let (mut group, mut io) = if held {
+                let mut group = State::new(owner, config(), 0).unwrap();
+                let mut io = Fake::new();
+                group.start(owner, 0, primary(), &mut io).unwrap();
+                group.command(owner, 1, "hold 1-1", &mut io).unwrap();
+                let answer = response(&last_packet(&io, "INVITE"), 200, &sdp(2, 2, "inactive"));
+                group.inbound(owner, 2, &answer, &mut io).unwrap();
+                assert!(has_line(&io, "multi 1-1 held manual"));
+                (group, io)
+            } else {
+                let (mut group, mut io) = waiting_pair(owner, false);
+                primary_bye(&mut group, owner, &mut io);
+                (group, io)
+            };
+            let key = if held { "1-1" } else { "2-2" };
+            io.events.clear();
+            group
+                .command(owner, 4, &format!("replace {key}"), &mut io)
+                .unwrap();
+            assert_eq!(count(&io, "acquire") + count(&io, "send"), 0);
+            assert!(has_line(&io, &format!("multi {key} failed state")));
+            assert_eq!(io.events.len(), 1);
+            assert!(!io.playing && group.active());
+            group
+                .command(owner, 5, &format!("accept {key}"), &mut io)
+                .unwrap();
+            assert_eq!(count(&io, if held { "send" } else { "acquire" }), 1);
+        }
+    }
+}
+
+#[test]
+fn losing_the_active_peer_cancels_only_the_deferred_replace() {
+    for slot in Slot::ALL {
+        let owner = Binding { slot, ..OWNER };
+        for replace in [true, false] {
+            let (mut group, mut io) = waiting_pair(owner, true);
+            let prack = ringing_prack(&io);
+            io.events.clear();
+            group
+                .command(
+                    owner,
+                    2,
+                    if replace { "replace 2-2" } else { "accept 2-2" },
+                    &mut io,
+                )
+                .unwrap();
+            assert!(io.events.is_empty());
+            primary_bye(&mut group, owner, &mut io);
+            let interrupted = has_line(&io, "multi 2-2 failed interrupted");
+            io.events.clear();
+            group.inbound(owner, 4, &prack, &mut io).unwrap();
+            assert!(io.events.iter().any(|e| e[0] == "answer"
+                && e[1].starts_with("SIP/2.0 200 ")
+                && e[1].contains("9 PRACK")));
+            assert_eq!(count(&io, "acquire"), usize::from(!replace));
+            assert_eq!(interrupted, replace);
+            assert_eq!(count(&io, "send"), 0);
+            assert_eq!(count(&io, "line"), 0);
+            if replace {
+                assert_eq!(count(&io, "answer"), 1);
+                group.inbound(owner, 5, &prack, &mut io).unwrap();
+                assert!(!io.playing);
+                group.command(owner, 6, "accept 2-2", &mut io).unwrap();
+            }
+            assert!(io.playing && group.active());
+            assert_eq!(count(&io, "acquire"), 1);
+        }
+    }
+}
+
+#[test]
+fn reliable_replace_with_the_same_active_peer_still_releases_exactly_once() {
+    for slot in Slot::ALL {
+        let owner = Binding { slot, ..OWNER };
+        let (mut group, mut io) = waiting_pair(owner, true);
+        let prack = ringing_prack(&io);
+        io.events.clear();
+        group.command(owner, 2, "replace 2-2", &mut io).unwrap();
+        assert!(io.events.is_empty());
+        group.inbound(owner, 3, &prack, &mut io).unwrap();
+        group.inbound(owner, 4, &prack, &mut io).unwrap();
+        assert!(has_line(&io, "multi 1-1 ended local"));
+        assert_eq!(count(&io, "release"), 1);
+        assert_eq!(count(&io, "send"), 1);
+        assert_eq!(count(&io, "acquire"), 1);
+        assert!(io.playing && group.active());
+    }
+}
+
+#[test]
+fn replace_cannot_answer_a_waiter_while_the_only_peer_is_manually_held() {
+    for slot in Slot::ALL {
+        let owner = Binding { slot, ..OWNER };
+        let mut group = State::new(owner, config(), 0).unwrap();
+        let mut io = Fake::new();
+        group.start(owner, 0, primary(), &mut io).unwrap();
+        group.command(owner, 1, "hold 1-1", &mut io).unwrap();
+        let answer = response(&last_packet(&io, "INVITE"), 200, &sdp(2, 2, "inactive"));
+        group.inbound(owner, 2, &answer, &mut io).unwrap();
+        group
+            .inbound(owner, 3, &incoming("Privacy: id\r\n"), &mut io)
+            .unwrap();
+        assert!(has_line(&io, "multi 2-2 waiting"));
+        io.events.clear();
+        group.command(owner, 4, "replace 2-2", &mut io).unwrap();
+        assert_eq!(count(&io, "acquire"), 0);
+        assert!(has_line(&io, "multi 2-2 failed state"));
+        assert_eq!(io.events.len(), 1);
+        group.command(owner, 5, "accept 2-2", &mut io).unwrap();
+        assert!(io.playing);
+        assert_eq!(count(&io, "send"), 0);
+        assert!(!has_line(&io, "multi 1-1 ended local"));
+    }
+}
+
 #[test]
 fn final_response_at_deadline_cannot_commit_an_expired_offer() {
     for late in [false, true] {
@@ -332,6 +494,56 @@ fn manual_hold_requires_explicit_resume_and_uses_new_sdp_version() {
     assert_eq!(count(&io, "release"), 1);
 }
 
+/// O2: the far side takes one codec of our hold, then the network repeats that
+/// answer as an offer of its own.
+#[test]
+fn an_offer_with_fewer_formats_than_our_hold_is_answered_within_it() {
+    let formats = "m=audio 6000 RTP/AVP 96 97 98\r\na=rtpmap:96 AMR/8000\r\na=rtpmap:97 AMR-WB/16000\r\na=fmtp:97 octet-align=1\r\na=rtpmap:98 telephone-event/8000\r\n";
+    let one = "m=audio 6000 RTP/AVP 96\r\na=rtpmap:96 AMR/8000\r\n";
+    let offer = |body: &str| {
+        format!("INVITE sip:local@example.invalid SIP/2.0\r\nVia: SIP/2.0/UDP [2001:db8::2]:5060;branch=z9hG4bKre\r\nCall-ID: first\r\nCSeq: 1 INVITE\r\nFrom: <sip:b@example.invalid>;tag=b\r\nTo: <sip:a@example.invalid>;tag=a\r\nContact: <sip:b@example.invalid>\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+    };
+    let answered = |io: &Fake| {
+        let last = io.events.iter().rev().find(|e| {
+            e.get(1).is_some_and(|text| {
+                text.starts_with("SIP/2.0 ") && !text.starts_with("SIP/2.0 100")
+            })
+        });
+        last.unwrap()[1].clone()
+    };
+
+    let mut handoff = primary();
+    let Handoff::Outgoing { local_sdp, .. } = &mut handoff else {
+        panic!()
+    };
+    *local_sdp = local_sdp.replace(one, formats);
+    let mut state = State::new(OWNER, config(), 0).unwrap();
+    let mut io = Fake::new();
+    state.start(OWNER, 0, handoff, &mut io).unwrap();
+    state.command(OWNER, 0, "hold 1-1", &mut io).unwrap();
+    let hold = last_packet(&io, "INVITE");
+    assert!(hold.contains("RTP/AVP 96 97 98"));
+    let taken = sdp(2, 2, "recvonly");
+    state
+        .inbound(OWNER, 1, &response(&hold, 200, &taken), &mut io)
+        .unwrap();
+    assert!(has_line(&io, "multi 1-1 held manual"));
+
+    state.inbound(OWNER, 2, &offer(&taken), &mut io).unwrap();
+    let reply = answered(&io);
+    assert!(reply.starts_with("SIP/2.0 200 "), "{reply}");
+    assert!(reply.contains("RTP/AVP 96\r\n") && reply.contains("a=sendonly"));
+    assert!(!reply.contains(":97 ") && !reply.contains(":98 "));
+
+    // A codec which was never ours is still refused.
+    let (mut state, mut io) = started();
+    let other = sdp(2, 2, "sendrecv")
+        .replace("AVP 96", "AVP 97")
+        .replace(":96 AMR/8000", ":97 AMR-WB/16000");
+    state.inbound(OWNER, 1, &offer(&other), &mut io).unwrap();
+    assert!(answered(&io).starts_with("SIP/2.0 488 "));
+}
+
 #[test]
 fn expire_during_media_setup_never_accepts_a_late_offer() {
     let (mut state, mut io) = started();
@@ -496,12 +708,23 @@ fn any_other_answer_or_silence_keeps_the_call_and_probes_again() {
         let (mut state, mut io) = started();
         let probe = first_probe(&mut state, &mut io);
         state
-            .inbound(OWNER, 15 * SECOND + 1, &response(&probe, status, ""), &mut io)
+            .inbound(
+                OWNER,
+                15 * SECOND + 1,
+                &response(&probe, status, ""),
+                &mut io,
+            )
             .unwrap();
         assert!(state.active(), "status {status}");
         assert_eq!(state.deadline_ns(), Some(30 * SECOND + 1));
         state.tick(OWNER, 30 * SECOND + 1, &mut io).unwrap();
-        assert_eq!(io.events.iter().filter(|e| e[0] == "send" && e[1].starts_with("OPTIONS")).count(), 2);
+        assert_eq!(
+            io.events
+                .iter()
+                .filter(|e| e[0] == "send" && e[1].starts_with("OPTIONS"))
+                .count(),
+            2
+        );
     }
     // No answer within the transaction lifetime: retried later, never a hangup.
     let (mut state, mut io) = started();
@@ -512,6 +735,11 @@ fn any_other_answer_or_silence_keeps_the_call_and_probes_again() {
         state.tick(OWNER, now, &mut io).unwrap();
         assert!(state.active());
     }
-    assert!(!io.events.iter().any(|e| e[0] == "line" && e[1].contains("ended")));
-    assert!(state.deadline_ns().is_some_and(|due| due >= 47 * SECOND + 15 * SECOND - 4 * SECOND));
+    assert!(!io
+        .events
+        .iter()
+        .any(|e| e[0] == "line" && e[1].contains("ended")));
+    assert!(state
+        .deadline_ns()
+        .is_some_and(|due| due >= 47 * SECOND + 15 * SECOND - 4 * SECOND));
 }

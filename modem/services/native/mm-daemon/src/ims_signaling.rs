@@ -57,7 +57,6 @@ struct Job {
     key: Key,
     ticket: Ticket,
     deadline: u64,
-    send: bool,
 }
 
 impl Job {
@@ -67,7 +66,7 @@ impl Job {
         let NoticeKind::Action(output) = &d.notice.kind else {
             return None;
         };
-        let (key, ticket, deadline, send) = match *output {
+        let (key, ticket, deadline) = match *output {
             Output::Prepare {
                 key,
                 ticket,
@@ -78,13 +77,13 @@ impl Job {
                 key,
                 ticket,
                 deadline_ns,
-            } => (key, ticket, deadline_ns, false),
+            } => (key, ticket, deadline_ns),
             Output::Send {
                 key,
                 source: Source::Registration,
                 transmission: Transmission::Registration { ticket, .. },
                 deadline_ns,
-            } => (key, ticket, deadline_ns, true),
+            } => (key, ticket, deadline_ns),
             _ => return None,
         };
         let epoch_ok = match ticket.kind {
@@ -112,7 +111,6 @@ impl Job {
             key,
             ticket,
             deadline,
-            send,
         })
     }
 
@@ -333,6 +331,15 @@ impl Signaling {
                             self.fence(job.key);
                         }
                     }
+                    // The next step of the same exchange, which never came
+                    // here: the queue had refused it. Without its end no
+                    // later exchange could begin, not even a withdrawal.
+                    Output::Declined(f)
+                        if f.source == Source::Registration
+                            && !f.uncertain
+                            && f.key.binding == job.key.binding
+                            && f.key.serial > job.key.serial
+                            && self.reg.ticket() == Some(job.ticket) => {}
                     _ => return,
                 }
                 if self.reg.ticket() == Some(job.ticket) {
@@ -366,10 +373,13 @@ impl Signaling {
         };
         let job = self.last.ok_or(Error::Protocol)?;
         if !self.current(current, now_ns, job) {
-            if self.uncertain() == Some(job.key) || (job.send && now_ns >= job.deadline) {
+            if self.uncertain() == Some(job.key) {
                 self.fence(job.key);
                 return Ok(Some(job.result(Outcome::Unknown)));
             }
+            // Only this function writes, and it has not: a send that is
+            // past its deadline here (the phone slept, or the loop was held)
+            // is known to be unsent. The dispatcher accepts a late refusal.
             self.refuse(job, now_ns);
             return Ok(Some(job.result(Outcome::Rejected)));
         }

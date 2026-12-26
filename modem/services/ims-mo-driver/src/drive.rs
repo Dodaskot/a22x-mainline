@@ -85,12 +85,14 @@ impl Driver {
             flight: None,
             serial: 0,
             awaiting_permit: false,
+            prepared_again: false,
             stopped: None,
             quiet: false,
             retired: false,
             closed: false,
             unpublished: None,
             last_offer: None,
+            local_sdp: None,
         };
         let mut out = Vec::new();
         driver.drain(&mut out)?;
@@ -164,6 +166,21 @@ impl Driver {
         let actions = self.call.observe(self.now, event).map_err(engine_error)?;
         self.queue.extend(actions);
         Ok(())
+    }
+
+    /// The last words of a service which can not finish this call: the BYE or
+    /// the CANCEL, as for a hangup, and no command for the modem. Nobody
+    /// waits for an answer. The driver is of no use afterwards.
+    pub fn farewell(&mut self) -> Vec<String> {
+        self.queue.clear();
+        if self.call.phase() == Phase::Detached || self.observe(Event::Quit).is_err() {
+            return Vec::new();
+        }
+        let sends = self.queue.drain(..).filter_map(|intent| match intent {
+            Intent::Send(text) => Some(text.to_string()),
+            _ => None,
+        });
+        sends.collect()
     }
 
     fn stop(&mut self, stop: Stop) -> Result<(), Error> {
@@ -259,6 +276,16 @@ impl Driver {
             // closes the dialog through the normal owner-loss path.
             self.stopped = None;
         }
+        if kind == Kind::Packet && !accepted && self.stopped.is_none() && self.call.invite_only() {
+            // One refused request is no loss of the registration.
+            self.observe(Event::InviteNotSent)?;
+            out.push(Output::Failed {
+                serial: self.serial,
+                error: Error::Rejected,
+                uncertain: false,
+            });
+            return Ok(());
+        }
         if let Some(stop) = self.stopped.take() {
             if !matches!(
                 self.call.phase(),
@@ -274,6 +301,20 @@ impl Driver {
                 out.push(Output::Inviting);
             }
             Kind::Media => self.observe(Event::MediaStarted(accepted))?,
+            // Nothing has left for the network. Take back what the modem did
+            // accept and ask it once more.
+            Kind::Prepare
+                if self.call.phase() == Phase::Preparing
+                    && !std::mem::replace(&mut self.prepared_again, true) =>
+            {
+                self.queue.push_front(Intent::Prepare);
+                self.queue.push_front(Intent::DisableVoice);
+                out.push(Output::Failed {
+                    serial: self.serial,
+                    error: Error::Rejected,
+                    uncertain: false,
+                });
+            }
             Kind::Prepare
             | Kind::Dialing
             | Kind::InitialAck
@@ -291,6 +332,11 @@ impl Driver {
                     self.queue.clear();
                     self.observe(if kind == Kind::InitialAck {
                         Event::FailedBeforeMedia
+                    } else if self.call.phase() == Phase::Preparing {
+                        // There is no INVITE yet, not even its text, so the
+                        // registration is sound and stays. A stop of the user
+                        // came first above.
+                        Event::Prepared(false)
                     } else {
                         Event::Failed
                     })?;
@@ -303,6 +349,7 @@ impl Driver {
             }
             // A failed 481 for a different dialog must not release this
             // call. An unknown delivery was already handled above.
+            // The same holds for the answer to an update of this session.
             Kind::ForeignReply | Kind::Cleanup if !accepted => {
                 out.push(Output::Failed {
                     serial: self.serial,
@@ -322,6 +369,12 @@ impl Driver {
             return self.observe(Event::Response(response));
         }
 
+        // The same bytes again belong to the same transaction.
+        let cached = self
+            .last_offer
+            .as_ref()
+            .filter(|(raw, _)| &**raw == text)
+            .map(|(_, answer)| answer.clone());
         let mut answer = None;
         let phase = self.call.phase();
         let mut request = if phase == Phase::Active && text.starts_with("BYE ") {
@@ -336,19 +389,35 @@ impl Driver {
 
         let matched = self.call.matches_dialog(&request);
         let offer = !request.body.is_empty() && self.call.accepts_offer(&request);
+        // An INVITE without an offer asks for ours, e.g. to refresh or resume.
+        let asked = phase == Phase::Active
+            && request.method == "INVITE"
+            && request.body.is_empty()
+            && matched;
         let mut staged = incoming_sdp::Session {
             me: self.sdp.me,
             sdp_id: self.sdp.sdp_id,
             sdp_ver: self.sdp.sdp_ver,
         };
-        if offer {
-            if let Some((_, cached)) = self.last_offer.as_ref().filter(|(raw, _)| &**raw == text) {
+        if offer || asked {
+            if let Some(cached) = &cached {
                 request.answer_sdp = Some(cached);
             } else {
-                answer = match incoming_sdp::answer_sdp(&mut staged, request.body, true) {
+                let local = self.local_sdp.as_deref();
+                let result = if asked {
+                    incoming_sdp::offer_again(
+                        &mut staged,
+                        local.unwrap_or_else(|| self.call.local_sdp()),
+                    )
+                } else if let Some(media) = self.call.media_body().filter(|_| matched) {
+                    incoming_sdp::answer_update(&mut staged, request.body, media)
+                } else {
+                    incoming_sdp::answer_sdp(&mut staged, request.body, true)
+                };
+                answer = match result {
                     Ok(value) => Some(value),
-                    Err(Error::Unsupported) if matched => return self.observe(Event::InvalidMedia),
-                    Err(error) => return Err(error),
+                    // Nothing changed. The conversation continues as it was.
+                    Err(_) => return self.observe(Event::Unacceptable(request)),
                 };
                 request.answer_sdp = answer.as_deref();
             }
@@ -365,6 +434,9 @@ impl Driver {
                 {
                     // One accepted offer keeps a stable SDP version across duplicates.
                     self.sdp.sdp_ver = staged.sdp_ver;
+                    if matched {
+                        self.local_sdp = answer.as_deref().map(Into::into);
+                    }
                     self.last_offer = answer.take().map(|s| (text.into(), s.into_boxed_str()));
                     self.queue.push_back(action);
                 }
@@ -410,7 +482,10 @@ impl Driver {
                     });
                 }
                 Intent::Reply(text) => {
-                    let kind = if text.starts_with("SIP/2.0 481 ") {
+                    let seq = text.lines().find_map(|l| l.strip_prefix("CSeq: "));
+                    let update = matches!(self.call.phase(), Phase::Active | Phase::StartingMedia)
+                        && seq.is_some_and(|s| s.ends_with(" INVITE") || s.ends_with(" UPDATE"));
+                    let kind = if update || text.starts_with("SIP/2.0 481 ") {
                         Kind::ForeignReply
                     } else {
                         Kind::Packet

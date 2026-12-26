@@ -344,13 +344,44 @@ impl Native {
         worker_epoch: u64,
         packet: Inline<'_>,
     ) -> Outcome {
-        if !matches!(packet.source, Source::Ussi | Source::Subscription)
-            || self.reserve(packet.key, worker_epoch, true).is_err()
+        if !matches!(
+            packet.source,
+            Source::Ussi | Source::Subscription | Source::Sms
+        ) || self.reserve(packet.key, worker_epoch, true).is_err()
         {
             return Outcome::Rejected;
         }
         self.packet(reg, session, now_ns, packet)
             .unwrap_or(Outcome::Rejected)
+    }
+
+    /// The last words to the other side of a call, after which this channel is
+    /// closed. There is no dispatcher any more which could own their receipt,
+    /// so an uncertain delivery concerns nobody.
+    pub fn farewell(
+        &mut self,
+        reg: &mut Registration,
+        session: Session,
+        now_ns: u64,
+        text: &str,
+    ) -> Outcome {
+        let packet = Inline {
+            key: Key {
+                binding: self.binding,
+                serial: u64::MAX,
+            },
+            epoch: self.epoch,
+            source: Source::Idle,
+            answer: text.starts_with("SIP/2.0 "),
+            packet: text,
+        };
+        // The path can be closed already, as after the loss of its card.
+        let before = self.uncertain;
+        let sent = self
+            .packet(reg, session, now_ns, packet)
+            .unwrap_or(Outcome::Rejected);
+        self.uncertain = before;
+        sent
     }
 
     /// Consume the exact outstanding Submission and an already prepared,

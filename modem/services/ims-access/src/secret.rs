@@ -39,6 +39,10 @@ impl Sensitive {
     pub fn new(bytes: Vec<u8>) -> Self {
         Self(bytes)
     }
+    #[cfg(feature = "swu")]
+    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
     pub(crate) fn text(&self) -> &str {
         std::str::from_utf8(&self.0).unwrap_or_default()
     }

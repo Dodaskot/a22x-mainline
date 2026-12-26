@@ -12,7 +12,7 @@ use crate::{
 use a22x_telephony::backend::Backend;
 
 fn worker_busy(work: &Work) -> bool {
-    work.ims.binding(Slot::Two).is_some() || work.ims.uncertain(Slot::Two).is_some()
+    work.ims2_interface_busy()
 }
 
 fn allocate(work: &mut Work, issued: &mut Option<u64>) -> Result<u64> {
@@ -37,6 +37,8 @@ where
             work,
             backend: b,
             pdn: None,
+            first: None,
+            again: 0,
             check,
             issued: None,
         }
@@ -45,6 +47,28 @@ where
     pub(crate) fn with_pdn(mut self, profile: &'a Profile) -> Self {
         self.pdn = Some(profile);
         self
+    }
+
+    /// How often this owner has begun the session of this card again.
+    pub(crate) fn again(mut self, times: u32) -> Self {
+        self.again = times;
+        self
+    }
+
+    /// Asked when everything else allows the next command. While it holds,
+    /// nothing is claimed.
+    pub(crate) fn after(mut self, first: &'a mut dyn FnMut() -> bool) -> Self {
+        self.first = Some(first);
+        self
+    }
+
+    fn may_reopen(&self, observed: &Observation) -> bool {
+        observed.closed.is_none()
+            || (!self.work.ims_voice_pending(self.backend)
+                && self
+                    .work
+                    .ims_process_for(Slot::Two)
+                    .is_ok_and(|p| p.is_none()))
     }
 
     fn gate(&mut self) -> Result<Gate<'_, Transport, F>> {
@@ -75,6 +99,7 @@ where
                 || intent.binding != observed.binding
                 || intent.generation != observed.generation
                 || !self.allow_pdn(intent.action, observed)
+                || !self.may_reopen(observed)
             {
                 return Err(Error::Rejected);
             }
@@ -82,7 +107,7 @@ where
             // Failure here proves no command escaped.
             self.pdn
                 .ok_or(Error::Rejected)?
-                .claim_pdn(intent)
+                .claim_pdn(intent, observed.closed, self.again)
                 .map_err(|_| Error::Rejected)?;
         }
         self.gate()?.claim(issued, intent, observed)
@@ -95,6 +120,9 @@ where
         outcome: Outcome,
     ) -> Result<()> {
         self.gate()?.finish(intent, attempt, observed, outcome)
+    }
+    fn settled(&mut self) -> bool {
+        self.work.ims_journal.idle() && self.work.io().is_ok_and(|io| io.journal_idle().is_ok())
     }
     fn allow_pdn(&self, action: Action, observed: &Observation) -> bool {
         self.pdn.is_some()
@@ -111,7 +139,11 @@ where
 
     fn ready_pdn(&mut self, observed: &Observation) -> Result<()> {
         let (owner, sample) = (observed.binding, observed.sample()?);
-        self.work.io()?.interface_ready(owner, sample)
+        self.work.io()?.interface_ready(owner, sample)?;
+        match self.first.as_mut().is_some_and(|holds| holds()) {
+            true => Err(Error::InProgress),
+            false => Ok(()),
+        }
     }
 
     fn submit_pdn(
@@ -125,6 +157,12 @@ where
         }
         if p.key.is_some() || !self.work.ims_journal.holds(p.intent.binding) {
             return Err(Error::Stale);
+        }
+        if p.before.closed.is_some() {
+            if !self.may_reopen(&p.before) {
+                return Err(Error::InProgress);
+            }
+            (self.check)(self.work.io()?, &p.before, false, p.intent.action)?;
         }
         p.key = Some(self.work.io()?.submit_interface(
             p.marker,
@@ -323,7 +361,9 @@ impl<P: Ledger, F: FnMut(&P, &Observation, bool, Action) -> Result<()>> Gate<'_,
             self.io.unknown();
             Error::Aborted
         })?;
-        if moved && intent.action == Action::Configure {
+        // A changed closure witness cannot advance a successor to its next
+        // stage, even when the ordinary packet receipt was well formed.
+        if moved && (intent.action == Action::Configure || obs.closed.is_some()) {
             return Err(Error::Stale);
         }
         Ok(())
@@ -363,6 +403,8 @@ mod tests {
             sim_ready: true,
             ps: 6,
             ps_act: 33,
+            closed: None,
+            losses: None,
             link: Some(Link::fixture(Slot::Two, b"2\n", alias.as_bytes(), b"").unwrap()),
         };
         (Work::new(None), b, obs)
@@ -522,6 +564,63 @@ mod tests {
             );
         }
         assert_eq!(work.serial, 0);
+    }
+
+    #[test]
+    fn closed_cid6_stays_blocked_while_either_line_has_a_call() {
+        use a22x_telephony::subscription::Selection;
+        for slot in Slot::ALL {
+            let (mut work, mut b, mut obs) = setup();
+            obs.link = None;
+            obs.closed = Some(1);
+            let allowed = |work: &mut Work, b: &Backend| {
+                Guard::new(work, b, |_, _, _, _| Ok(())).may_reopen(&obs)
+            };
+            b.update_line(Line {
+                owner: Binding {
+                    slot,
+                    generation: 1,
+                },
+                state: LineState::Home,
+            })
+            .unwrap();
+            assert!(allowed(&mut work, &b));
+            b.create_call(Selection::Explicit(slot), String::from('0'))
+                .unwrap();
+            assert!(!allowed(&mut work, &b));
+        }
+    }
+
+    #[test]
+    fn closed_cid6_changed_at_settlement_cannot_authorize_another_stage() {
+        for action in [Action::Define, Action::Activate] {
+            let (mut work, b, mut obs) = setup();
+            obs.link = None;
+            obs.closed = Some(1);
+            let mut io = TransportStub::default();
+            let mut intent = request(&mut work, &obs);
+            intent.action = action;
+            let marker = pass(&mut work, &b, &mut io, &mut check)
+                .claim(Some(intent.serial), intent, &obs)
+                .unwrap();
+            let mut changed = |_: &TransportStub, _: &Observation, finish, _| {
+                if finish {
+                    Err(Error::Stale)
+                } else {
+                    Ok(())
+                }
+            };
+            assert_eq!(
+                pass(&mut work, &b, &mut io, &mut changed).finish(
+                    intent,
+                    marker,
+                    &obs,
+                    Outcome::Confirmed
+                ),
+                Err(Error::Stale)
+            );
+            assert!(work.ims_journal.idle() && !io.stopped && io.outstanding.is_none());
+        }
     }
 
     #[test]

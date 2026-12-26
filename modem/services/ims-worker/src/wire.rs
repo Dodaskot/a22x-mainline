@@ -74,9 +74,25 @@ pub fn positive(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
+/// The address of a conference server from the settings of the operator.
+/// It becomes a request line, so nothing but a plain sip: URI passes.
+pub fn address(uri: &str) -> bool {
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+    };
+    uri.len() <= 160
+        && uri
+            .strip_prefix("sip:")
+            .and_then(|rest| rest.split_once('@'))
+            .is_some_and(|(user, host)| plain(user) && plain(host))
+}
+
+/// Position 3 is the dialog with a conference server.
 pub fn leg_key(key: &str) -> bool {
     key.split_once('-').is_some_and(|(slot, id)| {
-        matches!(slot, "1" | "2") && id.len() <= 18 && positive(id).is_some()
+        matches!(slot, "1" | "2" | "3") && id.len() <= 18 && positive(id).is_some()
     })
 }
 
@@ -158,6 +174,8 @@ fn parse(line: &str) -> Result<Option<Command>, Error> {
         "multi" if args == "enable" => Command::EnableMulti,
         "multi"
             if args == "drop-all"
+                || args.strip_prefix("dial ").is_some_and(number)
+                || args.strip_prefix("join ").is_some_and(address)
                 || args.split_once(' ').is_some_and(|(op, key)| {
                     matches!(op, "hold" | "accept" | "replace" | "drop") && leg_key(key)
                 }) =>

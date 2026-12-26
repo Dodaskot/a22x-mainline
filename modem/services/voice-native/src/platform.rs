@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-use crate::controls::{jack_value, mixer_contents, Jack, Row, CARD};
+use crate::controls::{headset, jack_value, mixer_contents, Jack, Route, Row, CARD};
 use crate::desktop::Graph;
 use crate::engine::{Driver, Node, Status};
 use crate::process::{amixer, now, Streams};
 use crate::screen::Feed;
+use crate::speech::{Given, Levels, Parameters, Trial, BLOCK, LAST_PLACE};
 use crate::{invalid, Result};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,6 +17,12 @@ use std::time::Duration;
 const STATUS: &str = "/run/a22x-voice-bt-status";
 const SOUND: &str = "/sys/class/sound";
 const PROC: &str = "/proc/asound";
+/// One word file, like the other trials of the modem service. No file: the
+/// messages and levels are byte for byte the ones without this feature.
+const TRIAL: &str = "/var/lib/a22x-modem/speech-params";
+/// The phone's own vendor/etc/audio_param, copied there by its owner.
+const VALUES: &str = "/var/lib/a22x-modem/audio_param";
+const SHARED: &str = "/sys/kernel/debug/a22x_sms/aud-param";
 
 impl Node {
     fn path(self) -> &'static str {
@@ -212,6 +221,91 @@ pub struct Linux {
     streams: Streams,
     graph: Option<Graph>,
     feed: Option<Feed>,
+    activation: Option<fs::File>,
+    parameters: Option<Parameters>,
+}
+
+fn trial(path: &Path) -> Trial {
+    let mut text = String::new();
+    let read = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+        .and_then(|f| f.take(33).read_to_string(&mut text));
+    match read {
+        Ok(n) if n <= 32 => Trial::parse(&text),
+        _ => Trial::default(),
+    }
+}
+
+/// The driver answers for the block it has just stored and read back:
+/// "index=98304 size=49152 version=0x3000 refused=0". The version is the one
+/// the modem reports for the parameters it reads. The driver takes no block
+/// for another one; here it is asked for once more before the modem is told.
+fn stored(text: &str) -> Result<u32> {
+    let bad = || invalid("speech parameter answer");
+    let mut fields = text.split_ascii_whitespace();
+    let mut next = |key: &str| {
+        fields
+            .next()
+            .and_then(|s| s.strip_prefix(key))
+            .ok_or_else(bad)
+    };
+    let index = next("index=")?.parse::<u32>().map_err(|_| bad())?;
+    let size = next("size=")?.parse::<usize>().map_err(|_| bad())?;
+    let version = u32::from_str_radix(next("version=0x")?, 16).map_err(|_| bad())?;
+    let refused = next("refused=")?;
+    if size != BLOCK || index % BLOCK as u32 != 0 || index > LAST_PLACE {
+        return Err(bad());
+    }
+    if version >> 8 != 0x30 || refused != "0" {
+        return Err(invalid("speech parameter version of the modem"));
+    }
+    Ok(index)
+}
+
+fn hand_over(
+    cache: &mut Option<Parameters>,
+    values: &Path,
+    shared: &Path,
+    route: Route,
+) -> Result<Given> {
+    if cache.is_none() {
+        *cache = Some(Parameters::load(values)?);
+    }
+    let parameters = cache.as_mut().ok_or_else(|| invalid("speech parameters"))?;
+    let (common, debug) = parameters.common()?;
+    write_once(shared, &parameters.block(route.output, route.headset_mic)?)?;
+    Ok(Given {
+        index: stored(&fs::read_to_string(shared)?)?,
+        common,
+        debug,
+    })
+}
+
+fn activation(pipe: &mut fs::File) -> Result<bool> {
+    if !pipe.metadata()?.file_type().is_fifo() {
+        return Err(invalid("expected private IMS pipe"));
+    }
+    let mut fd = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: fd is a single initialized pollfd, borrowing a live file for
+    // the duration of a zero-timeout poll. This process is the only reader.
+    let n = unsafe { libc::poll(&mut fd, 1, 0) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if n == 0 {
+        return Ok(false);
+    }
+    let mut command = [0; 2];
+    if fd.revents != libc::POLLIN || pipe.read(&mut command)? != 1 || command[0] != b'A' {
+        return Err(invalid("IMS activation cancelled"));
+    }
+    Ok(true)
 }
 impl Linux {
     fn graph(&mut self) -> Result<&mut Graph> {
@@ -220,6 +314,38 @@ impl Linux {
             .ok_or_else(|| invalid("no active graph"))
     }
 }
+/// The service listens at our output for one byte. Nobody else may write
+/// there, so the programs we start get none of it.
+static REPORT: std::sync::OnceLock<std::os::fd::OwnedFd> = std::sync::OnceLock::new();
+
+pub fn take_report() {
+    let pipe = |fd: &std::os::fd::OwnedFd| {
+        fs::File::from(fd.try_clone()?)
+            .metadata()
+            .map(|m| m.file_type().is_fifo())
+    };
+    let Ok(out) = io::stdout().as_fd().try_clone_to_owned() else {
+        return;
+    };
+    let Ok(null) = OpenOptions::new().write(true).open("/dev/null") else {
+        return;
+    };
+    // By hand from a terminal nobody listens, and the output stays as it is.
+    if pipe(&out).unwrap_or(false) {
+        // SAFETY: both descriptors are open, and nothing else uses stdout yet.
+        if unsafe { libc::dup2(null.as_raw_fd(), libc::STDOUT_FILENO) } >= 0 {
+            let _ = REPORT.set(out);
+        }
+    }
+}
+
+fn report() {
+    if let Some(Ok(fd)) = REPORT.get().map(|fd| fd.try_clone()) {
+        // Without a listener there is nobody to tell.
+        let _ = fs::File::from(fd).write(b"R");
+    }
+}
+
 impl Driver for Linux {
     fn now(&self) -> u64 {
         now()
@@ -230,6 +356,19 @@ impl Driver for Linux {
     fn stopping(&self) -> bool {
         crate::stopping()
     }
+    fn ready(&mut self) {
+        report()
+    }
+    fn activation(&mut self) -> Result<bool> {
+        if self.activation.is_none() {
+            self.activation = Some(io::stdin().as_fd().try_clone_to_owned()?.into());
+        }
+        activation(
+            self.activation
+                .as_mut()
+                .ok_or_else(|| invalid("IMS pipe"))?,
+        )
+    }
     fn read(&mut self, node: Node) -> Result<String> {
         read_node(node)
     }
@@ -237,15 +376,35 @@ impl Driver for Linux {
         write_once(Path::new(node.path()), data)
     }
     fn mixer(&mut self, rows: &[Row], strict: bool) -> Result<()> {
-        for (key, value) in rows {
-            if let Err(e) = amixer(&["-q", "cset", &format!("name='{key}'"), value]) {
-                if strict {
-                    return Err(e);
-                }
-                eprintln!("a22x-voice: mixer operation unavailable");
+        crate::process::mixer_rows("/usr/bin/amixer", rows, strict)
+    }
+    fn trial(&mut self) -> Trial {
+        let trial = trial(Path::new(TRIAL));
+        // Read the files before the call is heard, not while a change of the
+        // output keeps it silent. A failure is reported when they are needed.
+        if trial.speaker && self.parameters.is_none() {
+            self.parameters = Parameters::load(Path::new(VALUES)).ok();
+        }
+        trial
+    }
+    fn parameters(&mut self, route: Route) -> Option<Given> {
+        let (values, shared) = (Path::new(VALUES), Path::new(SHARED));
+        match hand_over(&mut self.parameters, values, shared, route) {
+            Ok(given) => {
+                crate::note(&format!("speech parameters at {:#x}", given.index));
+                Some(given)
+            }
+            Err(e) => {
+                // The driver's reasons: 61 the modem named no version, 93 it
+                // named another one, 5 the memory kept no write, 13 since then.
+                let code = e.raw_os_error().unwrap_or(0);
+                crate::note(&format!("no speech parameters, {:?} {code}", e.kind()));
+                None
             }
         }
-        Ok(())
+    }
+    fn levels(&mut self, route: Route) -> Option<Levels> {
+        Parameters::levels(Path::new(VALUES), route.output, route.headset_mic).ok()
     }
     fn jack(&mut self) -> Jack {
         let sample = |name: &str| {
@@ -285,7 +444,7 @@ impl Driver for Linux {
     }
     fn status(&mut self, token: &str, state: Status) {
         if publish_status(Path::new(STATUS), token, state).is_err() {
-            eprintln!("a22x-voice: route status unavailable")
+            crate::note("route status unavailable")
         }
     }
     fn backend(&mut self) -> Result<()> {
@@ -307,7 +466,8 @@ impl Driver for Linux {
         if self.graph.is_some() {
             return Err(invalid("graph already in use"));
         }
-        self.graph = Some(Graph::start()?);
+        let text = self.read(Node::Controls)?;
+        self.graph = Some(Graph::start(headset(&text))?);
         Ok(())
     }
     fn graph_write(&mut self, cmd: u8) -> Result<()> {
@@ -333,6 +493,36 @@ impl Driver for Linux {
 mod tests {
     use super::*;
     use crate::tests::Tree;
+
+    #[test]
+    fn only_a_single_activation_byte_on_a_live_pipe_is_accepted() {
+        use std::os::fd::FromRawFd;
+        for signal in [&b"A"[..], b"X", b"AA", b"\0"] {
+            let mut pair = [-1; 2];
+            // SAFETY: two writable descriptors, owned by Files only on success.
+            assert_eq!(
+                unsafe { libc::pipe2(pair.as_mut_ptr(), libc::O_CLOEXEC) },
+                0
+            );
+            // SAFETY: ownership of each end is transferred once.
+            let (mut reader, mut writer) = unsafe {
+                (
+                    fs::File::from_raw_fd(pair[0]),
+                    fs::File::from_raw_fd(pair[1]),
+                )
+            };
+            assert!(!activation(&mut reader).unwrap());
+            writer.write_all(signal).unwrap();
+            assert_eq!(
+                activation(&mut reader).ok(),
+                (signal == b"A").then_some(true)
+            );
+            drop(writer);
+            assert!(activation(&mut reader).is_err());
+        }
+        let mut file = fs::File::open("/dev/null").unwrap();
+        assert!(activation(&mut file).is_err());
+    }
 
     #[test]
     fn direct_preflight_rejects_foreign_active_keys() {
@@ -437,5 +627,55 @@ mod tests {
             "unchanged"
         );
         assert_eq!(fs::read_dir(t.path()).unwrap().count(), 2);
+    }
+
+    /// The debugfs file is an ordinary one here: it keeps the block instead
+    /// of answering, so the answer is checked apart from the write.
+    #[test]
+    fn a_block_is_named_only_after_the_driver_answered() {
+        use crate::controls::Local;
+        let tree = crate::speech_tests::fixture();
+        let shared = tree.path().join("aud-param");
+        let route = Route::new(Local::Speaker, false);
+        let mut cache = None;
+        assert!(hand_over(&mut cache, tree.path(), &shared, route).is_err());
+        tree.file("aud-param", "");
+        assert!(hand_over(&mut cache, tree.path(), &shared, route).is_err());
+        assert_eq!(fs::metadata(&shared).unwrap().len(), BLOCK as u64);
+        let answer = |s: &str| stored(&format!("{s}\n"));
+        for index in [0, 49152, 98304] {
+            let text = format!("index={index} size=49152 version=0x30a1 refused=0");
+            assert_eq!(answer(&text).unwrap(), index);
+        }
+        for bad in [
+            "",
+            "index=0 size=49152",
+            "size=49152 index=0 version=0x3000 refused=0",
+            "index=0 size=0 version=0x3000 refused=0",
+            "index=-1 size=49152 version=0x3000 refused=0",
+            "index=4 size=49152 version=0x3000 refused=0",
+            "index=147456 size=49152 version=0x3000 refused=0",
+            "index=0 size=49152 version=0x0000 refused=0",
+            "index=0 size=49152 version=0x2f00 refused=0",
+            "index=0 size=49152 version=0x3100 refused=0",
+            "index=0 size=49152 version=0x13000 refused=0",
+            "index=0 size=49152 version=3000 refused=0",
+            "index=0 size=49152 version=0x3000 refused=1",
+        ] {
+            assert!(stored(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn trial_file() {
+        let tree = Tree::new();
+        let path = tree.path().join("speech-params");
+        assert_eq!(trial(&path), Trial::default());
+        tree.file("speech-params", "speaker\n");
+        assert_eq!(trial(&path), Trial::parse("speaker"));
+        tree.file("speech-params", format!("all{}", " ".repeat(40)));
+        assert_eq!(trial(&path), Trial::default());
+        std::os::unix::fs::symlink(&path, tree.path().join("link")).unwrap();
+        assert_eq!(trial(&tree.path().join("link")), Trial::default());
     }
 }

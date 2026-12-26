@@ -1,8 +1,10 @@
 //! A bounded second look at the same two cards. The only radio inputs are
 //! read-only MM nodes. Interface and worker observations belong to the owner.
 use super::{
-    clock, presence, primary_card, state_field, Lines, Node, Primary, Slot, Snapshot, Source,
-    Status, Witness,
+    clock,
+    packet::{Evidence, History},
+    presence, primary_card, state_field, Lines, Node, Primary, Slot, Snapshot, Source, Status,
+    Witness,
 };
 use a22x_ims_line_native::Radio;
 use a22x_ims_runtime::iface::Generation;
@@ -21,6 +23,7 @@ struct Report {
     domain: u8,
     state: u8,
     act: u8,
+    packet: Evidence,
 }
 
 impl Report {
@@ -44,6 +47,7 @@ impl Report {
             domain: byte("domain")?,
             state: byte("state")?,
             act: byte("act")?,
+            packet: Evidence::read(text),
         })
     }
 }
@@ -55,6 +59,7 @@ struct Confirmed {
     run: u64,
     primary: Primary,
     secondary: Snapshot,
+    packet_history: History,
 }
 
 impl Confirmed {
@@ -103,18 +108,37 @@ impl Confirmed {
                 if Report::parse(states[0])? != report || Report::parse(states[2])? != report {
                     return None;
                 }
+                // Check against a copy. Worker reads must never move the
+                // publication high-water mark or infer an LTE grant from CS.
+                let mut history = self.packet_history;
+                if !report.packet.timely() || !history.observe(report.packet, Some(self.primary)) {
+                    return None;
+                }
+                let (act, ps) = match report.packet {
+                    Evidence::Legacy => (
+                        Some(report.act),
+                        (report.domain == 3).then_some(report.state),
+                    ),
+                    Evidence::Unavailable => (None, None),
+                    Evidence::Known(p) => (Some(p.act), Some(p.code)),
+                };
+                // PrimaryRaw is used as an LTE admission mask. The new
+                // witness can veto a legacy grant but cannot add one.
+                let registered = if (report.act != 33 && act == Some(33)) || act.is_none() {
+                    report.registered & !8
+                } else {
+                    report.registered
+                };
                 Some(ImsSample {
                     radio: Radio::PrimaryRaw {
                         card: self.primary.card,
-                        registered: report.registered,
-                        act: report.act,
+                        registered,
+                        act: act.unwrap_or(0),
                     },
                     generation: None,
                     ready,
-                    act: ready.then_some(report.act),
-                    // A surviving registration bit cannot reconstruct the
-                    // last PS code if the current report describes CS.
-                    ps: (ready && report.domain == 3).then_some(report.state),
+                    act: act.filter(|_| ready),
+                    ps: ps.filter(|_| ready),
                 })
             }
             Slot::Two => {
@@ -150,6 +174,7 @@ impl Source {
             run: self.run?,
             primary: self.last_primary?,
             secondary: self.profile_sample?.sample(),
+            packet_history: self.packet_history,
         }
         .observe(
             lines,
@@ -176,6 +201,7 @@ mod tests {
         lines: Lines,
         primary: Primary,
         secondary: Snapshot,
+        packet_history: History,
         reads: [Option<Vec<u8>>; 7],
         time: [Option<u64>; 2],
     }
@@ -204,6 +230,7 @@ mod tests {
                 ],
                 primary: first,
                 secondary: second,
+                packet_history: History::default(),
                 reads: [STATE, card, sim2, STATE, card, sim2, STATE]
                     .map(|s| Some(s.as_bytes().to_vec())),
                 time: [Some(RUN + 2), Some(RUN + 3)],
@@ -223,6 +250,7 @@ mod tests {
                 run: RUN,
                 primary: self.primary,
                 secondary: self.secondary,
+                packet_history: self.packet_history,
             }
             .observe(
                 self.lines,
@@ -258,6 +286,106 @@ mod tests {
             .network(binding, radio, None)
             .unwrap()
             .lte
+    }
+
+    fn primary_window(ps_act: u8, cs_act: u8, code: u8) -> Window {
+        let mask = if matches!(code, 2 | 6) { 12 } else { 4 };
+        let row = format!("registered={mask} domain=2 state=2 act={cs_act} scg=0\nps1_v=1 ps1_valid=1 ps1_run=41333789012 ps1_owner=1 ps1_epoch=1 ps1_boundary=3 ps1_card=5 ps1_card_ns=41333789013 ps1_event=6 ps1_ns=41333789014 ps1_latest=7 ps1_code={code} ps1_act={ps_act}\n");
+        let mut w = Window::ready();
+        w.replace(
+            &[0, 3, 6],
+            "registered=8 domain=3 state=6 act=33 scg=0\n",
+            &row,
+        );
+        w.lines[0] = primary(w.reads[3].as_ref().unwrap(), w.primary).unwrap();
+        w
+    }
+
+    #[test]
+    fn ps1_ims_cs33_must_not_grant_lte_after_standalone_nr() {
+        let w = primary_window(36, 33, 2);
+        let sample = w.sample(One).unwrap();
+        assert!(!lte(One, sample.radio));
+        assert_eq!((sample.act, sample.ps), (Some(36), Some(2)));
+        assert!(lte(Two, w.sample(Two).unwrap().radio));
+    }
+
+    #[test]
+    fn ps1_ims_only_an_existing_lte_permission_may_survive_cs() {
+        for code in [2, 6, 0, 1] {
+            for ps in [33, 36, 1] {
+                for cs in [33, 36, 1] {
+                    let w = primary_window(ps, cs, code);
+                    let sample = w.sample(One).unwrap();
+                    assert!(sample.ready && sample.generation.is_none());
+                    assert_eq!((sample.act, sample.ps), (Some(ps), Some(code)));
+                    assert_eq!(
+                        lte(One, sample.radio),
+                        ps == 33 && cs == 33 && matches!(code, 2 | 6)
+                    );
+                    let peer = w.sample(Two).unwrap();
+                    assert_eq!((peer.act, peer.ps), (Some(33), Some(6)));
+                    assert!(lte(Two, peer.radio));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ps1_ims_stale_or_changed_packet_proof_cannot_be_replaced_by_cs() {
+        for position in [0, 3, 6] {
+            for (from, to) in [
+                ("ps1_owner=1", "ps1_owner=2"),
+                ("ps1_card=5", "ps1_card=4"),
+                ("ps1_act=33", "ps1_act=36"),
+                ("ps1_latest=7", "ps1_latest=8"),
+                ("ps1_code=2", "ps1_code=6"),
+            ] {
+                let mut w = primary_window(33, 33, 2);
+                w.replace(&[position], from, to);
+                assert!(w.sample(One).is_none());
+                assert!(lte(Two, w.sample(Two).unwrap().radio));
+            }
+        }
+        for (from, to) in [
+            ("ps1_run=41333789012", "ps1_run=41333789011"),
+            ("ps1_valid=1", "ps1_valid=0"),
+            ("ps1_ns=41333789014", "ps1_ns=41333789012"),
+            ("ps1_card=5", "ps1_card=6"),
+            ("ps1_act=33", "ps1_act=36 ps1_bad=1"),
+        ] {
+            let mut w = primary_window(33, 33, 2);
+            w.replace(&[0, 3, 6], from, to);
+            let sample = w.sample(One).unwrap();
+            assert!(sample.ready);
+            assert_eq!((sample.act, sample.ps), (None, None));
+            assert!(!lte(One, sample.radio));
+            assert!(lte(Two, w.sample(Two).unwrap().radio));
+        }
+    }
+
+    #[test]
+    fn ps1_ims_cannot_revive_a_legacy_permission_after_a_newer_publication() {
+        let w = primary_window(33, 33, 2);
+        let packet = Evidence::from_bytes(w.reads[3].as_ref().unwrap());
+        let mut history = History::default();
+        assert!(history.observe(packet, Some(w.primary)));
+        for (from, to) in [
+            ("ps1_owner=1", "ps1_owner=2"),
+            ("ps1_latest=7", "ps1_latest=8 ps1_unknown=1"),
+            ("ps1_card=5", "ps1_card=4"),
+            ("ps1_act=33", "ps1_act=36"),
+        ] {
+            let mut changed = primary_window(33, 33, 2);
+            changed.packet_history = history;
+            changed.replace(&[0, 3, 6], from, to);
+            assert!(changed.sample(One).is_none_or(|s| !lte(One, s.radio)));
+            assert!(lte(Two, changed.sample(Two).unwrap().radio));
+        }
+        let mut legacy = Window::ready();
+        legacy.packet_history = history;
+        assert!(legacy.sample(One).is_none());
+        assert!(lte(Two, legacy.sample(Two).unwrap().radio));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::{operator, Error};
+use crate::{digits, operator, Error};
 use ims_reginfo::xml::{parse, Event};
 use std::collections::BTreeSet;
 
@@ -28,9 +28,9 @@ pub fn networks(
             }
             let mcc = item.attr("mcc").unwrap_or("");
             let mnc = item.attr("mnc").unwrap_or("");
-            if (5..=6).contains(&(mcc.len() + mnc.len()))
-                && mcc.bytes().chain(mnc.bytes()).all(|b| b.is_ascii_digit())
-            {
+            // A malformed field must not donate digits to its neighbour.
+            // A spurious prefix can conceal a valid home with a longer MNC.
+            if digits(mcc, 3..=3) && digits(mnc, 2..=3) {
                 let mut code = String::with_capacity(mcc.len() + mnc.len());
                 code.push_str(mcc);
                 code.push_str(mnc);

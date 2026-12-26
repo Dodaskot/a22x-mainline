@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-use crate::index::{DIR, MEMBERS};
+use crate::index::{COLD, DIR, OWNER, POWER, Set};
 use a22x_platform_native::{Identity, RELEASE, Result, Root, need};
 use std::collections::BTreeSet;
 use std::ffi::CStr;
@@ -82,7 +82,22 @@ fn exact_names(dir: &File, mut expected: BTreeSet<&str>) -> Result<()> {
     }
 }
 
-pub(crate) fn directories(source: &impl FileSource) -> Result<[Identity; 2]> {
+/// The set of this BOOT: the five modules if the owner's first one is there,
+/// else three if the cold initializer is there, else two if the power restore
+/// is there, else one.
+pub(crate) fn set(source: &impl FileSource) -> Set {
+    if source.open(&format!("{DIR}/{}", OWNER[0])).is_ok() {
+        Set::Five
+    } else if source.open(&format!("{DIR}/{COLD}")).is_ok() {
+        Set::Three
+    } else if source.open(&format!("{DIR}/{POWER}")).is_ok() {
+        Set::Two
+    } else {
+        Set::One
+    }
+}
+
+pub(crate) fn directories(source: &impl FileSource, set: Set) -> Result<[Identity; 2]> {
     let scan = |path: &str, names| -> Result<Identity> {
         let dir = source.open_dir(path)?;
         let before = Identity::from(&checked(&dir, source.owner(), 0o700, true)?);
@@ -93,10 +108,7 @@ pub(crate) fn directories(source: &impl FileSource) -> Result<[Identity; 2]> {
         )?;
         Ok(before)
     };
-    let names = MEMBERS
-        .into_iter()
-        .chain([RELEASE])
-        .collect();
+    let names = set.members().into_iter().chain([RELEASE]).collect();
     Ok([
         scan(DIR, names)?,
         scan(&format!("{DIR}/{RELEASE}"), BTreeSet::from(["a22x-modem"]))?,

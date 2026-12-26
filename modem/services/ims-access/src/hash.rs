@@ -143,6 +143,21 @@ pub(crate) fn digest<H: Hash>(parts: &[&[u8]]) -> [u8; 20] {
     out
 }
 
+/// G of FIPS 186-2: one compression of a zero-padded block, without any
+/// length. Only the key derivation of EAP-AKA uses it.
+#[cfg(feature = "swu")]
+pub(crate) fn sha1_block(input: &[u8; 20]) -> [u8; 20] {
+    let (mut state, mut block) = (Sha1::START, [0u8; 64]);
+    block[..20].copy_from_slice(input);
+    Sha1::compress(&mut state, &block);
+    wipe(&mut block);
+    let mut out = [0; 20];
+    for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *bytes = word.to_be_bytes();
+    }
+    out
+}
+
 pub(crate) fn hmac<H: Hash>(key: &[u8], data: &[&[u8]]) -> [u8; 20] {
     let mut pad = [0u8; 64];
     if key.len() > 64 {

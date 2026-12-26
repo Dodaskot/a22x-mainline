@@ -13,12 +13,18 @@ use std::net::Ipv6Addr;
 pub(crate) struct Line {
     pub(crate) home: String,
     pub(crate) domain: String,
+    /// Where to register, if not in the home domain of TS 23.003. The
+    /// identities stay in that one (stock RegistrationUtils does the same).
+    pub(crate) registrar: Option<Box<str>>,
     pub(crate) policy: sip::VoicePolicy,
 }
 
 impl Line {
+    pub(crate) fn registrar(&self) -> &str {
+        self.registrar.as_deref().unwrap_or(&self.domain)
+    }
     pub(crate) fn uri(&self) -> String {
-        format!("sip:{}", self.domain)
+        format!("sip:{}", self.registrar())
     }
     pub(crate) fn private(&self, user: &str) -> String {
         format!("{user}@{}", self.domain)
@@ -38,6 +44,7 @@ pub(crate) struct Verify<'a> {
     pub(crate) peer: Ipv6Addr,
     pub(crate) server: &'a str,
     pub(crate) equipment: Option<&'a str>,
+    pub(crate) smsip: bool,
 }
 
 /// One transaction. Its retransmissions are identical, including the access
@@ -51,6 +58,8 @@ pub(crate) struct Tx {
     pub(crate) branch: u64,
     /// None until it is resolved. Only a protected request waits for it.
     pub(crate) access: Option<Option<String>>,
+    /// Its Contact names SMS over IMS.
+    pub(crate) smsip: bool,
 }
 
 pub(crate) struct Leg<'a> {
@@ -68,8 +77,10 @@ impl Leg<'_> {
         let (line, id) = (self.line, &*self.identity);
         let client = self.client.header();
         let protected = verify.is_some();
+        let smsip = verify.as_ref().is_some_and(|v| v.smsip);
         let prefix = RegisterFields {
             home: &line.home,
+            registrar: line.registrar.as_deref(),
             user: self.user,
             local: id.local,
             policy: line.policy,
@@ -88,6 +99,7 @@ impl Leg<'_> {
                 verify: v.server,
                 access: None,
                 equipment: v.equipment,
+                smsip: v.smsip,
             },
         })
         .map_err(|_| Error::Refused)?;
@@ -113,12 +125,13 @@ impl Leg<'_> {
             sequence,
             branch: self.branch,
             access: (!protected).then_some(None),
+            smsip,
         })
     }
 
     /// The unprotected first request, which only asks for a challenge.
     pub(crate) fn offer(self) -> Result<Tx> {
-        let (private, domain) = (self.line.private(self.user), &self.line.domain);
+        let (private, domain) = (self.line.private(self.user), self.line.registrar());
         let authorization = format!(
             "Digest username=\"{private}\",realm=\"{domain}\",uri=\"sip:{domain}\",\
              nonce=\"\",response=\"\""

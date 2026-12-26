@@ -175,6 +175,7 @@ fn lines() -> ([Line; 2], Lines) {
             access: 1 << 14,
             packet: 2,
             packet_code: Some(2),
+            packet_act: None,
             circuit: true,
             quality: (0, false),
             modem_state: None,
@@ -221,6 +222,48 @@ fn both_current_owners_are_required_even_for_read_only_home() {
                 Owners::validated(live, view, current, run).is_none(),
                 "slot {i} case {case}"
             );
+        }
+    }
+}
+
+#[test]
+fn retained_nr_requires_both_the_observed_packet_and_the_published_radio() {
+    use a22x_radio_core::access::{LTE, NR};
+    for (state, code, advertised) in [(LineState::Home, 2, 1), (LineState::Roaming, 6, 5)] {
+        let row = format!("version=2 run_ns=1000000000 channel=195 boundary=1 card_event=3 cs_event=4 ps_event=6 epoch=1 events=6 status=READY cs={code} ps={code} cs_act=33 ps_act=36\n");
+        let current = profile::Observation::parse(row.as_bytes()).unwrap();
+        let run = current.key().run_ns;
+        for case in 0..9 {
+            let (mut live, mut radio) = lines();
+            let second = radio[1].as_mut().unwrap();
+            live[1].state = state;
+            second.status = state;
+            second.access = NR;
+            second.packet_code = Some(code);
+            second.registration = advertised;
+            match case {
+                0 => {}
+                1 => second.access = LTE | NR,
+                2 => second.access = LTE,
+                3 => second.access = 0,
+                4 => second.registration = 4,
+                5 => second.packet = 1,
+                6 => second.packet_code = None,
+                7 => second.packet_code = Some(8 - code),
+                _ => second.registration = 6 - advertised,
+            }
+            let pair = Owners::validated(live, radio, current, run).unwrap();
+            assert_eq!(pair.observes_nr(SECOND, current), case == 0);
+            assert!(!pair.observes_nr(live[0].owner, current));
+            assert!(!pair.observes_nr(SECOND, observation()));
+            assert!(!pair.observes_nr(
+                Binding {
+                    generation: 9,
+                    ..SECOND
+                },
+                current
+            ));
+            assert!(Owners::validated(live, radio, current, run + 1).is_none());
         }
     }
 }

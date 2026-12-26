@@ -269,6 +269,7 @@ fn one_turn_per_response_on_both_slots() {
             client_port: 5061,
             proxy_port: 5100,
             server: "synthetic",
+            naming: Default::default(),
         };
         p.input(reg.protected(&next, now(), 2, leg(2), fields).unwrap());
         let path = p.sent(&mut reg);

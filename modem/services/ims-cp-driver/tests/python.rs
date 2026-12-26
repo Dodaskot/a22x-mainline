@@ -33,6 +33,7 @@ fn compare_control_actions_and_timeout_prefixes_with_both_python_variants() {
     let rows = String::from_utf8(oracle.stdout).unwrap();
     let mut complete = [0; 2];
     let mut stopped = [0; 2];
+    let mut resumed = 0;
     for (n, line) in rows.lines().enumerate() {
         let fields: Vec<_> = line.split('\t').collect();
         let [lane, op, text, incoming, strict, fault, step, expected_result, expected_frames] =
@@ -125,11 +126,24 @@ fn compare_control_actions_and_timeout_prefixes_with_both_python_variants() {
                 result, expected_result,
                 "row {n}, {lane} {op} {fault} {step}"
             );
+            // The rest of a stop, see the differential test of ims-call-out.
+            if frames.len() as i32 == step + 1 && fault == "failed" && strict {
+                if let Some(rest) = link.driver.take_unsent().filter(cp::Plan::closes) {
+                    frames.pop();
+                    let done = link.run(rest, |intent| {
+                        frames.push(encode(intent));
+                        cp::Verdict::Accepted
+                    });
+                    assert!(matches!(done, Output::Complete { report, .. } if report.all_ok()));
+                    resumed += 1;
+                }
+            }
             assert!(frames.join(",") == expected_frames, "data mismatch row {n}");
             assert!(link.driver.uncertain().is_none());
             complete[idx] += 1;
         }
     }
+    assert!(resumed > 0);
     assert_eq!(complete[0] + stopped[0], 264);
     assert_eq!(complete[1] + stopped[1], 264);
     println!("Python control differential PASS, full traces {complete:?}, stopped timeout prefixes {stopped:?}");

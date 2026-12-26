@@ -127,7 +127,13 @@ pub fn projection(sample: Snapshot, prerequisite: Registration) -> Projection {
             2 => 5, // roaming
             _ => 4, // no current report or conflicting domains
         },
-        access_technologies: technologies,
+        // A circuit registration retained from LTE is not evidence that
+        // standalone packet service is currently using an LTE anchor.
+        access_technologies: if sample.standalone_nr() {
+            1 << 15
+        } else {
+            technologies
+        },
         prerequisite,
     }
 }

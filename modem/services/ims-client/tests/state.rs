@@ -993,3 +993,82 @@ fn invalid_ussi_short_or_failed_cleanup_is_never_replayed() {
 
 #[path = "state/mt.rs"]
 mod mt;
+
+#[test]
+fn a_second_dial_is_answered_by_its_leg_or_by_a_refusal() {
+    let mut s = confirmed();
+    s.send(A, 3, 0, Command::EnableMulti, written).unwrap();
+    s.legacy(A, 0, "multi ready").unwrap();
+    assert_eq!(
+        s.send(A, 4, 0, Command::DialLeg("200"), forbidden),
+        Err(Error::WrongState)
+    );
+    s.send(A, 4, 0, Command::Dial("100"), written).unwrap();
+    s.action(A, 0, "1 7 voice 1 dial 1 100").unwrap();
+    s.observe(A, 5, 0, Observation::Inviting { dialog: 1 }, written)
+        .unwrap();
+    s.action(A, 0, "1 7 permit 1").unwrap();
+    s.legacy(A, 0, "out 4 active").unwrap();
+    s.legacy(A, 0, "multi 1-8 active").unwrap();
+    // Without a request neither a new outgoing leg nor a refusal is ours.
+    assert!(s.legacy(A, 0, "multi 2-9 dialing").unwrap().is_none());
+    assert!(s.legacy(A, 0, "multi refused busy").unwrap().is_none());
+    for bad in ["", "sip:x", "2 0", "+", "1\n"] {
+        assert_eq!(
+            s.send(A, 6, 0, Command::DialLeg(bad), forbidden),
+            Err(Error::InvalidArgs)
+        );
+    }
+    s.send(A, 6, 0, Command::DialLeg("+200"), |bytes| {
+        assert_eq!(bytes, b"multi dial +200\n");
+        written(bytes)
+    })
+    .unwrap();
+    assert_eq!(
+        s.send(A, 7, 0, Command::DropAll, forbidden),
+        Err(Error::WrongState)
+    );
+    let action = s
+        .action(A, 0, "1 7 voice 1 multi dial +200")
+        .unwrap()
+        .unwrap();
+    assert_eq!(action.serial, Some(6));
+    assert!(s.action(A, 0, "1 7 voice 1 multi dial x").is_err());
+    let refused = s.legacy(A, 0, "multi refused busy").unwrap().unwrap();
+    assert_eq!(refused.serial, Some(6));
+    assert!(matches!(refused.kind, EventKind::MultiRefused(why) if why == "busy"));
+
+    s.send(A, 7, 0, Command::DialLeg("200"), written).unwrap();
+    // The first call may leave before the new leg is named.
+    assert_eq!(
+        s.legacy(A, 0, "multi 1-8 held").unwrap().unwrap().serial,
+        None
+    );
+    for (line, serial) in [
+        ("multi 2-10 dialing", Some(7)),
+        ("multi 2-10 alerting", None),
+        ("multi 2-10 active", None),
+    ] {
+        assert_eq!(s.legacy(A, 0, line).unwrap().unwrap().serial, serial);
+    }
+    assert_eq!(
+        s.send(A, 8, 0, Command::DialLeg("300"), forbidden),
+        Err(Error::WrongState)
+    );
+    let key = LegKey {
+        position: 2,
+        serial: 10,
+    };
+    let drop = Command::Multi {
+        action: MultiAction::Drop,
+        key,
+    };
+    s.send(A, 8, 0, drop, written).unwrap();
+    assert_eq!(
+        s.legacy(A, 0, "multi 2-10 ended local")
+            .unwrap()
+            .unwrap()
+            .serial,
+        Some(8)
+    );
+}

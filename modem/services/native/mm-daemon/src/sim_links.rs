@@ -68,6 +68,10 @@ impl Links {
         Ok(self.prior_tray.map(Tray::status) != next.map(Tray::status))
     }
 
+    pub(super) fn tray(&self) -> Option<Tray> {
+        self.tray
+    }
+
     pub(super) fn modem_only(&self) -> bool {
         self.tray.is_some()
     }
@@ -75,6 +79,11 @@ impl Links {
     #[cfg(all(feature = "service", not(feature = "guest")))]
     pub(super) fn same_tray(&self, next: Option<Tray>) -> bool {
         self.tray == next
+    }
+
+    /// See `help_line`: a slot without a card is opened for a call.
+    pub(super) fn open_empty(&mut self, slot: Slot) -> Result<Binding> {
+        self.state.open_empty(slot)
     }
 
     pub(super) fn update(&mut self, line: Line, radio: Option<Radio>) -> Result<()> {
@@ -183,6 +192,7 @@ fn display(tray: Tray) -> Interfaces {
         access: 0,
         packet: 0,
         packet_code: None,
+        packet_act: None,
         circuit: false,
         quality: (0, false),
         modem_state: Some(-1), // MM_MODEM_STATE_FAILED
@@ -196,7 +206,7 @@ fn display(tray: Tray) -> Interfaces {
             3u32
         };
         fields.extend(properties! {
-            "Sim"=>ObjectPath::from("/"), "SimSlots"=>vec![ObjectPath::from("/")],
+            "Sim"=>ObjectPath::from("/"), "SimSlots"=>crate::bus::sim_slots(Slot::One, false),
             "StateFailedReason"=>reason
         });
     }
@@ -213,21 +223,16 @@ fn clear_card(slot: Slot, linked: bool) -> dbus::Message {
         SIM,
         properties! {
             "Active"=>linked,"Imsi"=>String::new(),"OperatorIdentifier"=>String::new(),
-            "OperatorName"=>String::new()
+            "OperatorName"=>String::new(),"Gid1"=>Vec::<u8>::new(),"Gid2"=>Vec::<u8>::new()
         },
     )
 }
 
 fn unlink(slot: Slot) -> dbus::Message {
-    let slots = if slot == Slot::One {
-        vec![ObjectPath::from("/")]
-    } else {
-        vec![]
-    };
     changed(
         &modem(slot),
         MODEM,
-        properties! {"Sim"=>ObjectPath::from("/"),"SimSlots"=>slots},
+        properties! {"Sim"=>ObjectPath::from("/"),"SimSlots"=>crate::bus::sim_slots(slot, false)},
     )
 }
 
@@ -389,6 +394,7 @@ mod tests {
             access: 0,
             packet: 0,
             packet_code: None,
+            packet_act: None,
             circuit: false,
             quality: (0, false),
             modem_state: None,
@@ -544,10 +550,17 @@ mod tests {
             for name in ["Imsi", "OperatorIdentifier", "OperatorName"] {
                 assert_eq!(blank[name].0.as_str(), Some(""));
             }
-            assert_eq!(
-                fields(&unlink(s), &modem(s), MODEM)["Sim"].0.as_str(),
-                Some("/")
-            );
+            let unlinked = fields(&unlink(s), &modem(s), MODEM);
+            assert_eq!(unlinked["Sim"].0.as_str(), Some("/"));
+            // Both holders stay listed, now empty, so the slot numbers keep
+            // their meaning for a client which only counts the entries.
+            let slots: Vec<_> = unlinked["SimSlots"]
+                .0
+                .as_iter()
+                .unwrap()
+                .map(|p| p.as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(slots, ["/", "/"]);
         }
     }
 

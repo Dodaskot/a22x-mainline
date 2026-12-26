@@ -1,7 +1,7 @@
 use a22x_telephony::{
     backend::{
         Action, Backend, CallState, Change, Direction, Id, Outcome, Reason, SmsState, Start, State,
-        Ticket, MAX_OBJECTS, MAX_TEXT_BYTES,
+        Ticket, CALL_ROOM, MAX_OBJECTS, MAX_TEXT_BYTES,
     },
     subscription::{
         Binding, Line, LineState,
@@ -324,7 +324,7 @@ fn malformed_or_excessive_work_never_reaches_dispatch() {
         b.create_sms(Explicit(One), TEST.into(), "x".repeat(MAX_TEXT_BYTES + 1)),
         Err(Error::InvalidArgs)
     );
-    for _ in 0..MAX_OBJECTS {
+    for _ in 0..MAX_OBJECTS - CALL_ROOM {
         b.create_sms(Explicit(One), TEST.into(), "x".into())
             .unwrap();
     }
@@ -675,4 +675,69 @@ fn same_subscription_call_waiting_is_explicit_and_bounded() {
         b.observe_call(owner, first, 7, Reason::Ended, None),
         Err(Error::Stale)
     );
+}
+
+#[test]
+fn delivery_status_is_recorded_only_on_a_sent_outgoing_message_of_its_owner() {
+    let mut b = ready();
+    let draft = b
+        .create_sms(Explicit(One), TEST.into(), "text".into())
+        .unwrap();
+    let owner = b.object(draft).unwrap().owner;
+    let other = b.line(Two).owner;
+    assert_eq!(b.object(draft).unwrap().delivery_status, None);
+    assert_eq!(b.set_sms_delivery(owner, draft, 0), Err(Error::WrongState));
+    confirm(&mut b, draft, Action::Send);
+    assert_eq!(b.set_sms_delivery(other, draft, 0), Err(Error::Stale));
+    b.set_sms_delivery(owner, draft, 0x20).unwrap();
+    b.set_sms_delivery(owner, draft, 0).unwrap();
+    assert_eq!(b.object(draft).unwrap().delivery_status, Some(0));
+    // The message state itself is untouched by a report.
+    assert_eq!(b.object(draft).unwrap().state, State::Sms(SmsState::Sent));
+}
+
+#[test]
+fn a_status_report_is_its_own_object_and_outlives_the_submitted_one() {
+    let mut b = ready();
+    let owner = b.line(One).owner;
+    let report = b.publish_status_report(owner, TEST, 7, 0).unwrap();
+    let object = b.object(report).unwrap();
+    assert!(object.sms_report && object.sms_reference == Some(7));
+    assert_eq!(object.state, State::Sms(SmsState::Received));
+    let stale = Binding {
+        generation: owner.generation + 1,
+        ..owner
+    };
+    assert_eq!(
+        b.publish_status_report(stale, TEST, 7, 0),
+        Err(Error::Stale)
+    );
+    for reference in 0..20 {
+        b.publish_status_report(owner, TEST, reference, 0).unwrap();
+    }
+    assert!(b.objects().filter(|o| o.sms_report).count() <= 16);
+    assert!(b.object(report).is_err() && b.is_status_report(report));
+}
+
+/// A client that never deletes messages must not take the telephone away.
+#[test]
+fn undeleted_messages_leave_room_for_calls() {
+    let mut b = ready();
+    let owner = b.line(Slot::One).owner;
+    let mut kept = 0;
+    let full = loop {
+        kept += 1;
+        assert!(kept <= MAX_OBJECTS as u64 + 1, "no limit at all");
+        let text = Some("text".to_owned());
+        if let Err(error) = b.incoming(owner, kept, "+5550".into(), text) {
+            break error;
+        }
+        b.drain().for_each(drop);
+    };
+    assert_eq!(full, Error::TooMany);
+    let id = b.create_call(Explicit(One), "112".into()).expect("a dial");
+    assert!(matches!(b.object(id).unwrap().state, State::Call(..)));
+    b.drain().for_each(drop);
+    b.refuse_draft(owner, id).unwrap();
+    b.incoming(owner, 1, "+5551".into(), None).expect("a ring");
 }

@@ -55,7 +55,7 @@ impl Service {
         if !self.visible(b, owner, id) {
             return Err(Error::NotFound);
         }
-        if !b.line(owner.slot).state.unlocked() {
+        if !b.speaks(owner) {
             return Err(Error::WrongState);
         }
         Ok(owner)
@@ -81,7 +81,9 @@ impl Service {
             if phase == Phase::Ended || object.owner != owner || !self.visible(b, owner, id) {
                 continue;
             }
-            let kind = if dialog.is_some_and(|d| d.volte_path == Some(id) || d.leg(id).is_some()) {
+            let kind = if dialog
+                .is_some_and(|d| d.volte_path == Some(id) || d.leg(id).is_some() || d.placed(id))
+            {
                 Kind::Ims
             } else if phase == Phase::Draft {
                 Kind::Draft

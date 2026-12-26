@@ -7551,6 +7551,96 @@ cfg80211_regd_set_wiphy(IN struct wiphy *prWiphy)
 }
 #endif
 
+/* A receiver that listens all the time cannot let the chip and its 26 MHz clock
+ * rest. If the user has power save off, use it for the sleep only.
+ */
+static void mtk_wow_power_save(struct GLUE_INFO *prGlueInfo, u_int8_t fgEnable)
+{
+	static uint32_t u4Changed;
+	struct PARAM_POWER_MODE_ rPowerMode;
+	struct net_device *prDev;
+	uint32_t u4Idx, u4BufLen, rStatus;
+	uint8_t ucBssIdx;
+
+	for (u4Idx = 0; u4Idx < KAL_AIS_NUM; u4Idx++) {
+		prDev = wlanGetNetDev(prGlueInfo, u4Idx);
+		if (!prDev || !prDev->ieee80211_ptr)
+			continue;
+		ucBssIdx = wlanGetBssIdx(prDev);
+		if (!IS_BSS_INDEX_VALID(ucBssIdx))
+			continue;
+		if (fgEnable) {
+			if (kalGetMediaStateIndicated(prGlueInfo, ucBssIdx) !=
+			    MEDIA_STATE_CONNECTED)
+				continue;
+			DBGLOG(REQ, STATE,
+				"wow: BSS %u power save %s, CAM votes 0x%x\n",
+				ucBssIdx,
+				prDev->ieee80211_ptr->ps ? "on" : "off",
+				prGlueInfo->prAdapter->rWlanInfo
+					.u4PowerSaveFlag[ucBssIdx]);
+			if (prDev->ieee80211_ptr->ps)
+				continue;
+		} else {
+			if (!(u4Changed & BIT(u4Idx)))
+				continue;
+			u4Changed &= ~BIT(u4Idx);
+			if (prDev->ieee80211_ptr->ps)
+				continue;
+		}
+		rPowerMode.ucBssIdx = ucBssIdx;
+		rPowerMode.ePowerMode = fgEnable ? Param_PowerModeFast_PSP :
+			Param_PowerModeCAM;
+		rStatus = kalIoctl(prGlueInfo,
+			wlanoidSet802dot11PowerSaveProfile, &rPowerMode,
+			sizeof(rPowerMode), FALSE, FALSE, TRUE, &u4BufLen);
+		if (rStatus != WLAN_STATUS_SUCCESS)
+			DBGLOG(REQ, WARN, "wow: BSS %u power save %u: 0x%x\n",
+				ucBssIdx, fgEnable, rStatus);
+		if (fgEnable)
+			u4Changed |= BIT(u4Idx);
+	}
+}
+
+/* With WoWLAN the connection stays and every packet the firmware passes on
+ * wakes the phone. Do what the stock supplicant asks for with SETSUSPENDMODE:
+ * the firmware answers ARP and neighbour requests and listens to fewer
+ * beacons. Of the multicast groups only router advertisements are left, the
+ * groups that some program joined (mDNS, LLMNR) would wake it all the time.
+ */
+static void mtk_wow_filter(struct GLUE_INFO *prGlueInfo, u_int8_t fgEnable)
+{
+	static const uint8_t aucAllNodes[MAC_ADDR_LEN] = {
+		0x33, 0x33, 0, 0, 0, 1};
+	struct PARAM_MULTICAST_LIST rMcAddrList;
+	uint32_t u4Idx, u4SetInfoLen;
+
+	if (prGlueInfo->fgIsInSuspendMode == fgEnable)
+		return;
+	prGlueInfo->fgIsInSuspendMode = fgEnable;
+	if (fgEnable)
+		mtk_wow_power_save(prGlueInfo, TRUE);
+	wlanSetSuspendMode(prGlueInfo, fgEnable);
+	p2pSetSuspendMode(prGlueInfo, fgEnable);
+	if (!fgEnable) {
+		mtk_wow_power_save(prGlueInfo, FALSE);
+		return;
+	}
+
+	for (u4Idx = 0; u4Idx < KAL_AIS_NUM; u4Idx++) {
+		if (!wlanGetNetDev(prGlueInfo, u4Idx))
+			continue;
+		kalMemZero(&rMcAddrList, sizeof(rMcAddrList));
+		kalMemCopy(rMcAddrList.aucMcAddrList, aucAllNodes,
+			   MAC_ADDR_LEN);
+		rMcAddrList.ucBssIdx = u4Idx;
+		rMcAddrList.ucAddrNum = 1;
+		kalIoctl(prGlueInfo, wlanoidSetMulticastList, &rMcAddrList,
+			 sizeof(rMcAddrList), FALSE, FALSE, TRUE,
+			 &u4SetInfoLen);
+	}
+}
+
 int mtk_cfg80211_suspend(struct wiphy *wiphy,
 			 struct cfg80211_wowlan *wow)
 {
@@ -7571,6 +7661,8 @@ int mtk_cfg80211_suspend(struct wiphy *wiphy,
 
 
 	if (prGlueInfo && prGlueInfo->prAdapter) {
+		if (wow)
+			mtk_wow_filter(prGlueInfo, TRUE);
 		set_bit(SUSPEND_FLAG_FOR_WAKEUP_REASON,
 			&prGlueInfo->prAdapter->ulSuspendFlag);
 		set_bit(SUSPEND_FLAG_CLEAR_WHEN_RESUME,
@@ -7624,6 +7716,7 @@ int mtk_cfg80211_resume(struct wiphy *wiphy)
 #endif
 	clear_bit(SUSPEND_FLAG_CLEAR_WHEN_RESUME,
 		  &prAdapter->ulSuspendFlag);
+	mtk_wow_filter(prGlueInfo, FALSE);
 
 	rStatus = kalIoctl(prGlueInfo,
 			wlanoidIndicateBssInfo,

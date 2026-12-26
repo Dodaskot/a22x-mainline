@@ -80,7 +80,15 @@ struct Previous {
     generation: Generation,
     at: u64,
     delay: u64,
+    /// Requests since the network last gave this connection.
+    tries: u8,
 }
+
+/// Quick requests for a connection which the network does not give, about an
+/// hour in all. A visited network without an agreement, or an operator
+/// without IMS, will not change its mind sooner than that.
+pub const QUICK: u8 = 7;
+const SLOW: u64 = 3600 * S;
 /// Exactly one outstanding result, including across generation changes.
 /// A delayed or lost result is never a signal to resubmit.
 pub struct Interface {
@@ -88,6 +96,8 @@ pub struct Interface {
     now: u64,
     serial: u64,
     previous: Option<Previous>,
+    /// The next request after a session which was accepted.
+    resume: Option<u64>,
     configured: Option<u64>,
     activation: Option<Sample>,
     pdn: pdn::State,
@@ -105,6 +115,7 @@ impl Interface {
             now: 0,
             serial: 0,
             previous: None,
+            resume: None,
             configured: None,
             activation: None,
             pdn: pdn::State::default(),
@@ -144,7 +155,12 @@ impl Interface {
             return Ok(Plan::Idle);
         };
         let until = match s.link {
-            Link::Ready => return Ok(Plan::Ready),
+            Link::Ready => {
+                if let Some(p) = &mut self.previous {
+                    p.tries = 0;
+                }
+                return Ok(Plan::Ready);
+            }
             Link::Alias => self.configured.map(|t| t.saturating_add(20 * S)),
             Link::Missing if self.activation == Some(s) => {
                 return Ok(Plan::Request(Action::Activate))
@@ -152,7 +168,8 @@ impl Interface {
             Link::Missing => self
                 .previous
                 .filter(|p| p.generation == s.generation)
-                .map(|p| p.at.saturating_add(p.delay)),
+                .map(|p| p.at.saturating_add(p.delay))
+                .or(self.resume),
         };
         if let Some(t) = until.filter(|&t| t > now_ns) {
             return Ok(Plan::Until(t));
@@ -190,14 +207,20 @@ impl Interface {
         self.pdn.issue(action, sample);
         match action {
             Action::Define => {
-                let delay = self
-                    .previous
-                    .filter(|p| p.generation == generation)
-                    .map_or(60 * S, |p| (p.delay * 2).min(900 * S));
+                self.resume = None;
+                let earlier = self.previous.filter(|p| p.generation == generation);
+                let tries = earlier.map_or(1, |p| p.tries.saturating_add(1));
+                let delay = match earlier {
+                    None => 60 * S,
+                    Some(_) if tries >= QUICK => SLOW,
+                    // Also after a dead session, which may be followed at once.
+                    Some(p) => (p.delay * 2).clamp(120 * S, 900 * S),
+                };
                 self.previous = Some(Previous {
                     generation,
                     at: now_ns,
                     delay,
+                    tries,
                 });
                 // Reserve the follow-up while the generation is observed.
                 // A fresh sample can revoke it before the verdict arrives.
@@ -222,6 +245,11 @@ impl Interface {
             self.pending = None;
         }
         Ok(())
+    }
+    /// The network has not given this connection in any of the quick
+    /// requests. A new registration with the network starts over.
+    pub fn refused(&self) -> bool {
+        self.previous.is_some_and(|p| p.tries >= QUICK)
     }
     pub fn uncertain(&self) -> Option<Intent> {
         self.pending.filter(|_| self.unknown)

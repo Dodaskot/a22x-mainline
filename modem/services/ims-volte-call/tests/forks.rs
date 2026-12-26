@@ -205,3 +205,84 @@ fn excess_early_dialogs_cannot_reuse_or_evict_another_peers_sdp() {
         }
     }
 }
+
+#[test]
+fn the_end_of_one_early_dialog_leaves_the_others_alone() {
+    let ended = |tag, rseq| {
+        Event::Response(Response {
+            to_tag: Some(tag),
+            rseq,
+            ..response(199)
+        })
+    };
+    for reliable in [None, Some(9)] {
+        let (mut call, _) = inviting(PERSIST);
+        call.observe(START, progress("aa", 7, false)).unwrap();
+        call.observe(START, progress("bb", 7, true)).unwrap();
+        // The dialog heard last ends: no report, no media, no other packet.
+        let out = call.observe(START, ended("bb", reliable)).unwrap();
+        let packets = sent(&out);
+        assert_eq!(out.len(), usize::from(reliable.is_some()));
+        if reliable.is_some() {
+            assert!(packets[0].starts_with("PRACK ") && packets[0].contains(";tag=bb\r\n"));
+            assert!(call
+                .observe(START, ended("bb", reliable))
+                .unwrap()
+                .is_empty());
+        }
+        assert_eq!(call.phase(), Phase::Inviting);
+        let out = call.observe(START, accept("aa")).unwrap();
+        expect_media(&out, "aa", endpoint(), SDP);
+    }
+    // Media of the ended dialog is gone, also if it were accepted later.
+    let (mut call, _) = inviting(PERSIST);
+    call.observe(START, progress("aa", 7, false)).unwrap();
+    call.observe(START, ended("aa", None)).unwrap();
+    no_media(&call.observe(START, accept("aa")).unwrap());
+}
+
+#[test]
+fn a_second_endpoint_that_accepts_is_released_beside_the_conversation() {
+    let mut call = active(PERSIST);
+    let ok = |tag| {
+        Event::Response(Response {
+            to_tag: Some(tag),
+            ..answered()
+        })
+    };
+    let out = call.observe(START, ok("other")).unwrap();
+    let packets = sent(&out);
+    assert_eq!((out.len(), packets.len()), (2, 2));
+    assert!(packets[0].starts_with("ACK ") && packets[1].starts_with("BYE "));
+    assert!(packets.iter().all(|p| p.contains(";tag=other\r\n")));
+    // Its repeated answer gets the same ACK and no second BYE.
+    let again = call.observe(START, ok("other")).unwrap();
+    assert_eq!(sent(&again), [packets[0]]);
+    // The conversation is where it was and still ends by its own BYE.
+    assert_eq!(call.phase(), Phase::Active);
+    let end = call.observe(START, Event::Request(request("BYE"))).unwrap();
+    assert!(matches!(&end[0], Intent::Reply(s) if s.starts_with("SIP/2.0 200 ")));
+    assert_eq!(reports(&end), [Report::Ended(End::Remote)]);
+}
+
+#[test]
+fn an_accepted_session_timer_always_names_who_refreshes() {
+    for (asked, seen) in [
+        ("1800", "1800;refresher=uac"),
+        ("1800;refresher=uac", "1800;refresher=uac"),
+        ("1800;Refresher=uac", "1800;Refresher=uac"),
+        ("1800;other=1", "1800;other=1;refresher=uac"),
+    ] {
+        let mut call = active(PERSIST);
+        let update = Request {
+            session_expires: Some(asked),
+            ..request("UPDATE")
+        };
+        let out = call.observe(START, Event::Request(update)).unwrap();
+        let line = format!("\r\nRequire: timer\r\nSession-Expires: {seen}\r\n");
+        assert!(
+            matches!(&out[..], [Intent::Reply(s)] if s.contains(&line)),
+            "{asked}"
+        );
+    }
+}

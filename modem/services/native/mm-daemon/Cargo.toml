@@ -15,6 +15,10 @@ libdbus-sys = { version = "=0.2.7", features = ["vendored"] }
 [features]
 service = []
 guest = ["service"]
+# The service with the trial file of ims-access. Never in a release.
+trials = ["service", "a22x-ims-access/trials"]
+# IMS over Wi-Fi: the ePDG client, its provider and the private bus methods.
+swu = ["service", "a22x-ims-access/swu", "dep:a22x-epdg-trust", "dep:a22x-wifi-line", "dep:a22x-wifi-voice"]
 
 [dependencies]
 a22x-release-pins = { path = "../../release-pins" }
@@ -23,13 +27,20 @@ a22x-cb-watcher = { path = "../../cb-watcher" }
 a22x-mode-control = { path = "../../mode-control" }
 a22x-network-core = { path = "../../network-core" }
 a22x-data-service = { path = "../../data-service" }
+a22x-data-share = { path = "../../data-share" }
 a22x-data-files = { path = "../../data-files" }
+a22x-line-services = { path = "../../line-services" }
 a22x-link-io = { path = "../../link-io" }
 a22x-ims-runtime = { path = "../../ims-runtime", default-features = false }
 a22x-ims-live-ports = { path = "../../ims-live-ports", default-features = false }
 a22x-ims-line-native = { path = "../../ims-line-native", default-features = false }
 a22x-ims-access = { path = "../../ims-access", default-features = false }
+a22x-epdg-trust = { path = "../../epdg-trust", optional = true }
+a22x-wifi-line = { path = "../../wifi-line", optional = true }
+a22x-wifi-voice = { path = "../../wifi-voice", optional = true }
 a22x-ims-channel-native = { path = "../../ims-channel-native", default-features = false }
+a22x-ims-worker = { path = "../../ims-worker", default-features = false }
+a22x-carrier-profile = { path = "../../carrier-profile" }
 a22x-profile-index = { path = "../../profile-index" }
 a22x-mm-sim-state = { path = "../../mm-sim-state" }
 a22x-mm-notification = { path = "../../mm-notification" }
@@ -40,6 +51,7 @@ a22x-inbox-service = { path = "../../inbox-service" }
 a22x-audio-core = { path = "../../audio-core" }
 a22x-audio-io = { path = "../../audio-io" }
 a22x-n084-io = { path = "../../n084-io" }
+a22x-gsm-codec = { path = "../../gsm-codec" }
 a22x-mm-core = { path = "../mm-core" }
 a22x-signal-core = { path = "../../signal-core" }
 a22x-radio-core = { path = "../../radio-core" }
@@ -56,11 +68,14 @@ dbus = "0.9.12"
 libc = "0.2.191"
 
 [dev-dependencies]
-a22x-ims-access = { path = "../../ims-access", default-features = false, features = ["lab"] }
+a22x-wifi-line = { path = "../../wifi-line", features = ["lab"] }
+a22x-wifi-voice = { path = "../../wifi-voice" }
+a22x-ims-rtp = { path = "../../ims-rtp" }
+a22x-ims-access = { path = "../../ims-access", default-features = false, features = ["lab", "swu"] }
 a22x-ims-dispatch = { path = "../../ims-dispatch", default-features = false }
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = true
 codegen-units = 1
 strip = "symbols"

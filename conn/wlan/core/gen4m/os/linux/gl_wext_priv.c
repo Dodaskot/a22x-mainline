@@ -161,8 +161,8 @@ reqExtSetConfiguration(IN struct GLUE_INFO *prGlueInfo,
 #endif
 
 static uint32_t
-reqExtSetAcpiDevicePowerState(IN struct GLUE_INFO
-			      *prGlueInfo,
+reqExtSetAcpiDevicePowerState(IN struct ADAPTER
+			      *prAdapter,
 			      IN void *pvSetBuffer, IN uint32_t u4SetBufferLen,
 			      OUT uint32_t *pu4SetInfoLen);
 
@@ -2644,13 +2644,13 @@ priv_set_ndis(IN struct net_device *prNetDev,
 
 	if (prWlanReqEntry->eOidMethod == ENUM_OID_GLUE_ONLY) {
 		/* GLUE sw info only */
-		status = prWlanReqEntry->pfOidSetHandler(prGlueInfo,
+		status = prWlanReqEntry->pfOidSetHandler(prGlueInfo->prAdapter,
 				prNdisReq->ndisOidContent,
 				prNdisReq->inNdisOidlength, &u4SetInfoLen);
 	} else if (prWlanReqEntry->eOidMethod ==
 		   ENUM_OID_GLUE_EXTENSION) {
 		/* multiple sw operations */
-		status = prWlanReqEntry->pfOidSetHandler(prGlueInfo,
+		status = prWlanReqEntry->pfOidSetHandler(prGlueInfo->prAdapter,
 				prNdisReq->ndisOidContent,
 				prNdisReq->inNdisOidlength, &u4SetInfoLen);
 	} else if (prWlanReqEntry->eOidMethod ==
@@ -2787,13 +2787,13 @@ priv_get_ndis(IN struct net_device *prNetDev,
 
 	if (prWlanReqEntry->eOidMethod == ENUM_OID_GLUE_ONLY) {
 		/* GLUE sw info only */
-		status = prWlanReqEntry->pfOidQueryHandler(prGlueInfo,
+		status = prWlanReqEntry->pfOidQueryHandler(prGlueInfo->prAdapter,
 				prNdisReq->ndisOidContent,
 				prNdisReq->inNdisOidlength, &u4BufLen);
 	} else if (prWlanReqEntry->eOidMethod ==
 		   ENUM_OID_GLUE_EXTENSION) {
 		/* multiple sw operations */
-		status = prWlanReqEntry->pfOidQueryHandler(prGlueInfo,
+		status = prWlanReqEntry->pfOidQueryHandler(prGlueInfo->prAdapter,
 				prNdisReq->ndisOidContent,
 				prNdisReq->inNdisOidlength, &u4BufLen);
 	} else if (prWlanReqEntry->eOidMethod ==
@@ -3681,14 +3681,14 @@ reqExtSetConfiguration(IN struct GLUE_INFO *prGlueInfo,
  */
 /*----------------------------------------------------------------------------*/
 static uint32_t
-reqExtSetAcpiDevicePowerState(IN struct GLUE_INFO
-			      *prGlueInfo,
+reqExtSetAcpiDevicePowerState(IN struct ADAPTER
+			      *prAdapter,
 			      IN void *pvSetBuffer, IN uint32_t u4SetBufferLen,
 			      OUT uint32_t *pu4SetInfoLen)
 {
 	uint32_t rStatus = WLAN_STATUS_SUCCESS;
 
-	ASSERT(prGlueInfo);
+	ASSERT(prAdapter);
 	ASSERT(pvSetBuffer);
 	ASSERT(pu4SetInfoLen);
 

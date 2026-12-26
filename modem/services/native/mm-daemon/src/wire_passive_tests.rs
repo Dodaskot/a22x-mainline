@@ -117,3 +117,46 @@ fn complete_short_response_cannot_replace_the_following_control_verdict() {
         }
     }
 }
+
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[test]
+fn secondary_registration_requires_a_single_valid_row_and_idle_peers() {
+    fn check(primary: &str, secondary: &str, same_sec: bool, empty: bool) -> Result<Option<u32>> {
+        let mut scan = RegistrationScan::default();
+        for (slot, text) in [(Slot::One, primary), (Slot::Two, secondary)] {
+            let seen = if slot == Slot::One && text.is_empty() {
+                0
+            } else {
+                41
+            };
+            if let Some(ring) = Ring::passive(Ok(text.as_bytes().to_vec()), Kind::Calls, seen)? {
+                scan.observe(slot, &ring, ring.since(seen)?);
+            }
+        }
+        Ok(scan.finish(same_sec, empty))
+    }
+    let registration = format!("42 10 080503{}\n", "00".repeat(28));
+    assert_eq!(check("", &registration, true, true), Ok(Some(42)));
+    assert_eq!(check("", &registration, false, true), Ok(None));
+    assert_eq!(check("", &registration, true, false), Ok(None));
+    assert_eq!(check("42 10 020603\n", &registration, true, true), Ok(None));
+    assert_eq!(check("42 10 020603", &registration, true, true), Ok(None));
+    for command in ["020603", "040103", "0d1003", "800102", "080502", "080603"] {
+        assert_eq!(
+            check("", &registration.replace("080503", command), true, true),
+            Ok(None)
+        );
+    }
+    for bad in [
+        registration.trim_end().to_owned(),
+        registration.replace("080503", "08050300"),
+        registration.replace("080503", "0805"),
+        format!("{registration}{registration}"),
+        format!("{registration}43 11 020603\n"),
+        format!("42 10 020603\n{}", registration.replace("42 ", "43 ")),
+    ] {
+        assert_eq!(check("", &bad, true, true), Ok(None));
+    }
+    assert!(check("", &registration.replace("42 ", "43 "), true, true).is_err());
+    assert!(check("", &registration.replace("080503", "0805gg"), true, true).is_err());
+}

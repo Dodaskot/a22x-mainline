@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ParamUnitDesc version="1.0">
+ <CategoryTypeList>
+  <CategoryType name="Band" wording="Band">
+   <Category name="NB"/>
+   <Category name="WB"/>
+   <Category name="SWB"/>
+  </CategoryType>
+  <CategoryType name="Profile" wording="Profile">
+   <Category name="Handset"/>
+   <Category name="MagiConference"/>
+  </CategoryType>
+ </CategoryTypeList>
+ <ParamUnit>
+  <Param name="dmnr_para" type="ushort_array"/>
+ </ParamUnit>
+</ParamUnitDesc>

@@ -12,8 +12,10 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(unsafe_code)]
 
+mod aes;
 mod agent;
 mod agreement;
+mod carriage;
 mod digest;
 mod equipment;
 mod esp;
@@ -25,21 +27,35 @@ mod link;
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod linux;
+mod outbound;
 mod request;
 mod secret;
+mod shape;
 mod stream;
+#[cfg(feature = "swu")]
+pub mod swu;
+mod terms;
 
-pub use a22x_ims_core as sip;
+pub use a22x_ims_core::{self as sip, Naming};
 pub use a22x_ims_worker::session::{equipment_radio, EquipmentError, RadioGeneration};
 pub use agent::{
-    Agent, Ask, Begin, Clock, Config, Kind, Modem, Note, Offer, Protected, Query, Record, Reply,
+    call_trace, Agent, Ask, Begin, CallMethod, CallTrace, Clock, Config, DatagramResult, Kind,
+    Modem, Note, Offer, Protected, Query, Record, Reply, Sms, Via,
 };
+pub use agreement::Security;
+pub use carriage::Transport;
+pub use digest::ChallengeIssue;
 pub use equipment::Equipment;
 pub use identity::Receipt;
+#[cfg(all(target_os = "linux", feature = "swu"))]
+pub use linux::Uplink;
 #[cfg(target_os = "linux")]
 pub use linux::{Linux, Urandom};
+pub use outbound::StreamProgress;
 pub use secret::{Secret, Sensitive};
-pub use stream::{Event as StreamEvent, Opening, Stream, Tunnel};
+pub use shape::run_shape;
+pub use stream::{Event as StreamEvent, Listening, Opening, Stream, Tunnel};
+pub use terms::InviteTerms;
 
 /// Field-free errors. A value of the protocol must not escape by a report.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -98,6 +114,46 @@ pub trait Net {
         peer: std::net::Ipv6Addr,
         port: u16,
     ) -> std::io::Result<Box<dyn Opening>>;
+
+    /// UDP from local:port to the SIP port of the peer, and back from any of
+    /// its ports. Only for an operator without associations, like the next
+    /// two: a backend has to know them expressly.
+    fn plain(
+        &mut self,
+        _local: std::net::Ipv6Addr,
+        _peer: std::net::Ipv6Addr,
+        _port: u16,
+    ) -> std::io::Result<Box<dyn Socket>> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    /// A TCP listener on local:port which only takes the peer.
+    fn plain_stream(
+        &mut self,
+        _local: std::net::Ipv6Addr,
+        _peer: std::net::Ipv6Addr,
+        _port: u16,
+    ) -> std::io::Result<Box<dyn Opening>> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    /// A TCP connection to the SIP port of the peer.
+    fn plain_connect(
+        &mut self,
+        _local: std::net::Ipv6Addr,
+        _peer: std::net::Ipv6Addr,
+    ) -> std::io::Result<Box<dyn Opening>> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    /// Open an isolated client for the agreed UE and proxy port pair.
+    /// A backend without support must not use a public socket instead.
+    fn connect(
+        &mut self,
+        _local: std::net::Ipv6Addr,
+        _peer: std::net::Ipv6Addr,
+        _ports: (u16, u16),
+    ) -> std::io::Result<Box<dyn Opening>> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 pub trait Entropy {

@@ -2,6 +2,8 @@
 //! Only explicit --wake enables the fixed local power broker.
 #![deny(unsafe_op_in_unsafe_fn)]
 mod broker;
+#[path = "power_socket.rs"]
+mod power_socket;
 pub(crate) mod reader;
 use a22x_ims_worker::{
     lifecycle::{self, Notice, Output},
@@ -23,9 +25,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 const USAGE: &str =
-    "a22x-ims --generation N --events-fd N --actions-fd N --marker-dir DIR [--slot 1|2] [--wake]";
+    "a22x-ims --generation N --events-fd N --actions-fd N --marker-dir DIR [--slot 1|2] [--after-ticket N] [--wake]";
 struct Config {
     owner: Binding,
+    ticket_floor: u64,
     events: RawFd,
     actions: RawFd,
     marker: PathBuf,
@@ -35,6 +38,7 @@ fn config() -> Option<Config> {
     let (mut slot, mut generation, mut events, mut actions, mut marker, mut wake) =
         (None, None, None, None, None, false);
     let mut args = std::env::args_os().skip(1);
+    let mut floor = None;
     while let Some(flag) = args.next() {
         match flag.to_str()? {
             "--slot" if slot.is_none() => {
@@ -50,6 +54,18 @@ fn config() -> Option<Config> {
                 actions = Some(args.next()?.to_str()?.parse::<i32>().ok()?)
             }
             "--marker-dir" if marker.is_none() => marker = Some(PathBuf::from(args.next()?)),
+            "--after-ticket" if floor.is_none() => {
+                let raw = args.next()?;
+                let raw = raw.to_str()?;
+                let n = raw.parse::<u64>().ok()?;
+                if n == 0
+                    || n > a22x_ims_worker::registration::MAX_TICKET_FLOOR
+                    || raw != n.to_string()
+                {
+                    return None;
+                }
+                floor = Some(n);
+            }
             "--wake" if !wake => wake = true,
             _ => return None,
         }
@@ -73,6 +89,7 @@ fn config() -> Option<Config> {
     }
     Some(Config {
         owner: Binding { slot, generation },
+        ticket_floor: floor.unwrap_or(0),
         events,
         actions,
         marker,
@@ -431,7 +448,7 @@ fn run(cfg: &Config, output: &mut Output<'_, File>) -> io::Result<()> {
     let mut alarm = Alarm::open_linux(cfg.wake, Timer::new);
     // Declare after the optional alarm so an error releases the lease first.
     let mut actions = Actions::new(file, owner, cfg.wake.then(Linux::default))?;
-    let mut reader = Reader::new(owner, clock()?, directory)?;
+    let mut reader = Reader::new(owner, clock()?, directory, cfg.ticket_floor)?;
     let mut startup = [fd(0), fd(signals.as_raw_fd())];
     wait(&mut startup, 0)?;
     if !actions.start(&startup)? {

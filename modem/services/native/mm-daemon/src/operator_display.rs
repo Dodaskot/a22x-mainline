@@ -88,10 +88,10 @@ impl Manager<'_> {
         // binding. A confirmed, possibly six-digit result is not a new
         // prefix search and must not be shortened or inferred from roaming.
         #[cfg(not(feature = "guest"))]
-        let home = self.data.as_ref().and_then(|data| match slot {
-            Slot::One => data.primary_label_home(current.owner),
-            Slot::Two => data.secondary_home(current.owner),
-        });
+        let home = self
+            .data
+            .as_ref()
+            .and_then(|data| data.label_home(current.owner));
         #[cfg(feature = "guest")]
         let home: Option<a22x_profile_service::Home> = None;
         Some(Labels::new(
@@ -114,7 +114,40 @@ impl Manager<'_> {
         if let (Some(label), Some(properties)) = (label, out.get_mut(SIM)) {
             properties.extend(fields(label, None, "OperatorIdentifier"));
         }
+        // The name is the card's own service provider name, or none.
+        if let Some(properties) = out.get_mut(SIM) {
+            properties.insert("OperatorName".into(), value(self.card_name(slot)));
+            #[cfg(all(feature = "service", not(feature = "guest")))]
+            for (name, group) in ["Gid1", "Gid2"].into_iter().zip(self.card_groups(slot)) {
+                properties.insert(name.into(), value(group));
+            }
+        }
         out
+    }
+
+    /// The one voicemail number which the public catalogue gives for the
+    /// home network of this card. Two different numbers are no answer.
+    #[cfg(not(feature = "guest"))]
+    pub(super) fn provider_mailbox(&self, slot: Slot) -> Option<&str> {
+        let radio = self.published_radio(slot)?;
+        let current = self.operator_observation(slot, radio)?;
+        let label = self.operators.rows[slot as usize].sim(current)?;
+        self.operators.plan.as_deref()?.voicemail(&label.code)
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    fn card_groups(&self, slot: Slot) -> [Vec<u8>; 2] {
+        self.books.groups(self.backend.line(slot).owner)
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    fn card_name(&self, slot: Slot) -> String {
+        self.books.name(self.backend.line(slot).owner).to_owned()
+    }
+
+    #[cfg(any(not(feature = "service"), feature = "guest"))]
+    fn card_name(&self, _slot: Slot) -> String {
+        String::new()
     }
 
     pub(super) fn operator_modem(&self, slot: Slot, radio: Radio, out: &mut Interfaces) {
@@ -173,6 +206,16 @@ impl Manager<'_> {
             self.operator_labels(slot, serving[slot as usize])
                 .unwrap_or_default()
         });
+        for slot in Slot::ALL {
+            let current = self
+                .published_radio(slot)
+                .and_then(|radio| self.operator_observation(slot, radio))
+                .filter(|o| o.registered());
+            if let Some(o) = current {
+                let country = rows[slot as usize].country;
+                self.backend.emergency_country(o.owner, country);
+            }
+        }
         let previous = std::mem::replace(&mut self.operators.rows, rows);
         for slot in Slot::ALL {
             if self.published_radio(slot).is_none() {
@@ -192,11 +235,12 @@ impl Manager<'_> {
                 &previous[i]
             };
             for (path, interface, delta) in [
-                (
-                    sim(slot),
-                    SIM,
-                    fields(&current.sim, Some(&before.sim), "OperatorIdentifier"),
-                ),
+                (sim(slot), SIM, {
+                    // The SIM's name comes from the card, not from the index.
+                    let mut delta = fields(&current.sim, Some(&before.sim), "OperatorIdentifier");
+                    delta.remove("OperatorName");
+                    delta
+                }),
                 (
                     modem(slot),
                     REG,

@@ -76,7 +76,7 @@ def failed_call(lane, stage):
 
     ims = Record(imsi="", me="2001:db8::1", pc=4321, pcscf="2001:db8::2", p_ps=5060, routes=[],
                  identity="sip:caller@example.invalid", contact=lambda: "<sip:caller@[2001:db8::1]>",
-                 server="synthetic", sdp_id=7, send=lambda packet: stop(packet.split()[0]))
+                 server="s", sdp_id=7, send=lambda packet: stop(packet.split()[0]))
     cmds = Record(poll=noop, drop=noop, take=lambda *keys: ("call", "@44 "+number) if "call" in keys else None)
     service = Record(ims=ims, cmds=cmds, stopping=False, usable=lambda: True, check_session=noop,
                      dialog_rejected=lambda _: False, binding_loss=False, ussi=Record(read=lambda *_: next(replies), control=noop),

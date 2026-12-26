@@ -7,6 +7,8 @@ mod data;
 #[cfg(all(feature = "service", not(feature = "guest")))]
 #[path = "ims.rs"]
 mod ims;
+#[cfg(all(test, feature = "service", not(feature = "guest")))]
+pub(crate) use ims::bench_profile;
 #[cfg(all(feature = "service", not(feature = "guest")))]
 pub(crate) use ims::Preferences;
 #[cfg(all(test, feature = "service", not(feature = "guest")))]
@@ -29,7 +31,9 @@ const ENTRY: &str = "libexec/a22x-mm/a22x-modemd";
 const COMPONENT: &str = "libexec/a22x-mm/component.json";
 const POLICY: &[u8] = include_bytes!("../../profile/a22x-modemd.conf");
 const PROFILE: &[u8] = include_bytes!("../../profile/a22x-modemd-r1.service.in");
-const MAX_ELF: u64 = 4 << 20;
+/// One program of the release, this one included. The launcher, the owner of
+/// the adapter and the packer of BOOT have the same limit.
+const MAX_ELF: u64 = 6 << 20;
 pub const JOURNAL: &str = "var/lib/a22x-mm-native";
 pub const WRITER: &str = "/run/systemd/system/a22x-sms-store.service";
 pub const MARKER: &str = "/run/a22x-selected/mm.inbox.native";
@@ -44,13 +48,42 @@ const RETIRED: &str = "var/lib/a22x-mm-retired";
 const RETIRED_MAX: usize = 64;
 
 pub fn directory(path: &Path, uid: u32, private: bool) -> Result<()> {
+    checked_directory(path, uid, private).map(drop)
+}
+
+fn checked_directory(path: &Path, uid: u32, private: bool) -> Result<Metadata> {
     let m = path.symlink_metadata().map_err(|_| Fail::Policy)?;
     require(
         m.is_dir()
             && m.uid() == uid
             && m.mode() & 0o022 == 0
             && (!private || m.mode() & 0o7777 == 0o700),
-    )
+    )?;
+    Ok(m)
+}
+
+/// The lines which the trial of SMS over IMS names. One unknown word voids
+/// all of them.
+#[cfg(not(feature = "guest"))]
+#[cfg_attr(not(feature = "service"), allow(dead_code))]
+fn sms_lines(text: &str) -> [bool; 2] {
+    let words: Vec<_> = text.split_ascii_whitespace().collect();
+    let known = words.iter().all(|w| matches!(*w, "sim1" | "sim2"));
+    ["sim1", "sim2"].map(|slot| known && words.contains(&slot))
+}
+
+#[cfg(not(feature = "guest"))]
+#[test]
+fn the_trial_of_messages_names_its_lines_and_nothing_else() {
+    for (text, lines) in [
+        ("", [false, false]),
+        ("sim2\n", [false, true]),
+        ("sim2 sim1", [true, true]),
+        ("sim1 on", [false, false]),
+        ("SIM1", [false, false]),
+    ] {
+        assert_eq!(sms_lines(text), lines, "{text}");
+    }
 }
 
 pub fn missing(path: &Path) -> bool {
@@ -68,6 +101,12 @@ pub(super) fn stamp(path: &Path) -> Result<Stamp> {
         .map(|m| mark(&m))
         .map_err(|_| Fail::Policy)
 }
+
+/// "1\n" allows more than one IMS call per SIM.
+#[cfg_attr(feature = "guest", allow(dead_code))]
+const IMS_GROUPS: &str = "var/lib/a22x-modem/ims-groups";
+#[cfg(not(feature = "guest"))]
+const EMERGENCY_CALL: &str = "var/lib/a22x-modem/emergency-call";
 
 fn bytes(path: &Path, uid: u32, mode: Option<u32>, limit: u64) -> Result<Vec<u8>> {
     let m = path.symlink_metadata().map_err(|_| Fail::Policy)?;
@@ -91,6 +130,48 @@ fn bytes(path: &Path, uid: u32, mode: Option<u32>, limit: u64) -> Result<Vec<u8>
         .map_err(|_| Fail::Policy)?;
     require(out.len() as u64 == m.len() && stamp(path)? == mark(&m))?;
     Ok(out)
+}
+
+/// The saved network choice, below the modem root.
+#[cfg_attr(any(feature = "guest", not(feature = "service")), allow(dead_code))]
+pub(crate) const NETWORK_MODE: &str = "var/lib/a22x-modem/network-mode";
+
+#[cfg(all(feature = "service", not(feature = "guest")))]
+const LINE_SERVICES: &str = "etc/a22x/line-services";
+#[cfg(all(feature = "service", not(feature = "guest")))]
+const CARRIER_PROFILES: &str = "carrier-profiles";
+#[cfg(all(feature = "service", not(feature = "guest")))]
+const ACCESS_POINTS: &str = "access-points";
+/// Where the administrator puts a table, and where the release has its own.
+#[cfg(all(feature = "service", not(feature = "guest")))]
+const CARRIER_TABLES: [&str; 2] = ["etc/a22x", "run/a22x/share/a22x"];
+
+/// "N" (D18, the same for both SIMs) or "N1 N2", each a ModemManager mask of
+/// allowed modes, with or without the final newline.
+#[cfg_attr(feature = "guest", allow(dead_code))]
+pub(crate) fn parse_networks(raw: &[u8]) -> Option<[u32; 2]> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let one = |word: &str| {
+        (!word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) && word.len() <= 2)
+            .then(|| word.parse().ok())
+            .flatten()
+    };
+    match text.split_once(' ') {
+        None => one(text).filter(|m| (2..=30).contains(m)).map(|m| [m; 2]),
+        Some((a, b)) => {
+            let pair = [one(a)?, one(b)?];
+            pair.iter()
+                .all(|m| matches!(m, 2 | 6 | 14 | 30))
+                .then_some(pair)
+        }
+    }
+}
+
+/// The file content for a choice per SIM.
+#[cfg_attr(any(feature = "guest", not(feature = "service")), allow(dead_code))]
+pub(crate) fn networks_text(modes: [u32; 2]) -> String {
+    format!("{} {}\n", modes[0], modes[1])
 }
 
 pub fn read(path: &Path, uid: u32, private: bool, max: u64) -> Result<String> {
@@ -167,10 +248,18 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// The owner every file of this profile must have.
+    #[cfg_attr(any(feature = "guest", not(feature = "service")), allow(dead_code))]
+    pub fn uid(&self) -> u32 {
+        self.uid
+    }
+
     fn parents(&self, path: &Path) -> Result<()> {
         for parent in path.ancestors().skip(1) {
-            directory(parent, self.uid, false)?;
-            require(parent.symlink_metadata().map_err(|_| Fail::Policy)?.gid() == self.uid)?;
+            // Type, owner, mode and group must describe the same inode.
+            // Resolve every ancestor again on every walk, including root.
+            let md = checked_directory(parent, self.uid, false)?;
+            require(md.gid() == self.uid)?;
             if parent == self.root {
                 return Ok(());
             }
@@ -560,6 +649,12 @@ impl Profile {
         Ok(())
     }
 
+    /// An unknown effect of the data side, which starts again without it.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn set_aside(&self, path: &Path) -> bool {
+        path.parent() == Some(&self.root.join(JOURNAL)) && self.retire(path).is_ok()
+    }
+
     /// Move one marker into the bounded evidence directory.
     pub(super) fn retire(&self, path: &Path) -> Result<()> {
         require(self.writer_lock.is_some())?;
@@ -627,6 +722,26 @@ impl Profile {
         Ok(file)
     }
 
+    /// Keep incoming policy out of the transport journal and message spool.
+    #[cfg(not(feature = "guest"))]
+    pub(crate) fn incoming_directory(&self) -> Result<std::fs::File> {
+        self.confirm()?;
+        let dir = self.private_state("var/lib/a22x-mm-incoming.v1")?;
+        self.confirm_incoming_directory(&dir)?;
+        Ok(dir)
+    }
+
+    #[cfg(not(feature = "guest"))]
+    pub(crate) fn confirm_incoming_directory(&self, dir: &std::fs::File) -> Result<()> {
+        require(self.writer_lock.is_some())?;
+        let path = self.root.join("var/lib/a22x-mm-incoming.v1");
+        self.parents(&path)?;
+        let current = checked_directory(&path, self.uid, true)?;
+        let held = dir.metadata().map_err(|_| Fail::Policy)?;
+        require(current.gid() == self.uid && mark(&current) == mark(&held))?;
+        self.confirm()
+    }
+
     #[cfg(not(feature = "guest"))]
     pub fn inbox_files(&self) -> Result<(std::fs::File, std::fs::File)> {
         self.confirm()?;
@@ -665,54 +780,233 @@ impl Profile {
 
     /// Re-evaluate the exact local setting at each cut. The selection only
     /// allows a read. Neither the setting nor a previous GET proves a mode.
+    /// The pair gives 5G to the data SIM and LTE to the other one, so it may
+    /// run only while the data SIM allows 5G and the other one at least LTE.
     #[cfg(not(feature = "guest"))]
-    pub fn mode_preference(&self) -> Result<()> {
-        require(self.mode_read)?;
-        let path = self.root.join("var/lib/a22x-modem/network-mode");
-        self.parents(&path)?;
-        // No saved choice: every network is allowed (W08/W09), the same as 30.
-        if missing(&path) {
-            return Ok(());
-        }
-        require(matches!(
-            bytes(&path, self.uid, None, 3)?.as_slice(),
-            b"30" | b"30\n"
-        ))
+    pub fn mode_preference(&self, data: a22x_telephony::subscription::Slot) -> Result<[u32; 2]> {
+        self.pair_preference(data, 30)
     }
 
-    /// The networks the user allows, kept over restarts. This is the user's
-    /// choice and not a reading from the modem, so it is never published as
-    /// a confirmed mode. D18 used the same value for the profile policy.
     #[cfg(not(feature = "guest"))]
-    pub fn saved_modes(&self) -> Option<u32> {
-        let path = self.root.join("var/lib/a22x-modem/network-mode");
+    pub(crate) fn pair_preference(
+        &self,
+        data: a22x_telephony::subscription::Slot,
+        wanted: u32,
+    ) -> Result<[u32; 2]> {
+        require(self.mode_read)?;
+        let saved = self.saved_networks().ok_or(Fail::Policy)?;
+        let other = saved[1 - data as usize];
+        require(
+            matches!(wanted, 14 | 30) && saved[data as usize] == wanted && matches!(other, 14 | 30),
+        )?;
+        Ok(saved)
+    }
+
+    /// The networks the user allows for each SIM, kept over restarts. This
+    /// is the user's choice and not a reading from the modem. D18 wrote one
+    /// value for both SIMs ("N"); a choice per SIM is "N1 N2".
+    #[cfg(not(feature = "guest"))]
+    pub fn saved_networks(&self) -> Option<[u32; 2]> {
+        let path = self.root.join(NETWORK_MODE);
         self.parents(&path).ok()?;
         // No saved choice: 2G, 3G, 4G and 5G allowed, as a new phone does.
         if missing(&path) {
-            return Some(30);
+            return Some([30; 2]);
         }
-        let raw = bytes(&path, self.uid, None, 3).ok()?;
-        let text = std::str::from_utf8(&raw).ok()?;
-        text.strip_suffix('\n')
-            .unwrap_or(text)
-            .parse()
+        parse_networks(&bytes(&path, self.uid, None, 6).ok()?)
+    }
+
+    /// How far requests of `org.a22x.LineServices1` may go to the network.
+    /// Only root writes this file; anything else than the two words is off.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn line_services(&self) -> a22x_line_services::Allowed {
+        use a22x_line_services::Allowed;
+        let path = self.root.join(LINE_SERVICES);
+        if self.parents(&path).is_err() || missing(&path) {
+            return Allowed::Nothing;
+        }
+        match bytes(&path, self.uid, None, 8).as_deref() {
+            Ok(b"read" | b"read\n") => Allowed::Read,
+            Ok(b"change" | b"change\n") => Allowed::Change,
+            _ => Allowed::Nothing,
+        }
+    }
+
+    /// The carrier table as it is, None without the file. Whoever can write
+    /// it chooses how both lines register, so it has the rules of the other
+    /// settings of the administrator.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn carrier_profiles(&self) -> Option<std::result::Result<Vec<u8>, ()>> {
+        self.carrier_table(CARRIER_PROFILES)
+    }
+
+    /// Words about which settings of a profile to follow.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn carrier_follow(&self) -> String {
+        let path = self.root.join("etc/a22x/carrier-follow");
+        if self.parents(&path).is_err() || missing(&path) {
+            return String::new();
+        }
+        let raw = bytes(&path, self.uid, None, 1024).unwrap_or_default();
+        String::from_utf8(raw).unwrap_or_default()
+    }
+
+    /// The table of access points, under the same rules.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn access_points(&self) -> Option<std::result::Result<Vec<u8>, ()>> {
+        self.carrier_table(ACCESS_POINTS)
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    fn carrier_table(&self, name: &str) -> Option<std::result::Result<Vec<u8>, ()>> {
+        // The administrator's own table counts even when it is damaged. An
+        // empty one switches that of the release off.
+        let path = CARRIER_TABLES
+            .map(|dir| self.root.join(dir).join(name))
+            .into_iter()
+            .find(|path| !missing(path))?;
+        if self.parents(&path).is_err() {
+            return Some(Err(()));
+        }
+        let limit = a22x_carrier_profile::MAX_BYTES as u64;
+        Some(bytes(&path, self.uid, None, limit).map_err(|_| ()))
+    }
+
+    /// The networks of SIM1, which its access point policy needs.
+    #[cfg(not(feature = "guest"))]
+    pub fn saved_modes(&self) -> Option<u32> {
+        self.saved_networks().map(|m| m[0])
+    }
+
+    /// Hold, call waiting and a second call over IMS on one SIM. The file of
+    /// the administrator can only switch them off, with a restart. What it
+    /// says has to be clear: a damaged file is no permission.
+    #[cfg(not(feature = "guest"))]
+    pub fn ims_groups(&self) -> bool {
+        let path = self.root.join(IMS_GROUPS);
+        self.parents(&path).is_ok()
+            && (missing(&path) || bytes(&path, self.uid, None, 2).is_ok_and(|raw| raw == b"1\n"))
+    }
+
+    /// Time of the last emergency call in seconds since 1970. A damaged file
+    /// counts as a call just now: a wrong pause of the call rules is better
+    /// than a refused callback.
+    #[cfg(not(feature = "guest"))]
+    pub fn emergency_call(&self) -> Option<u64> {
+        let path = self.root.join(EMERGENCY_CALL);
+        if self.parents(&path).is_ok() && missing(&path) {
+            return None;
+        }
+        let saved = bytes(&path, self.uid, None, 20)
             .ok()
-            .filter(|modes| matches!(modes, 2..=30))
+            .and_then(|raw| std::str::from_utf8(&raw).ok()?.trim_end().parse().ok());
+        saved.or_else(|| {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            now.ok().map(|t| t.as_secs())
+        })
+    }
+
+    #[cfg(not(feature = "guest"))]
+    #[cfg_attr(not(feature = "service"), allow(dead_code))]
+    pub fn record_emergency_call(&self, secs: u64) -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        require(self.writer_lock.is_some())?;
+        let path = self.root.join(EMERGENCY_CALL);
+        self.parents(&path)?;
+        let next = path.with_extension("new");
+        let _ = std::fs::remove_file(&next);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&next)
+            .and_then(|mut f| {
+                writeln!(f, "{secs}")?;
+                f.sync_all()
+            })
+            .and_then(|()| std::fs::rename(&next, &path))
+            .map_err(|_| Fail::Policy)
+    }
+
+    /// Only the initial dual-radio LTE cap can use the startup key.
+    /// Share the existing apply marker across restarts and preference
+    /// changes, including the first automatic move to the secondary.
+    #[cfg(not(feature = "guest"))]
+    pub(crate) fn claim_mode_boot_cap(
+        &self,
+        data: a22x_telephony::subscription::Slot,
+        run_ns: u64,
+        switches: u64,
+        saved: [u32; 2],
+    ) -> Result<()> {
+        require(self.paired && self.writer_lock.is_some())?;
+        require(!matches!(run_ns, 0 | u64::MAX) && switches == data as u64)?;
+        require(missing(&self.root.join("run/a22x-radio-off")))?;
+        require(self.pair_preference(data, 14)? == saved)?;
+        self.claim_boot(&format!("a22x-mode-{run_ns}-{switches}"))
+    }
+
+    /// The ordinary release policy still requires a completed switch.
+    #[cfg(not(feature = "guest"))]
+    fn check_mode_switch(
+        &self,
+        data: a22x_telephony::subscription::Slot,
+        run_ns: u64,
+        switches: u64,
+        saved: [u32; 2],
+    ) -> Result<()> {
+        require(self.paired && self.writer_lock.is_some())?;
+        require(!matches!(run_ns, 0 | u64::MAX) && switches != u64::MAX)?;
+        require(missing(&self.root.join("run/a22x-radio-off")))?;
+        let current = if saved[data as usize] == 14 {
+            require(switches > 0)?;
+            self.pair_preference(data, 14)?
+        } else {
+            self.mode_preference(data)?
+        };
+        require(current == saved)
     }
 
     /// The D18 read-only owner and the Rust owner share the same spent key.
     /// Never remove it, including on interruption and late replies.
     #[cfg(not(feature = "guest"))]
-    pub fn claim_mode_read(&self, run_ns: u64, switches: u64) -> Result<()> {
-        self.mode_preference()?;
+    pub fn claim_mode_read(
+        &self,
+        data: a22x_telephony::subscription::Slot,
+        run_ns: u64,
+        switches: u64,
+        saved: [u32; 2],
+    ) -> Result<()> {
+        self.check_mode_switch(data, run_ns, switches, saved)?;
         self.claim_boot(&format!("a22x-mode-{run_ns}-{switches}-read"))
+    }
+
+    /// One independent observation of the NR policy per data SIM and modem
+    /// run. A lane change or an MM restart does not renew this observation.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn claim_nr_read(
+        &self,
+        data: a22x_telephony::subscription::Slot,
+        run_ns: u64,
+    ) -> Result<()> {
+        self.mode_preference(data)?;
+        require(run_ns != 0 && run_ns != u64::MAX)?;
+        self.claim_boot(&format!("a22x-nr-policy-{}-{run_ns}", data.number()))
     }
 
     /// One change of the pair per modem run and lane switch, also across MM
     /// restarts. D18 used the same name.
     #[cfg(not(feature = "guest"))]
-    pub fn claim_mode_apply(&self, run_ns: u64, switches: u64) -> Result<()> {
-        self.mode_preference()?;
+    pub fn claim_mode_apply(
+        &self,
+        data: a22x_telephony::subscription::Slot,
+        run_ns: u64,
+        switches: u64,
+        saved: [u32; 2],
+    ) -> Result<()> {
+        self.check_mode_switch(data, run_ns, switches, saved)?;
         self.claim_boot(&format!("a22x-mode-{run_ns}-{switches}"))
     }
 
@@ -762,7 +1056,12 @@ impl Profile {
     /// Definition and activation are independently spent even across an
     /// MM restart. A new READY report for the same card cannot revive either.
     #[cfg(all(feature = "service", not(feature = "guest")))]
-    pub(crate) fn claim_pdn(&self, intent: a22x_ims_runtime::iface::Intent) -> Result<()> {
+    pub(crate) fn claim_pdn(
+        &self,
+        intent: a22x_ims_runtime::iface::Intent,
+        closed: Option<u32>,
+        again: u32,
+    ) -> Result<()> {
         use a22x_ims_runtime::iface::Action;
         let g = intent.generation;
         require(
@@ -786,7 +1085,77 @@ impl Profile {
         };
         self.confirm()?;
         require(missing(&self.root.join("run/a22x-radio-off")))?;
-        self.claim_boot(&format!("a22x-ims2-{}-{}-{stage}", g.run_ns, g.epoch))
+        let prefix = format!("a22x-ims2-{}-{}", g.run_ns, g.epoch);
+        if again > 0 {
+            // The owner has forgotten all and had the session closed. What
+            // was claimed before says nothing about the one which begins.
+            let loss = closed.map_or(String::new(), |n| format!("-closed-{n}"));
+            let name = |step| format!("{prefix}-again-{again}{loss}-{step}");
+            if intent.action == Action::Activate {
+                let define = self.root.join("run").join(name("define"));
+                bytes(&define, self.uid, Some(0o600), 0)?;
+            }
+            return self.claim_boot(&name(stage));
+        }
+        let Some(n) = closed else {
+            return self.claim_boot(&format!("{prefix}-{stage}"));
+        };
+        require(n > 0 && n < u32::MAX)?;
+        // A terminal event never replaces the earlier pair. Every successor
+        // has its own exclusive names and requires both previous claims.
+        let run = self.root.join("run");
+        directory(&run, self.uid, false)?;
+        let name = |loss, step| match loss {
+            0 => format!("{prefix}-{step}"),
+            _ => format!("{prefix}-closed-{loss}-{step}"),
+        };
+        let spent = |loss, step| bytes(&run.join(name(loss, step)), self.uid, Some(0o600), 0);
+        spent(n - 1, "define")?;
+        spent(n - 1, "activate")?;
+        if intent.action == Action::Activate {
+            spent(n, "define")?;
+        }
+        self.claim_boot(&name(n, stage))
+    }
+
+    /// The claims say that this session was begun already, or that they do
+    /// not know the one before it. That stays so until the phone starts: the
+    /// module does not tell of a session which ended with the radio. The
+    /// first number under which the owner can begin again.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn pdn_spent(
+        &self,
+        run_ns: u64,
+        epoch: u64,
+        closed: Option<u32>,
+        again: u32,
+    ) -> Option<u32> {
+        let run = self.root.join("run");
+        let prefix = format!("a22x-ims2-{run_ns}-{epoch}");
+        let name = |part: String| run.join(format!("{prefix}{part}"));
+        let part = |loss: Option<u32>| loss.map_or(String::new(), |n| format!("-closed-{n}"));
+        let spent = if again > 0 {
+            !missing(&name(format!("-again-{again}{}-define", part(closed))))
+        } else {
+            let before = closed.map(|n| n.checked_sub(1).filter(|n| *n > 0));
+            !missing(&name(format!("{}-define", part(closed))))
+                || before.is_some_and(|loss| {
+                    ["define", "activate"]
+                        .iter()
+                        .any(|step| missing(&name(format!("{}-{step}", part(loss)))))
+                })
+        };
+        let used = |entry: std::io::Result<std::fs::DirEntry>| {
+            let name = entry.ok()?.file_name();
+            let rest = name.to_str()?.strip_prefix(&prefix)?;
+            rest.strip_prefix("-again-")?
+                .split('-')
+                .next()?
+                .parse()
+                .ok()
+        };
+        let last = std::fs::read_dir(&run).ok()?.filter_map(used).max();
+        spent.then(|| last.unwrap_or(0).max(again).saturating_add(1))
     }
 
     pub(super) fn confirm_no_descriptor(&mut self) -> Result<()> {
@@ -923,6 +1292,52 @@ impl Profile {
             sink,
         })
         .map_err(|_| Fail::Policy)
+    }
+
+    /// Trial of SMS over IMS: the words "sim1" and "sim2" name the lines.
+    /// Anything else in the file, or no file, and nothing changes.
+    #[cfg(not(feature = "guest"))]
+    #[cfg_attr(not(feature = "service"), allow(dead_code))]
+    pub fn ims_sms(&self) -> [bool; 2] {
+        if !cfg!(feature = "trials") {
+            return [false; 2];
+        }
+        let path = self.root.join("var/lib/a22x-modem/ims-sms");
+        if self.parents(&path).is_err() || missing(&path) {
+            return [false; 2];
+        }
+        let raw = bytes(&path, self.uid, None, 64).unwrap_or_default();
+        let text = String::from_utf8(raw).unwrap_or_default();
+        sms_lines(&text)
+    }
+
+    /// Trial terms of outgoing IMS calls. Without the file nothing changes.
+    #[cfg(not(feature = "guest"))]
+    #[cfg_attr(not(feature = "service"), allow(dead_code))]
+    pub fn ims_invite(&self) -> String {
+        if !cfg!(feature = "trials") {
+            return String::new();
+        }
+        let path = self.root.join("var/lib/a22x-modem/ims-invite");
+        if self.parents(&path).is_err() || missing(&path) {
+            return String::new();
+        }
+        let raw = bytes(&path, self.uid, None, 64).unwrap_or_default();
+        String::from_utf8(raw).unwrap_or_default()
+    }
+
+    /// Trial: a line may register while the other one is in a conversation.
+    /// It is not known whether the modem keeps the sound of that call.
+    #[cfg(not(feature = "guest"))]
+    #[cfg_attr(not(feature = "service"), allow(dead_code))]
+    pub fn ims_beside_call(&self) -> bool {
+        if !cfg!(feature = "trials") {
+            return false;
+        }
+        let path = self.root.join("var/lib/a22x-modem/ims-beside-call");
+        self.parents(&path).is_ok()
+            && !missing(&path)
+            && bytes(&path, self.uid, None, 64).is_ok_and(|raw| raw == b"on\n")
     }
 
     pub fn client(&self, user: u32) -> Result<()> {

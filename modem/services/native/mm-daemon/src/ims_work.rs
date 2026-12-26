@@ -24,23 +24,59 @@ impl Process {
 }
 
 impl Work {
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn ims2_interface_busy(&self) -> bool {
+        // The last binding survives exit for attribution. Require both the
+        // fully drained port and the wait status of that exact child.
+        !self.ims.profile_ports()[Slot::Two as usize].stopped()
+            || !self.ims_process_for(Slot::Two).is_ok_and(|p| p.is_none())
+    }
+
+    /// Terminal audio teardown may only follow a failed, fully reaped
+    /// dispatcher that still owns the same generation's worker record.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn failed_ims_reaped(&self, owner: Binding) -> bool {
+        self.ims.failed()
+            && self.ims.reaped()
+            && self
+                .ims
+                .uncertain_all(owner.slot)
+                .any(|d| d.key.binding == owner)
+            && self
+                .ims
+                .worker_epoch(owner)
+                .is_some_and(|epoch| epoch != 0 && self.ims.wait_status(owner, epoch).is_some())
+    }
+
     /// Exit status of an ended worker and whether MM had asked for it.
     #[cfg(all(feature = "service", not(test)))]
     pub(crate) fn ims_exit(&self, owner: Binding, worker: u64) -> Option<(i32, bool)> {
         self.ims.wait_status(owner, worker)
     }
 
+    /// Until when the service waits before it starts another worker.
+    pub(crate) fn ims_pause(&self, slot: Slot) -> Option<u64> {
+        self.ims.pause(slot)
+    }
+
     /// An exited process can still own an outstanding receipt. Never use
     /// absence of a PID or an empty descriptor list to authorize a restart.
+    #[cfg(test)]
     pub(crate) fn ims_process(&self) -> Result<Option<Process>> {
+        let one = self.ims_process_for(Slot::One)?;
+        let two = self.ims_process_for(Slot::Two)?;
+        if one.is_some() && two.is_some() {
+            return Err(Error::InProgress);
+        }
+        Ok(one.or(two))
+    }
+
+    pub(crate) fn ims_process_for(&self, target: Slot) -> Result<Option<Process>> {
         if self.ims.failed() {
             return Err(Error::Aborted);
         }
         let mut current = None;
         for slot in Slot::ALL {
-            if self.ims.uncertain(slot).is_some() {
-                return Err(Error::Aborted);
-            }
             let Some(owner) = self.ims.binding(slot) else {
                 continue;
             };
@@ -50,12 +86,16 @@ impl Work {
                 .worker_epoch(owner)
                 .filter(|n| *n != 0)
                 .ok_or(Error::Stale)?;
-            if phase == Phase::Exited && self.ims.profile_ports()[slot as usize].stopped() {
+            // With an open doubt it still occupies its line.
+            if phase == Phase::Exited
+                && self.ims.profile_ports()[slot as usize].stopped()
+                && self.ims.uncertain(slot).is_none()
+            {
                 self.ims.wait_status(owner, worker).ok_or(Error::Protocol)?;
                 continue;
             }
-            if current.is_some() {
-                return Err(Error::InProgress);
+            if slot != target {
+                continue;
             }
             let ready = self.ims.readiness(owner);
             current = Some(Process {

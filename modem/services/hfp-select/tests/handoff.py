@@ -62,7 +62,10 @@ if case == 'partial':
 if case == 'bad-json-after-hold' and Path('record-start').exists():
     sys.stdout.buffer.write(b'bad')
     sys.exit(0)
-if case == 'switch' and Path('record-start').exists() and Path('dumps').stat().st_size >= 3:
+if case == 'busy' and Path('record-start').exists() and Path('dumps').stat().st_size == 2:
+    import time
+    time.sleep(8)
+if case in ('switch', 'busy') and Path('record-start').exists() and Path('dumps').stat().st_size >= 3:
     src = 'pair.json'
 else:
     src = 'initial.json'
@@ -82,13 +85,19 @@ sys.stdout.flush()
 sys.stderr.flush()
 Path('record-args').write_text(json.dumps(sys.argv[1:]))
 Path('record-start').touch()
-time.sleep(10)
+time.sleep(40)
 """
 bridge = """
 import os, sys
 from pathlib import Path
 assert sys.argv == ['./bridge','101','102','103','104']
 Path('bridge-pid').write_text(str(os.getpid()))
+if os.environ['CASE'] == 'ready':
+    import time
+    end = time.monotonic() + 5
+    while not Path('record-start').exists():
+        assert time.monotonic() < end, 'nobody keeps the card in its mode for calls'
+        time.sleep(0.01)
 def send(reply):
     sys.stdout.buffer.write(reply)
     sys.stdout.buffer.flush()
@@ -120,7 +129,7 @@ def check(case, initial, code):
                 env={"CASE": case, "SYNTHETIC_FD": str(extra)}, pass_fds=(extra,),
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             try:
-                out, err = proc.communicate(b"omuq", timeout=7)
+                out, err = proc.communicate(b"omuq", timeout=30)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 raise
@@ -134,14 +143,16 @@ def check(case, initial, code):
                 assert out == b"" and not (work / "bridge-pid").exists()
         if case in {"root", "args"}:
             assert not (work / "dumps").exists()
-        if case in {"switch", "never-switch", "bad-json-after-hold"}:
+        if case in {"switch", "busy", "never-switch", "bad-json-after-hold", "ready"}:
             args = json.loads((work / "record-args").read_text())
             assert args == ["--target", target, "--rate", "16000", "--channels", "1",
                             "--media-role", "Communication", "/dev/null"]
         else:
             assert not (work / "record-start").exists(), case
-        if case == "switch":
-            assert (work / "dumps").stat().st_size >= 3
+        if case == "busy":
+            assert 1.9 <= elapsed < 8, elapsed
+        if case in {"switch", "busy", "ready"}:
+            assert (work / "dumps").stat().st_size >= (1 if case == "ready" else 3)
             end = time.monotonic() + 2
             while not (work / "record-stop").exists() and time.monotonic() < end:
                 time.sleep(0.01)
@@ -151,14 +162,17 @@ def check(case, initial, code):
         if case in {"timeout", "early-eof"}:
             assert 1.9 <= elapsed < 4, elapsed
         if case == "never-switch":
-            assert 3 <= elapsed < 5, elapsed
+            assert 12 <= elapsed < 18, elapsed
         print(f"PASS {case}")
 
 
 check("root", pair, 2)
 check("args", pair, 2)
 check("direct", pair, 0)
+# The card is in its mode for calls already, and somebody has to keep it there.
+check("ready", virtual + pair, 0)
 check("switch", virtual, 0)
+check("busy", virtual, 0)
 check("ambiguous", virtual * 2, 1)
 check("bad-shape", virtual + [{"type": "PipeWire:Interface:Node"}], 1)
 check("bad-json-after-hold", virtual, 1)

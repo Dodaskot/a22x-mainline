@@ -28,6 +28,48 @@ pub trait PollSink {
     fn voice(&mut self, owner: Binding, result: Result<Update<'static>, Error>);
 }
 
+impl Lane {
+    // A bare ring has no durable call identity. Merge repeated rings and
+    // the first matching inventory in either order. Never request a read.
+    fn blocked_ring(&mut self, other: (Binding, Id), f: Frame<'_>) -> Option<PeerCollision> {
+        use a22x_telephony::backend::Direction;
+        use cs::wire::Signal;
+        let old = self.peer_ring.filter(|r| r.other == other);
+        let (leg, note) = match f.signal().ok()? {
+            Signal::Incoming if f.kind == 3 && old.is_none() => {
+                (None, PeerCollision::CsRingBlocked)
+            }
+            Signal::List(rows) => {
+                let mut ringing = rows.entries().iter().filter(|row| {
+                    row.direction == Direction::Incoming && matches!(row.state, 5 | 6)
+                });
+                let Some(row) = ringing.next() else {
+                    if rows.entries().is_empty() {
+                        self.peer_ring = None;
+                    }
+                    return None;
+                };
+                if ringing.next().is_some() {
+                    return None;
+                }
+                let leg = Some(row.ident);
+                if old.is_some_and(|r| r.leg.is_none() || r.leg == leg) {
+                    self.peer_ring = Some(PeerRing { other, leg });
+                    return None;
+                }
+                (leg, PeerCollision::CsListBlocked)
+            }
+            Signal::Status { ident, code: 4 } if old.is_some_and(|r| r.leg == Some(ident)) => {
+                self.peer_ring = None;
+                return None;
+            }
+            _ => return None,
+        };
+        self.peer_ring = Some(PeerRing { other, leg });
+        Some(note)
+    }
+}
+
 impl Service {
     pub fn cursor(&self, owner: Binding) -> Result<Option<u64>, Error> {
         Ok(self.lane(owner)?.calls_floor)
@@ -185,17 +227,85 @@ impl Service {
             || current(b).is_some_and(|(o, _)| o != owner)
     }
 
-    /// PerSim has one Voice object on Modem/1. Its incoming indication
-    /// comes from the bound CALLS1 stream, never from a second MT observer.
-    /// An unsent local draft has no physical leg to query for call waiting.
-    /// Retire it only on a fresh indication from its own unlocked line.
-    fn retire_sim2_mt_draft(
+    /// A draft to an emergency number gives way to nobody, on either line.
+    /// Its Start may be waiting right now, and must not be asked for twice.
+    pub(super) fn emergency_draft(&self, b: &Backend) -> bool {
+        current(b).is_some_and(|(_, id)| {
+            b.object(id).is_ok_and(|o| {
+                o.direction == a22x_telephony::backend::Direction::Outgoing
+                    && matches!(o.state, Object::Call(Phase::Draft, _))
+                    && emergency(b, o.owner, &o.number)
+            })
+        })
+    }
+
+    /// The only call that is not over, if it is a draft which no request,
+    /// ticket or worker has touched. It has no leg on either line, so a
+    /// caller on the other SIM must not be turned away because of it.
+    pub(super) fn sole_draft(&self, b: &Backend) -> Option<(Binding, Id)> {
+        let mut open = b
+            .objects()
+            .filter(|o| matches!(o.state, Object::Call(s, _) if s != Phase::Ended));
+        let draft = open.next()?;
+        let (line, id) = (draft.owner, draft.id);
+        (open.next().is_none()
+            && draft.direction == a22x_telephony::backend::Direction::Outgoing
+            && matches!(draft.state, Object::Call(Phase::Draft, _))
+            && b.line(line.slot).owner == line
+            && b.unresolved().is_none()
+            && self.dialog.is_none()
+            && self.candidate.is_none()
+            && self.flight.is_none()
+            && self.fallback_live.is_none()
+            && self.cs.uncertain().is_none()
+            && !self.emergency_draft(b)
+            && !self.pending(id)
+            && !self.action_pending(id))
+        .then_some((line, id))
+    }
+
+    /// The first ring on one line ends the untouched draft of the other.
+    /// The checks are those of the ring itself, which presents the caller.
+    fn yield_draft(
         &self,
         b: &mut Backend,
         owner: Binding,
         frame: Frame<'_>,
     ) -> Result<Option<Id>, Error> {
-        if owner.slot != Slot::Two || (frame.command, frame.kind) != (0x0202, 3) {
+        if (frame.command, frame.kind) != (0x0202, 3)
+            || !self.available()
+            || self.gate.ims_owns_voice
+            || !(b.line(owner.slot).state.registered()
+                || owner.slot == Slot::Two
+                    && b.line(owner.slot).state
+                        == a22x_telephony::subscription::LineState::Searching)
+        {
+            return Ok(None);
+        }
+        let Some((line, id)) = self.sole_draft(b).filter(|(line, _)| *line != owner) else {
+            return Ok(None);
+        };
+        // Without room for the caller the draft stays, as before.
+        let next = self.lane(owner)?.inbound.checked_add(1);
+        if next.is_none_or(|n| b.reserve_call_replacement(owner, n).is_err()) {
+            return Ok(None);
+        }
+        b.refuse_draft(line, id)?;
+        Ok(Some(id))
+    }
+
+    /// An unsent local draft has no physical leg to query for call waiting.
+    /// Retire it only on a fresh indication from its own line. The narrow
+    /// Searching exception in Backend::incoming_cs remains SIM2-only.
+    fn retire_cs_mt_draft(
+        &self,
+        b: &mut Backend,
+        owner: Binding,
+        frame: Frame<'_>,
+    ) -> Result<Option<Id>, Error> {
+        if (frame.command, frame.kind) != (0x0202, 3)
+            || owner.slot == Slot::One && !b.line(owner.slot).state.registered()
+        {
             return Ok(None);
         }
         let Some((line, id)) = current(b) else {
@@ -206,6 +316,7 @@ impl Service {
         }
         if !self.available()
             || self.gate.ims_owns_voice
+            || self.emergency_draft(b)
             || self.voice_lane(b, id)? != owner
             || self.current_calls(b, owner)?.multiple()
             || self.flight.is_some()
@@ -219,10 +330,7 @@ impl Service {
         }
         // Keep the terminated object for the ordinary MM state and removal
         // notifications. Reserve capacity for both events before changing it.
-        b.reserve(2)?;
-        if b.objects().count() >= a22x_telephony::backend::MAX_OBJECTS {
-            return Err(Error::TooMany);
-        }
+        b.reserve_call_replacement(owner, frame.sequence)?;
         b.refuse_draft(owner, id)?;
         Ok(Some(id))
     }
@@ -234,6 +342,7 @@ impl Service {
         f: Frame<'_>,
         on_roster: &mut dyn FnMut(cs::RosterEvent),
     ) -> Result<Update<'static>, Error> {
+        let yielded = self.yield_draft(b, owner, f)?;
         let blocked = self.cs_busy(b, owner)
             || !matches!(f.command, 0x0200..=0x02ff | 0x8001)
             || owner.slot == Slot::Two && f.command != 0x0202 && current(b).is_none();
@@ -249,16 +358,38 @@ impl Service {
             });
         }
         if blocked {
-            return Ok(Update::default());
+            let mut u = Update::default();
+            if self.available() {
+                let hidden = current(b).is_some_and(|(line, _)| line.slot != owner.slot);
+                u.missed = self.follow_circuit(owner, hidden, f);
+                if let Some(other) = current(b).filter(|(line, _)| line.slot != owner.slot) {
+                    u.peer_collision = self.lanes[owner.slot as usize].blocked_ring(other, f);
+                    // The network repeats the ring and the list, so this line
+                    // needs no copy of its caller to present it afterwards.
+                    if u.peer_collision.is_some() && !self.withheld_blocked(b, owner) {
+                        u.yielding = self.yielding_dial(b, owner);
+                    }
+                }
+            }
+            return Ok(u);
         }
         let sequence = self.lanes[owner.slot as usize].next()?;
-        let retired = self.retire_sim2_mt_draft(b, owner, f)?;
-        let mut update = self.cs_input_with_roster(
-            b,
-            owner,
-            cs::Event::Frame(Frame { sequence, ..f }),
-            on_roster,
-        )?;
+        let frame = Frame { sequence, ..f };
+        let retired = yielded.or(self.retire_cs_mt_draft(b, owner, frame)?);
+        // The other conversation is over. This caller may have left before it.
+        let missed = self.follow_circuit(owner, false, f);
+        let mut update = self.cs_input_with_roster(b, owner, cs::Event::Frame(frame), on_roster)?;
+        // Its own object exists from the first ring, before the announcement.
+        let rings = matches!(f.signal(), Ok(cs::wire::Signal::Incoming))
+            && current(b).is_some_and(|(line, id)| {
+                line == owner
+                    && b.object(id)
+                        .is_ok_and(|o| matches!(o.state, Object::Call(Phase::Incoming, _)))
+            });
+        if rings || update.announce.iter().any(Option::is_some) {
+            self.present_circuit(owner);
+        }
+        update.missed = missed;
         if let Some(id) = retired {
             // A single Incoming follows the local termination. Both recipients
             // see the same order as the backend's State and Added changes.

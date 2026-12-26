@@ -105,6 +105,38 @@ impl Service {
         self.card().and_then(|_| self.state.diagnosis())
     }
 
+    /// Static refusal text for an unresolved HOME. No read, clock or ticket.
+    pub fn pending_home_reason(
+        &self,
+        binding: Binding,
+        current: Option<auto::Observation>,
+    ) -> &'static str {
+        if self.owner == Some(binding)
+            && !self.retiring
+            && self.home().is_none()
+            && self.work() == Work::Idle
+            && self.pending().is_none()
+            && !self.uncertain()
+            && self.gate() == Gate::Registration
+            && matches!(
+                self.diagnosis(),
+                Some(auto::Diagnosis::Registration {
+                    packet: Some(2 | 6),
+                    ..
+                })
+            )
+            && current.is_some_and(|s| self.state.nr_data_current(s))
+        {
+            "packet SA without confirmed home"
+        } else {
+            "home network unknown"
+        }
+    }
+
+    pub fn legacy_wait(&self) -> Option<auto::LegacyWait> {
+        self.card().and_then(|_| self.state.legacy_wait())
+    }
+
     /// First reason for the caller's current MM line and independent sample.
     /// This read neither advances registration nor issues a profile ticket.
     pub fn why(
@@ -133,11 +165,22 @@ impl Service {
     /// visible again only after a real, consistent registration observation.
     /// The caller still checks its independent dwell, route and data guards.
     pub fn apn(&self, binding: Binding) -> Option<Apn<'_>> {
-        if self.owner != Some(binding)
-            || self.uncertain()
-            || self.home().is_none()
-            || !self.state.apn_current()
-        {
+        if !self.state.apn_current() {
+            return None;
+        }
+        self.selected_apn(binding)
+    }
+
+    /// Data lane only. No fallback lookup, initial attach or new selection.
+    pub fn retained_nr_apn(&self, binding: Binding, current: auto::Observation) -> Option<Apn<'_>> {
+        if self.pending().is_some() || !self.state.nr_data_current(current) {
+            return None;
+        }
+        self.selected_apn(binding)
+    }
+
+    fn selected_apn(&self, binding: Binding) -> Option<Apn<'_>> {
+        if self.owner != Some(binding) || self.uncertain() || self.home().is_none() {
             return None;
         }
         let (kind, name, user, password) = self.active.as_ref()?.fields();
@@ -383,6 +426,18 @@ impl Service {
                 .authorize(ticket, clocks, snapshot, auto::Recheck::Begin(cut))
                 .then_some(Permit::Begin)
                 .ok_or(Error::Rejected),
+            (Effect::Begin, Recheck::FreshBegin(checked)) => {
+                let (previous, current) = checked.cuts();
+                self.state
+                    .authorize(
+                        ticket,
+                        clocks,
+                        snapshot,
+                        auto::Recheck::FreshBegin { previous, current },
+                    )
+                    .then_some(Permit::Begin)
+                    .ok_or(Error::Rejected)
+            }
             (Effect::Submit(expected), Recheck::Submit(inputs)) => {
                 let home = self.home().ok_or(Error::WrongState)?;
                 let prepared = self.prepared.as_ref().ok_or(Error::WrongState)?;
@@ -548,6 +603,12 @@ impl Service {
     }
 
     /// Only a separate, conclusive observation may clear this barrier.
+    /// See `State::give_up`.
+    pub fn give_up(&mut self, ticket: Ticket) -> Result<Update, Error> {
+        let out = self.state.give_up(ticket)?;
+        self.finish(out)
+    }
+
     pub fn reconcile(&mut self, ticket: Ticket, outcome: auto::Outcome) -> Result<Update, Error> {
         let out = self.state.reconcile(ticket, outcome)?;
         self.finish(out)

@@ -106,11 +106,28 @@ fn original_service_in_both_slots() {
             .iter()
             .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
             .collect();
-        assert_eq!(
-            run(binding, case),
-            String::from_utf8(oracle).unwrap(),
-            "{lane} {case}"
-        );
+        let mut expected = String::from_utf8(oracle).unwrap();
+        if case.starts_with('v') {
+            // Both local requests belong to a large INVITE transaction.
+            // Pin only their old UDP Via lines and distribution-specific UA.
+            // In particular, never rewrite the simulated peer's Via.
+            let via = "]:4321;branch=";
+            let ua = "User-Agent: A22x Debian\r\n";
+            assert_eq!(expected.matches("Via: SIP/2.0/UDP [").count(), 2);
+            assert_eq!(expected.matches(via).count(), 2);
+            assert_eq!(expected.matches(";rport\r\n").count(), 2);
+            assert_eq!(expected.matches(ua).count(), 2);
+            // The reference does not know the early media of RFC 5009.
+            let allow = "Allow: INVITE,ACK,CANCEL,BYE,UPDATE,PRACK,OPTIONS\r\n";
+            assert_eq!(expected.matches(allow).count(), 1);
+            expected = expected
+                .replace("Via: SIP/2.0/UDP [", "Via: SIP/2.0/TCP [")
+                .replace(";rport\r\n", "\r\n")
+                .replace(via, "]:4322;branch=")
+                .replace(ua, "User-Agent: A22x\r\n")
+                .replace(allow, &format!("{allow}P-Early-Media: supported\r\n"));
+        }
+        assert_eq!(run(binding, case), expected, "{lane} {case}");
         counts[i][usize::from(case.starts_with('v'))] += 1;
     }
     assert_eq!(counts, [[800, 6]; 2]);

@@ -867,6 +867,14 @@ static void axiSetupFwFlavor(struct platform_device *pdev,
 	DBGLOG(HAL, INFO, "fw_flavor: %s\n", driver_data->fw_flavor);
 }
 
+/* The radio (wiphy) suspends asynchronously, this device in the main thread, and
+ * the PM core does not know that they belong together: the parent of the wiphy
+ * is set only after its registration. Both take the halt lock, and the radio
+ * talks to the firmware through this device. The radio must go to sleep first
+ * and come back last, or this device fails with -EBUSY.
+ */
+static struct device_link *g_prWiphyLink;
+
 /*----------------------------------------------------------------------------*/
 /*!
  * \brief This function is a AXI probe function
@@ -916,6 +924,13 @@ static int mtk_axi_probe(IN struct platform_device *pdev)
 	hifAxiProbe();
 #endif
 
+	if (wlanGetWiphy() && !g_prWiphyLink) {
+		g_prWiphyLink = device_link_add(&wlanGetWiphy()->dev,
+			&pdev->dev, DL_FLAG_STATELESS);
+		if (!g_prWiphyLink)
+			dev_warn(&pdev->dev, "no suspend order with the radio\n");
+	}
+
 exit:
 	DBGLOG(INIT, INFO, "mtk_axi_probe() done, ret: %d\n", ret);
 	return ret;
@@ -923,6 +938,10 @@ exit:
 
 static void mtk_axi_remove(IN struct platform_device *pdev)
 {
+	if (g_prWiphyLink)
+		device_link_del(g_prWiphyLink);
+	g_prWiphyLink = NULL;
+
 #if (CFG_SUPPORT_POWER_THROTTLING == 1)
 	conn_pwr_register_event_cb(CONN_PWR_DRV_WIFI, NULL);
 #endif
@@ -1041,8 +1060,10 @@ static int mtk_axi_suspend(IN struct platform_device *pdev,
 	int ret = 0;
 
 	/* Serialize with teardown; never wait indefinitely for an active OID. */
-	if (kalHaltTryLock())
+	if (kalHaltTryLock()) {
+		dev_warn(&pdev->dev, "suspend: the halt lock is taken\n");
 		return -EBUSY;
+	}
 	if (kalIsHalted() || !g_fgDriverProbed || !g_prGlueInfo)
 		goto out;
 	hif = &g_prGlueInfo->rHifInfo;
@@ -1053,9 +1074,10 @@ static int mtk_axi_suspend(IN struct platform_device *pdev,
 	/* WoWLAN controls packet wake policy. HIF completion wake also protects
 	 * a disconnected host against unfinished firmware work during s2idle.
 	 */
-	wow = adapter->rWifiVar.ucWow && adapter->rWowCtrl.fgWowEnable &&
-		kalGetMediaStateIndicated(g_prGlueInfo, AIS_DEFAULT_INDEX) ==
-		MEDIA_STATE_CONNECTED;
+	wow = g_prGlueInfo->fgIsInSuspendMode ||
+		(adapter->rWifiVar.ucWow && adapter->rWowCtrl.fgWowEnable &&
+		 kalGetMediaStateIndicated(g_prGlueInfo, AIS_DEFAULT_INDEX) ==
+		 MEDIA_STATE_CONNECTED);
 	wake = wow || (READ_ONCE(suspend_fw_own) &&
 		       READ_ONCE(suspend_hif_wake));
 	if (!wake) {

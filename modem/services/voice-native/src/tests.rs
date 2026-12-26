@@ -216,6 +216,29 @@ fn generations_and_route_priority() {
 }
 
 #[test]
+fn only_a_whole_address_next_to_its_request_reaches_the_selector() {
+    use crate::controls::headset;
+    let named = "route=bluetooth\nmute=0\nbt=100\nheadset=AA:BB:CC:00:00:01\n";
+    assert_eq!(headset(named), Some("AA:BB:CC:00:00:01"));
+    // The line changes nothing else in the request.
+    let plain = "route=bluetooth\nmute=0\nbt=100\n";
+    let read = |s: &str| Request::parse(s.as_bytes(), 100, 200).unwrap();
+    assert_eq!(read(named), read(plain));
+    assert_eq!(headset(plain), None);
+    for bad in [
+        "bt_release=100\nheadset=AA:BB:CC:00:00:01",
+        "headset=AA:BB:CC:00:00:01",
+        "bt=100\nheadset=",
+        "bt=100\nheadset=AA:BB:CC:00:00:0g",
+        "bt=100\nheadset=AA-BB-CC-00-00-01",
+        "bt=100\nheadset=AA:BB:CC:00:00:01:02",
+        "bt=100\nheadset=--help;AA:BB:CC:0",
+    ] {
+        assert_eq!(headset(bad), None, "{bad}");
+    }
+}
+
+#[test]
 fn jack_clear_is_affirmative_and_unambiguous() {
     for value in [": values=off", ": values=0"] {
         assert_eq!(jack_value(value), (false, true))

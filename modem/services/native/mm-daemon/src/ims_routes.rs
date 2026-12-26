@@ -1,11 +1,14 @@
 //! IMS signaling state for exactly one worker. The worker's Written receipt
 //! confirms a private pipe only. No external operation is handed off on a
 //! suspended, unverified or expired path.
-use super::{live, rt, scheduler, Binding, Error, Network, Process, Result, Sample, ACTIVE_NS};
+use super::{
+    air, live, rt, scheduler, Binding, Error, Network, Process, Result, Sample, ACTIVE_NS,
+};
 use crate::engine::ims_ingress::Ingress;
 use crate::engine::ims_signaling::Scope;
 use a22x_ims_channel_native::registration::{RefreshCompletion, RefreshEnd};
 use a22x_ims_line_native::{Line, Retained};
+use std::collections::VecDeque;
 use std::os::fd::RawFd;
 #[path = "ims_cp.rs"]
 mod control;
@@ -15,6 +18,8 @@ mod handoff;
 mod issue;
 #[path = "ims_media.rs"]
 mod media;
+#[cfg(test)]
+pub(super) use media::nothing;
 #[path = "ims_provider.rs"]
 pub(super) mod provider;
 #[path = "ims_wire.rs"]
@@ -22,7 +27,108 @@ mod wire;
 use scheduler::{Dispatch, Feed, Handoff, Record, Transport};
 use wire::{CopyOut, Wire};
 
-pub(super) type Ports = live::LivePorts<'static, live::LinuxEntropy, Wire>;
+pub(super) type Ports = live::LivePorts<'static, live::LinuxEntropy, Wires>;
+
+/// The call adapters and registration table are already indexed by slot.
+/// An inline reply must use that slot's own active wire and epoch.
+pub(in crate::service::ims_live) struct Wires([Wire; 2]);
+
+impl live::Inline for Wires {
+    fn submit(
+        &mut self,
+        key: rt::Key,
+        epoch: u64,
+        source: live::Source,
+        answer: bool,
+        packet: &str,
+    ) -> rt::Outcome {
+        self.0[key.binding.slot as usize].submit(key, epoch, source, answer, packet)
+    }
+}
+
+/// One scheduler serializes both routes. Return a record to its actual
+/// worker even when servicing the other line happened to cause the event.
+pub(super) struct Both<'a> {
+    pub(super) here: &'a mut Routes,
+    pub(super) other: &'a mut Routes,
+    pub(super) slot: rt::Slot,
+}
+
+impl Both<'_> {
+    /// One turn of the common scheduler, which serves both lines. `later`
+    /// says that the other line has yet to look at its radio in this pass.
+    ///
+    /// Until it has, nothing can be done for it, and the scheduler would
+    /// refuse in its name what is due just now. On 24.12. at 00:40:20 SIM1
+    /// was first after a sleep, and the renewal of SIM2, one hour old, was
+    /// refused that way. The worker took it for the end of its registration.
+    /// The other line follows in this same pass and runs the turn for both.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn turn(
+        &mut self,
+        later: bool,
+        scheduler: &mut scheduler::Scheduler,
+        work: &mut super::Work,
+        b: &mut super::Backend,
+        ports: &mut Ports,
+        circuit: [Option<Binding>; 2],
+        at: u64,
+    ) -> Result<scheduler::Progress> {
+        if later && self.other.unobserved(at) {
+            return Ok(scheduler::Progress::default());
+        }
+        scheduler.turn(work, b, ports, circuit, at, self)
+    }
+
+    /// A turn may reserve at most one CP command. The scheduler picks the
+    /// queue head, irrespective of which line caused this turn to run.
+    pub(super) fn control_owner(&self) -> Result<Option<rt::Slot>> {
+        match (
+            self.here.control.has_reservation(),
+            self.other.control.has_reservation(),
+        ) {
+            (false, false) => Ok(None),
+            (true, false) => Ok(Some(self.slot)),
+            (false, true) => Ok(Some(super::peer_slot(self.slot))),
+            (true, true) => Err(Error::Protocol),
+        }
+    }
+}
+
+impl Transport for Both<'_> {
+    fn needs_observation(&self, work: &super::Work) -> bool {
+        self.here.needs_observation(work) || self.other.needs_observation(work)
+    }
+    fn occupied(&self) -> [bool; 2] {
+        let mut lines = [false; 2];
+        lines[self.slot as usize] = self.here.wire.occupied();
+        lines[super::peer_slot(self.slot) as usize] = self.other.wire.occupied();
+        lines
+    }
+    fn input(&mut self) -> Result<Option<Feed<'_>>> {
+        if let Some(first) = self.here.input()? {
+            return Ok(Some(first));
+        }
+        self.other.input()
+    }
+    fn handoff(&mut self, d: Dispatch) -> Handoff {
+        if d.action.stamp.binding != d.notice.binding {
+            return Handoff::Rejected;
+        }
+        if d.action.stamp.binding.slot == self.slot {
+            self.here.handoff(d)
+        } else {
+            self.other.handoff(d)
+        }
+    }
+    fn record(&mut self, record: Record) {
+        if record.slot() == self.slot {
+            self.here.record(record);
+        } else {
+            self.other.record(record);
+        }
+    }
+}
 
 /// One admitted line owns the only publication cache. Pump iterations
 /// cannot renew an observation's lifetime without a fresh MM sample.
@@ -32,6 +138,7 @@ struct Lane {
     line: Retained,
     sampled_ns: Option<u64>,
     witness: Option<super::observation::Witness>,
+    air: Option<air::Shared>,
 }
 
 impl Lane {
@@ -138,7 +245,12 @@ pub(super) struct Routes {
     lane: Option<Lane>,
     failed: bool,
     outputs: Vec<rt::Output>,
+    /// Orders of the message owner, and what the dispatcher says to it.
+    messages: VecDeque<rt::service::dispatch::SmsCommand>,
+    news: Vec<rt::service::dispatch::sms::engine::Event>,
     control: control::Pending,
+    /// The last end of a sound of this line.
+    stopped: Option<u64>,
     claims: crate::transport::control::Claims,
     wire: Wire,
     source: handoff::Source,
@@ -149,6 +261,9 @@ pub(super) struct Routes {
     ingress: Ingress,
     fds: Vec<RawFd>,
     buffered: bool,
+    /// What the dispatcher was refused, for the tests.
+    #[cfg(test)]
+    declined: Vec<String>,
 }
 
 impl Routes {
@@ -165,8 +280,27 @@ impl Routes {
             && !self.ingress.pending()
     }
 
-    pub(super) fn ports(&self) -> Result<Ports> {
-        live::linux(self.wire.clone())
+    pub(super) fn same_network(&self, worker: u64, sample: &Sample) -> bool {
+        !self.failed
+            && self
+                .current
+                .is_some_and(|p| p.accepts(sample.owner(), worker))
+            && self.lane.as_ref().is_some_and(|lane| {
+                lane.owner == sample.owner()
+                    && lane.worker == worker
+                    && lane
+                        .witness
+                        .as_ref()
+                        .is_some_and(|w| w.unchanged_for_idle(sample))
+            })
+    }
+
+    pub(super) fn ports(&self, peer: &Self, slot: rt::Slot) -> Result<Ports> {
+        let wires = match slot {
+            rt::Slot::One => [self.wire.clone(), peer.wire.clone()],
+            rt::Slot::Two => [peer.wire.clone(), self.wire.clone()],
+        };
+        live::linux(Wires(wires))
     }
 
     /// An installed media profile is specific to the active registration.
@@ -226,6 +360,14 @@ impl Routes {
             && !self.buffered
     }
 
+    /// The way of this lane from its first step to its last.
+    pub(super) fn through(&mut self, air: Option<air::Shared>) {
+        if let Some(lane) = &mut self.lane {
+            self.control.carried_out_here(air.is_some());
+            lane.air = air;
+        }
+    }
+
     pub(super) fn attach(&mut self, line: Line, worker: u64) -> Result<()> {
         if !self.idle() {
             return Err(Error::InProgress);
@@ -239,6 +381,7 @@ impl Routes {
             line,
             sampled_ns: None,
             witness: None,
+            air: None,
         });
         Ok(())
     }
@@ -283,16 +426,134 @@ impl Routes {
         }
         let at = super::now()?;
         let lte = self.lane.as_ref().and_then(|lane| lane.lte(at));
-        access.poll(lte, modem)
+        let air = self.lane.as_ref().and_then(|lane| lane.air.as_ref());
+        // The place of the device is its access point, never a cell.
+        access.poll(air.map_or(lte, |_| Some(false)), modem)?;
+        if let Some(air) = air {
+            air.borrow_mut().refused = access.refused();
+        }
+        Ok(())
+    }
+
+    pub(super) fn bearer_released(&self, owner: Binding, worker: u64, now: u64) {
+        if let Some(access) = self
+            .access
+            .as_ref()
+            .filter(|a| a.owner() == (owner, worker))
+        {
+            access.bearer_released(now);
+        }
     }
 
     /// After release. The caller polls it until it has withdrawn.
+    pub(super) fn expect_call(&self) {
+        if let Some(access) = &self.access {
+            access.expect_call();
+        }
+    }
+
+    pub(super) fn place_pending(&self, now_ns: u64) -> bool {
+        self.access
+            .as_ref()
+            .is_some_and(|access| access.place_pending(now_ns))
+    }
+
+    /// Since when an INVITE of this line has no answer at all.
+    pub(super) fn unanswered(&self) -> Option<u64> {
+        self.access.as_ref()?.unanswered()
+    }
+
+    /// See `Agent::give_up`.
+    pub(super) fn give_up(&self) -> bool {
+        self.access.as_ref().is_some_and(|access| access.give_up())
+    }
+
+    pub(super) fn hurry(&self) {
+        if let Some(access) = &self.access {
+            access.hurry();
+        }
+    }
+
+    pub(super) fn doubted(&self) -> bool {
+        self.access.as_ref().is_some_and(|access| access.doubted())
+    }
+
+    pub(super) fn take_unheard(&self) -> bool {
+        self.access.as_ref().is_some_and(|a| a.take_unheard())
+    }
+
+    pub(super) fn invite_terms(&self, words: &str) {
+        if let Some(access) = &self.access {
+            access.invite_terms(words);
+        }
+    }
+
+    pub(super) fn follow(&self, wish: &super::Wish) {
+        if let Some(access) = &self.access {
+            access.follow(wish);
+        }
+    }
+
+    /// Hand over what the last turn said about messages of this line.
+    pub(super) fn tell(&mut self, work: &mut super::Work, slot: rt::Slot) -> Result<()> {
+        let news = self.news();
+        if news.is_empty() {
+            return Ok(());
+        }
+        let process = work.ims_process_for(slot)?;
+        let Some(p) = self.current.or(process) else {
+            return Ok(());
+        };
+        for event in news {
+            // A line which is gone keeps nothing. The network asks again.
+            let _ = work.ims_sms_event(p.owner, p.worker, event, self.now);
+        }
+        Ok(())
+    }
+
+    pub(super) fn sms(&self) -> a22x_ims_access::Sms {
+        self.access.as_ref().map(|a| a.sms()).unwrap_or_default()
+    }
+
+    /// A turn takes one order. The others stay in their queue.
+    pub(super) fn messages_free(&self) -> bool {
+        self.messages.is_empty() && !self.failed
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_news(&self) -> bool {
+        !self.news.is_empty()
+    }
+
+    pub(super) fn message(&mut self, command: rt::service::dispatch::SmsCommand) {
+        self.messages.push_back(command);
+    }
+
+    pub(super) fn news(&mut self) -> Vec<rt::service::dispatch::sms::engine::Event> {
+        std::mem::take(&mut self.news)
+    }
+
+    /// What the registration owner has done since the last question.
+    pub(super) fn entries(&self) -> Vec<(super::history::Entry, u64)> {
+        self.access
+            .as_ref()
+            .map(provider::Access::entries)
+            .unwrap_or_default()
+    }
+
     pub(super) fn take_access(&mut self) -> Option<provider::Access> {
         self.access.take()
     }
 
+    /// The sound has answered a step which still waits for it.
+    fn answered(&self) -> bool {
+        let air = self.lane.as_ref().and_then(|l| l.air.as_ref());
+        air.is_some_and(|a| a.borrow().verdict.is_some()) && self.control.waits()
+    }
+
     pub(super) fn deadline(&self) -> Option<u64> {
         (!self.outputs.is_empty()
+            || self.answered()
             || self.ingress.pending()
             || self.buffered
             || self.control.ready())
@@ -328,6 +589,15 @@ impl Routes {
         }
     }
 
+    /// A line with a client whose last look at the radio is too old to act.
+    fn unobserved(&self, at: u64) -> bool {
+        self.lane.as_ref().is_some_and(|lane| {
+            lane.sampled_ns
+                .and_then(|seen| at.checked_sub(seen))
+                .is_none_or(|age| age >= ACTIVE_NS)
+        })
+    }
+
     pub(super) fn fds(&self) -> &[RawFd] {
         &self.fds
     }
@@ -357,6 +627,9 @@ impl Routes {
     ) -> Result<()> {
         self.fds.clear();
         self.buffered = false;
+        if self.failed {
+            return Ok(());
+        }
         self.wire.with(|active| {
             let at = super::now()?;
             let Some(scope) = active.live(at) else {
@@ -371,7 +644,7 @@ impl Routes {
                     let line = backend.line(b.slot);
                     if line.owner != b
                         || !line.state.unlocked()
-                        || !work.ims_process()?.is_some_and(|p| {
+                        || !work.ims_process_for(b.slot)?.is_some_and(|p| {
                             p.accepts(b, scope.worker_epoch)
                                 && p.registered
                                 && p.registration == Some(scope.registration_epoch)
@@ -387,17 +660,19 @@ impl Routes {
                         if !active.accepts_inbound(at) || active.live(at) != Some(scope) {
                             return Err(Error::Stale);
                         }
-                        match self.ingress.admit(
+                        // A refused grant closes its descriptors. The peer may
+                        // fall back to datagrams or try another stream.
+                        if let Err(error) = self.ingress.admit(
                             &mut active.signal,
                             Some(scope),
                             active.session,
                             at,
                             grant,
                         ) {
-                            Err(Error::Aborted) => return Err(Error::Aborted),
-                            // The descriptors are closed with the grant. The
-                            // peer falls back to datagrams or tries again.
-                            _ => {}
+                            crate::engine::ims_ingress::dropped(b, "connection", error);
+                            if error == Error::Aborted {
+                                return Err(error);
+                            }
                         }
                     }
                 }
@@ -430,7 +705,13 @@ impl Routes {
         })?;
         // A response can replace or withdraw the profile during read().
         // Recheck the epoch before any publication in finish().
-        self.advance(super::now()?, work.ims_process()?)
+        let process = self
+            .lane
+            .as_ref()
+            .map(|l| work.ims_process_for(l.owner.slot))
+            .transpose()?
+            .flatten();
+        self.advance(super::now()?, process)
     }
 
     /// The callback owns one reserved local observation. None means it
@@ -445,7 +726,8 @@ impl Routes {
     ) -> Result<()> {
         self.suspend();
         if self.failed {
-            return Err(Error::Aborted);
+            // The driver ends this client. The other line goes on.
+            return Ok(());
         }
         if sampled_ns == 0 || sampled_ns < self.now {
             return Err(Error::Stale);
@@ -466,6 +748,7 @@ impl Routes {
                 self.failed = true;
                 return Err(Error::Aborted);
             }
+            self.control.reconfigured();
         }
         lane.sampled_ns = Some(sampled_ns);
         lane.witness = Some(witness);
@@ -473,14 +756,15 @@ impl Routes {
     }
 
     pub(super) fn advance(&mut self, at: u64, process: Option<Process>) -> Result<()> {
-        if self.failed {
-            return Err(Error::Aborted);
-        }
         if at < self.now {
             return Err(Error::Stale);
         }
         self.now = at;
         self.current = process;
+        if self.failed {
+            return Ok(());
+        }
+        self.control.advanced(process);
         if let Some(lane) = &self.lane {
             if !process.is_some_and(|p| p.accepts(lane.owner, lane.worker)) {
                 self.suspend();
@@ -500,6 +784,7 @@ impl Routes {
             .as_ref()
             .and_then(|lane| lane.network(at))
             .unwrap_or_default();
+        let air = self.lane.as_ref().and_then(|lane| lane.air.clone());
         self.wire.with(|active| {
             let (reg, _) = active.signal.parts();
             let scope = active.signal.scope();
@@ -548,6 +833,7 @@ impl Routes {
                     // USSI policy. Registered is itself a later publication.
                     let row = owner
                         .as_ref()
+                        .filter(|_| air.is_none())
                         .map(|m| m.ussi(scope.worker_epoch, view))
                         .transpose()?
                         .flatten();
@@ -567,14 +853,18 @@ impl Routes {
             }
             self.grant = Some(next);
             if observed.registered {
-                if let Some(owner) = owner {
+                let recheck = || {
+                    let at = super::now().ok()?;
+                    (next.current(active, session, at)
+                        && self.lane.as_ref()?.network(at) == Some(network))
+                    .then_some(at)
+                };
+                if let Some(air) = &air {
+                    let sound = air.borrow().sound;
+                    self.voice.install_air(ports, view, sound, recheck);
+                } else if let Some(owner) = owner {
                     self.voice
-                        .install(ports, owner, scope.worker_epoch, view, || {
-                            let at = super::now().ok()?;
-                            (next.current(active, session, at)
-                                && self.lane.as_ref()?.network(at) == Some(network))
-                            .then_some(at)
-                        });
+                        .install(ports, owner, scope.worker_epoch, view, recheck);
                 }
             }
             // A terminated exchange otherwise blocks the next Prepare,
@@ -617,12 +907,55 @@ impl Routes {
 
     fn finish_turn(&mut self, ports: &mut Ports, owner: Option<media::Selected<'_>>) -> Result<()> {
         if self.failed {
-            return Err(Error::Aborted);
+            self.outputs.clear();
+            return Ok(());
         }
         for output in self.outputs.drain(..) {
             ports.observe(&output)?;
         }
         self.sync_registration(ports, owner)
+    }
+
+    /// The last words of its calls, through sockets which are still open. The
+    /// registration owner has to pass them on at once: with the service gone
+    /// there is no later turn.
+    pub(super) fn farewell(
+        &self,
+        words: &[String],
+        modem: &mut dyn a22x_ims_access::Modem,
+    ) -> Result<()> {
+        self.wire.farewell(words, super::now()?);
+        match &self.access {
+            Some(access) => access.poll(None, modem),
+            None => Ok(()),
+        }
+    }
+
+    /// This line lost its order or its certainty. Only the end of its client
+    /// and `abandon` make it usable again.
+    pub(super) fn failed(&self) -> bool {
+        self.failed
+    }
+
+    /// After the end of a client in doubt: forget what it had open, then
+    /// release as usual.
+    pub(super) fn abandon(
+        &mut self,
+        b: Binding,
+        worker: u64,
+        io: &mut crate::transport::Transport,
+        ports: &mut Ports,
+    ) -> Result<()> {
+        self.claims.abandon(io)?;
+        self.wire.abandon()?;
+        if let Some(key) = ports.uncertain(b) {
+            ports.reconcile(key, rt::Outcome::Rejected)?;
+        }
+        self.control = control::Pending::default();
+        self.outputs.clear();
+        self.messages.clear();
+        self.failed = false;
+        self.release(b, worker, ports)
     }
 
     pub(super) fn release(&mut self, b: Binding, worker: u64, ports: &mut Ports) -> Result<()> {
@@ -656,6 +989,7 @@ impl Routes {
             self.grant = None;
             self.voice = media::Installation::default();
         }
+        live::next_client(ports, b)?;
         self.current = None;
         self.lane = None;
         Ok(())
@@ -669,7 +1003,7 @@ impl Transport for Routes {
         // reservation. Queue::deadline_ns schedules an immediate turn.
         self.current.is_some_and(|p| {
             !p.closing()
-                && work.ims_process().is_ok_and(|state| {
+                && work.ims_process_for(p.owner.slot).is_ok_and(|state| {
                     state.is_some_and(|fresh| {
                         fresh.accepts(p.owner, p.worker)
                             && (!p.ready || p.registration != fresh.registration)
@@ -680,10 +1014,10 @@ impl Transport for Routes {
 
     fn input(&mut self) -> Result<Option<Feed<'_>>> {
         if self.failed {
-            return Err(Error::Aborted);
+            return Ok(None);
         }
         if self.control.ready() {
-            return Ok(self.control.input());
+            return Ok(self.control.input_for(self.current, self.lane.as_ref()));
         }
         let at = super::now()?;
         if self.ingress.pending() {
@@ -692,6 +1026,15 @@ impl Transport for Routes {
                 Err(Error::Timeout | Error::Stale) => Ok(None),
                 result => result,
             };
+        }
+        // Only between two packets: the wire takes no request beside one.
+        if self.wire.with(|a| Ok(!a.pending()))? == Some(true) {
+            if let (Some(p), Some(command)) = (self.current, self.messages.pop_front()) {
+                return Ok(Some(Feed::Sms {
+                    binding: p.owner,
+                    command,
+                }));
+            }
         }
         self.wire
             .input(at, &mut self.copy, &mut self.source, self.lane.as_mut())
@@ -709,7 +1052,14 @@ impl Transport for Routes {
         match self.control.handoff(dispatch, p, lane) {
             Ok(Some(d)) => self.wire.handoff(d, p, lane, at),
             Ok(None) => Handoff::Submitted,
-            Err(_) => Handoff::Rejected,
+            Err(_why) => {
+                #[cfg(all(feature = "service", not(feature = "guest"), not(test)))]
+                eprintln!(
+                    "a22x-modemd: IMS SIM{} action not handed over {_why:?}",
+                    lane.owner.slot.number()
+                );
+                Handoff::Rejected
+            }
         }
     }
     fn record(&mut self, record: Record) {
@@ -731,14 +1081,38 @@ impl Transport for Routes {
                         self.outputs.push(output);
                     }
                 }
+                rt::NoticeKind::Action(rt::Output::Sms(event)) => self.news.push(event),
                 rt::NoticeKind::Action(rt::Output::InlineReceipt {
                     outcome: rt::Outcome::Unknown,
                     ..
                 }) => self.failed = true,
+                // Why the dispatcher refused a step. A dialog is a small
+                // number, everything else is one of our own names.
+                #[cfg(all(feature = "service", not(feature = "guest"), not(test)))]
+                rt::NoticeKind::Action(rt::Output::Declined(why)) => eprintln!(
+                    "a22x-modemd: IMS SIM{} {:?} refused {:?}",
+                    e.notice.binding.slot.number(),
+                    why.source,
+                    why.error
+                ),
+                #[cfg(test)]
+                rt::NoticeKind::Action(rt::Output::Declined(why)) => {
+                    self.declined
+                        .push(format!("{:?} {:?}", why.source, why.error));
+                }
                 rt::NoticeKind::Failed { .. } => self.suspend(),
                 _ => {}
             },
-            Record::Complete(_) | Record::Rejected(..) => {}
+            Record::Rejected(_stamp, _why) => {
+                #[cfg(all(feature = "service", not(feature = "guest"), not(test)))]
+                if _stamp.route == crate::engine::ims_adapter::Route::Execute {
+                    eprintln!(
+                        "a22x-modemd: IMS SIM{} action refused in the queue {_why:?}",
+                        _stamp.binding.slot.number()
+                    );
+                }
+            }
+            Record::Complete(_) => {}
         }
     }
 }

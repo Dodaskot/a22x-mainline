@@ -21,7 +21,7 @@ const O: Entry = Entry(
     0o644,
     16384,
 );
-pub(super) const MM: Entry = Entry(
+const MM: Entry = Entry(
     "/run/a22x-selected/libexec/a22x-mm/a22x-modemd",
     0o755,
     EXEC,

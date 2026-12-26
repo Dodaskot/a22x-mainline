@@ -35,6 +35,7 @@ pub(super) struct Endpoint {
     pub(super) refs: Option<EndpointRefs>,
     proxy_port: u16,
     server: Box<str>,
+    naming: dispatch::adapters::sip::Naming,
     pub(super) path: u64,
 }
 impl Endpoint {
@@ -43,6 +44,7 @@ impl Endpoint {
             client_port: self.client_port,
             proxy_port: self.proxy_port,
             server: &self.server,
+            naming: self.naming,
         }
     }
 }
@@ -298,6 +300,7 @@ impl Registration {
             refs,
             proxy_port: fields.proxy_port,
             server: fields.server.into(),
+            naming: fields.naming,
             path: new_id,
         });
         x.sequence = leg.sequence;

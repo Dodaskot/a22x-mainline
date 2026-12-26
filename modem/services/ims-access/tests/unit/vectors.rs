@@ -112,6 +112,7 @@ fn every_register_is_identical() {
             .map(|text| text.replace("User-Agent: A22x Debian\r\n", "User-Agent: A22x\r\n"))
             .collect();
         let line = Line {
+            registrar: None,
             home: home.into(),
             domain: sip::registration_domain(home).unwrap(),
             policy: sip::VoicePolicy::default(),
@@ -129,6 +130,7 @@ fn every_register_is_identical() {
             spi_s: spi_s as u32,
             port_c,
             port_s: 5062,
+            offer: Default::default(),
         };
         let first = client(70000, 70001, 5061);
         let offer = Leg {
@@ -162,6 +164,7 @@ fn every_register_is_identical() {
                 uri: &line.uri(),
                 count: count as u32 + 1,
                 client: cnonce,
+                version: crate::digest::Version::One,
             }
             .register(&bytes(res), None);
             let mut tx = Leg {
@@ -177,6 +180,7 @@ fn every_register_is_identical() {
                     peer,
                     server,
                     equipment: Some(equipment).filter(|e| !e.is_empty()),
+                    smsip: false,
                 }),
                 authorization,
             )

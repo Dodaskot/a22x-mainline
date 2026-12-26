@@ -10,13 +10,55 @@ use std::time::Duration;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Deadline(u64);
 
+/// A full local scan may be shared only while the same generation's
+/// call, card, registration and packet counters have not moved.
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[derive(Default)]
+pub(super) struct Walk {
+    mark: Option<crate::source::Mark>,
+    left: u8,
+}
+
+#[cfg(all(feature = "service", not(feature = "guest")))]
+impl Walk {
+    pub(super) fn after_scan(mark: Option<crate::source::Mark>) -> Self {
+        Self { mark, left: 4 }
+    }
+
+    pub(super) fn take(&mut self, current: impl FnOnce() -> Option<crate::source::Mark>) -> bool {
+        if self.left == 0 || self.mark.is_none() || self.mark != current() {
+            self.left = 0;
+            return false;
+        }
+        self.left -= 1;
+        true
+    }
+}
+
 impl Deadline {
+    /// A peer drain is already in the poll budget. Bring the publication
+    /// into that turn too. Do not retain the hint across intervening work.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(super) fn with_inspection(self, at: Option<u64>) -> Self {
+        at.map_or(self, |at| self.min(Self(at)))
+    }
+
+    /// A new survey requires a fresh publication and a normal poll.
+    /// Keep any earlier deadlines. No extra wake is retained.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(super) fn include_pair(next: &mut Self, progress: &mut Self, paired: Option<u64>) {
+        if let Some(at) = paired {
+            *next = (*next).min(Self(at));
+            *progress = (*progress).min(Self(at));
+        }
+    }
+
     pub(super) fn after(budget: impl FnOnce() -> Duration) -> Result<Self> {
         let base = clock().map_err(|_| "MM wait clock")?.boot_ns;
         Self::at(base, budget())
     }
 
-    fn at(base: u64, budget: Duration) -> Result<Self> {
+    pub(super) fn at(base: u64, budget: Duration) -> Result<Self> {
         let span = u64::try_from(budget.as_nanos())?;
         Ok(Self(base.checked_add(span).ok_or("MM wait overflow")?))
     }
@@ -43,6 +85,32 @@ pub(super) fn wait(
     channel: &Channel,
     deadline: Deadline,
     ims: &[RawFd],
+) -> Result<(Option<Message>, bool)> {
+    wait_or_stop(channel, deadline, ims, || false)
+}
+
+/// Whether one of these has something now. Nothing is taken from them.
+#[cfg(feature = "swu")]
+pub(super) fn readable(fds: &[RawFd]) -> Result<bool> {
+    let mut fds: Vec<_> = fds
+        .iter()
+        .map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    wait_io_until(&mut fds, 0).map_err(|_| "MM wait failed")?;
+    Ok(fds.iter().any(|fd| fd.revents != 0))
+}
+
+/// `wait`, which also returns at once when `stop` says so after a signal
+/// interrupted the poll: a resting service sleeps up to ten seconds.
+pub(super) fn wait_or_stop(
+    channel: &Channel,
+    deadline: Deadline,
+    ims: &[RawFd],
+    stop: impl Fn() -> bool,
 ) -> Result<(Option<Message>, bool)> {
     // Reserve one slot for the single libdbus watch.
     if ims.len() >= MAX_EXTERNAL {
@@ -92,7 +160,7 @@ pub(super) fn wait(
         }
         // IMS owns input and hangup processing. Never consume a byte here.
         let ready = fds[1..].iter().any(|fd| fd.revents != 0);
-        if ready || request.is_some() || deadline.due()? {
+        if ready || request.is_some() || deadline.due()? || stop() {
             return Ok((request, ready));
         }
         // EINTR, a partial frame or a write alone leaves the deadline intact.
@@ -106,6 +174,67 @@ mod tests {
         io::Write,
         os::{fd::AsRawFd, unix::net::UnixStream},
     };
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    #[test]
+    fn a_walk_needs_a_full_scan_and_cannot_bridge_a_counter_change() {
+        use crate::source::Mark;
+        let current = || Some(Mark::fixture(8));
+        assert!(!Walk::default().take(|| unreachable!()));
+        assert!(!Walk::after_scan(None).take(|| unreachable!()));
+        let mut walk = Walk::after_scan(current());
+        for _ in 0..4 {
+            assert!(walk.take(current));
+        }
+        assert!(!walk.take(|| unreachable!()));
+        for lost in [None, Some(Mark::fixture(9))] {
+            let mut walk = Walk::after_scan(current());
+            assert!(walk.take(current));
+            assert!(!walk.take(|| lost));
+            assert!(!walk.take(current));
+        }
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    #[test]
+    fn peer_drain_needs_a_full_sample_on_the_first_due_turn_only() {
+        let at = 5_500_000_000;
+        for ms in 0..150 {
+            let period = Deadline(at + ms * 1_000_000);
+            let scan = period.with_inspection(Some(at));
+            assert_eq!(scan.0, at);
+            assert!(!scan.expired(at - 1) && scan.expired(at));
+            assert_eq!(scan.min(Deadline(at - 1)).0, at - 1);
+            // After a revocation recompute from the unchanged regular scan.
+            assert_eq!(period.with_inspection(None).0, period.0);
+            assert_eq!(period.with_inspection(Some(u64::MAX)).0, period.0);
+        }
+    }
+
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    #[test]
+    fn a_watched_pair_advances_both_clocks_only_once_without_deferring_other_work() {
+        let start = 10_000_000_000;
+        for delay in [98, 110, 113, 150, 1000] {
+            let at = start + delay * 1_000_000;
+            let mut next = Deadline(at);
+            let mut progress = Deadline(at);
+            Deadline::include_pair(&mut next, &mut progress, None);
+            assert!(next.0 == at && progress.0 == at);
+            let second = start + 25_000_000;
+            Deadline::include_pair(&mut next, &mut progress, Some(second));
+            assert!(next.expired(second) && progress.expired(second));
+            assert_eq!(next.0.min(progress.0), second);
+            // The normal turn establishes new deadlines. The wake is
+            // not a periodic source and a late signal cannot defer them.
+            let mut next = Deadline(second + 150_000_000);
+            let mut progress = Deadline(second + 12_000_000);
+            Deadline::include_pair(&mut next, &mut progress, None);
+            Deadline::include_pair(&mut next, &mut progress, Some(u64::MAX));
+            assert_eq!(next.0, second + 150_000_000);
+            assert_eq!(progress.0, second + 12_000_000);
+        }
+    }
 
     #[test]
     fn first_turn_after_suspend_keeps_the_original_expiry() -> Result<()> {

@@ -10,7 +10,10 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const DUMP_TIMEOUT: Duration = Duration::from_secs(2);
-const SWITCH_TIMEOUT: Duration = Duration::from_secs(3);
+/// A headset which still plays has to stop first. One which does not answer
+/// is given up by BlueZ after six seconds, and only then the card can change.
+/// The call stays on the phone meanwhile.
+const SWITCH_TIMEOUT: Duration = Duration::from_secs(12);
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Reap helpers even on early return. A successful exec instead leaves the
@@ -27,6 +30,8 @@ impl Drop for Helper {
 fn helper(path: &Path) -> Command {
     let mut command = Command::new(path);
     command
+        .env_remove("A22X_HEADSET")
+        .env_remove("A22X_HFP_SOUND")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -132,42 +137,141 @@ struct Selection {
     _holder: Option<Helper>,
 }
 
-fn select(dump: &Path, record: &Path) -> io::Result<Selection> {
-    let holder = {
-        let bytes = snapshot(dump, DUMP_TIMEOUT)?;
-        let graph = Graph::parse(&bytes).map_err(|_| ErrorKind::InvalidData)?;
+/// A malformed choice is an error of the caller, never "any headset".
+fn chosen(value: Option<std::ffi::OsString>) -> io::Result<Option<String>> {
+    let Some(value) = value else { return Ok(None) };
+    value
+        .into_string()
+        .ok()
+        .filter(|s| {
+            s.len() == 17
+                && s.bytes().enumerate().all(|(i, c)| match i % 3 {
+                    2 => c == b':',
+                    _ => c.is_ascii_hexdigit(),
+                })
+        })
+        .map(Some)
+        .ok_or_else(|| ErrorKind::InvalidInput.into())
+}
+
+/// Say in the journal why the voice stays on the phone, or how long the way to
+/// the headset took. Never an address or a name.
+fn note(priority: libc::c_int, text: &str) {
+    let Ok(text) = std::ffi::CString::new(text) else {
+        return;
+    };
+    // SAFETY: both format and ident are constant strings of static lifetime,
+    // the only argument is a live C string.
+    unsafe {
+        libc::openlog(c"a22x-hfp-select".as_ptr(), 0, libc::LOG_USER);
+        libc::syslog(priority, c"%s".as_ptr(), text.as_ptr());
+        libc::closelog();
+    }
+}
+
+struct Failure {
+    step: &'static str,
+    error: io::Error,
+}
+
+fn at(step: &'static str) -> impl Fn(io::Error) -> Failure {
+    move |error| Failure { step, error }
+}
+
+/// The nodes of a headset which has just connected are not there yet, and its
+/// card plays music until somebody records from it. Wait for both.
+fn select(dump: &Path, record: &Path, wanted: Option<&str>) -> Result<Selection, Failure> {
+    let start = Instant::now();
+    let mut holder: Option<Helper> = None;
+    let invalid = || io::Error::from(ErrorKind::InvalidData);
+    loop {
+        let bytes = match snapshot(dump, DUMP_TIMEOUT) {
+            // While the session manager waits for the headset to stop its
+            // music, it answers nobody, and the list stays incomplete.
+            Err(e)
+                if e.kind() == ErrorKind::TimedOut
+                    && holder.is_some()
+                    && start.elapsed() <= SWITCH_TIMEOUT =>
+            {
+                continue
+            }
+            result => result.map_err(at("sound server"))?,
+        };
+        let graph = Graph::parse(&bytes)
+            .map_err(|_| at("sound server list")(invalid()))?
+            .choose(wanted);
         match graph.pair() {
             Ok(serials) => {
+                note(
+                    libc::LOG_INFO,
+                    &format!(
+                        "headset ready after {} ms{}",
+                        start.elapsed().as_millis(),
+                        if holder.is_some() {
+                            ", card switched"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+                // The card can be left in its mode for calls by a recorder
+                // which has just gone, as after an attempt that failed. The
+                // session manager brings the music back two seconds later and
+                // takes these nodes away, unless somebody records again.
+                if holder.is_none() {
+                    if let Ok(name) = graph.headset_input() {
+                        holder = Some(hold(record, name).map_err(at("recorder"))?);
+                    }
+                }
                 return Ok(Selection {
                     serials,
-                    _holder: None,
-                })
+                    _holder: holder,
+                });
             }
-            Err(Error::Invalid) => return Err(ErrorKind::InvalidData.into()),
-            Err(Error::NoPair) => {
-                let name = graph.headset_input().map_err(|_| ErrorKind::InvalidData)?;
-                hold(record, name)?
+            // Nodes come and go while the card switches.
+            Err(Error::Invalid) if holder.is_none() => return Err(at("sound graph")(invalid())),
+            Err(_) if start.elapsed() > SWITCH_TIMEOUT => {
+                let step = if holder.is_some() {
+                    "card did not switch to calls"
+                } else {
+                    "no headset in the sound server"
+                };
+                return Err(at(step)(ErrorKind::TimedOut.into()));
             }
+            Err(_) => (),
         }
-    };
-    let deadline = Instant::now() + SWITCH_TIMEOUT;
-    loop {
+        // The recorder names one node. A new connection has a new node.
+        let gone = match holder.as_mut() {
+            Some(h) => !matches!(h.0.try_wait(), Ok(None)),
+            None => true,
+        };
+        if gone {
+            holder = match graph.headset_input() {
+                Ok(name) => Some(hold(record, name).map_err(at("recorder"))?),
+                Err(Error::NoPair) => None,
+                Err(Error::Invalid) if holder.is_some() => None,
+                Err(Error::Invalid) => return Err(at("sound graph")(invalid())),
+            };
+        }
         sleep(POLL_INTERVAL);
-        let bytes = snapshot(dump, DUMP_TIMEOUT)?;
-        match Graph::parse(&bytes).and_then(|g| g.pair()) {
-            Ok(serials) => {
-                return Ok(Selection {
-                    serials,
-                    _holder: Some(holder),
-                })
-            }
-            Err(Error::Invalid) => return Err(ErrorKind::InvalidData.into()),
-            Err(Error::NoPair) if Instant::now() > deadline => {
-                return Err(ErrorKind::TimedOut.into())
-            }
-            Err(Error::NoPair) => (),
-        }
     }
+}
+
+/// "FD:RATE", the sound of a call which has no PCM of the modem. The bridge
+/// checks it. Here the descriptor only has to survive the exec, and the
+/// helpers have started without it.
+fn sound_end(value: Option<std::ffi::OsString>) -> io::Result<()> {
+    let Some(value) = value else { return Ok(()) };
+    let fd = value
+        .to_str()
+        .and_then(|s| s.split_once(':')?.0.parse::<i32>().ok())
+        .filter(|fd| *fd > 2)
+        .ok_or(ErrorKind::InvalidInput)?;
+    // SAFETY: F_SETFD marks an existing descriptor or reports EBADF.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Keep descriptors other than the controller's standard streams out of
@@ -216,12 +320,27 @@ pub fn run(uid: u32, argc: usize, dump: &Path, record: &Path, bridge: &Path) -> 
     if isolate_descriptors().is_err() {
         return ExitCode::FAILURE;
     }
-    let Ok(selected) = select(dump, record) else {
-        return ExitCode::FAILURE;
+    let wanted = chosen(std::env::var_os("A22X_HEADSET"));
+    let selected = wanted
+        .map_err(at("chosen address"))
+        .and_then(|w| select(dump, record, w.as_deref()));
+    let selected = match selected {
+        Ok(selected) => selected,
+        Err(Failure { step, error }) => {
+            note(
+                libc::LOG_WARNING,
+                &format!("voice stays on the phone: {step}: {error}"),
+            );
+            return ExitCode::FAILURE;
+        }
     };
+    if sound_end(std::env::var_os("A22X_HFP_SOUND")).is_err() {
+        return ExitCode::FAILURE;
+    }
     // Preserve the PID: the caller checks the PCM owner and continues the
     // single-byte protocol over the original stdin/stdout.
     let _ = Command::new(bridge)
+        .env_remove("A22X_HEADSET")
         .args(selected.serials.map(|s| s.to_string()))
         .exec();
     // Successful exec never returns. Keep all diagnostics off the pipes.

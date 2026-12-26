@@ -51,6 +51,13 @@ impl Journal {
         }
     }
 
+    /// The worker of this line has ended: the command to it has no more effect.
+    pub(crate) fn release(&mut self, slot: Slot) {
+        self.lines[slot as usize].doubtful = false;
+        self.current
+            .take_if(|(e, _)| e.attempt.binding.slot == slot);
+    }
+
     /// This short entry point is restricted to the dialogue owner. The
     /// command type is checked again inside Runtime's admission closure.
     pub(crate) fn bind(&mut self, serial: u64, marker: Marker) -> Result<()> {

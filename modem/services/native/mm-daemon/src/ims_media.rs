@@ -61,7 +61,48 @@ fn templates<'a>(m: &Media<'a>) -> Templates<'a> {
     }
 }
 
+/// For a line over Wi-Fi. The modem never gets a command made of these: the
+/// sound of such a call has its own words (cp::Sound). They only have the
+/// shape which a profile must have.
+const NOTHING: Media<'static> = Media {
+    call_info: "02<local>00",
+    codec: "0000000000000000000000000000000000000000000000000000000000",
+    codec_nb: "0000000000000000000000000000000000000000000000000000000000",
+    dtmf: "000000000000",
+    rtcp: "0091050000db010000",
+    rtcp_mt: "000000000000000000",
+    media_reset: "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000<mno>",
+    media_tail: "00<mno>",
+    media_end: "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000<mno>",
+    carrier: 0,
+};
+
+#[cfg(test)]
+pub(in crate::service::ims_live) fn nothing() -> Templates<'static> {
+    templates(&NOTHING)
+}
+
 impl Installation {
+    /// sound: somebody can carry the voice of a call.
+    pub(super) fn install_air(
+        &mut self,
+        ports: &mut Ports,
+        view: live::ProfileView<'_>,
+        sound: bool,
+        recheck: impl FnOnce() -> Option<u64>,
+    ) {
+        if *self != Self::Waiting || !ports.accepts_voice(view) {
+            return;
+        }
+        let installed =
+            sound && recheck().is_some_and(|at| install_at(ports, view, NOTHING, at).is_ok());
+        *self = if installed {
+            Self::Installed
+        } else {
+            Self::Unavailable
+        };
+    }
+
     // Refusing a malformed or absent local voice profile affects only IMS
     // audio for this epoch. CS, SMS, data and the registration remain live.
     pub(super) fn install(
@@ -127,6 +168,8 @@ fn install_at(
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) use tests::install_synthetic;
 #[cfg(test)]
 #[path = "ims_media_tests.rs"]
 mod tests;

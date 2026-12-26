@@ -4,7 +4,7 @@ use super::*;
 use crate::{Digest, StockUnit};
 
 /// portable/units/a22x-modemd-r1.service.in with a bounded automatic restart.
-pub const R1_MM_UNIT: &str = "c856d605b3065e2092df14bfe721938163734453259738f6abfeb47845e5fe9f";
+pub const R1_MM_UNIT: &str = "cfd0141f7db6fb5822ae8b62f3db87251ba9ca5be9b514b28870c5f9dbc7d9d0";
 /// The unit's RestartPreventExitStatus=: the daemon's EX_CONFIG, a refusal
 /// by the system's layout that no restart can change. Every other failure
 /// restarts with a delay growing from RestartSec= to RestartMaxDelaySec=.

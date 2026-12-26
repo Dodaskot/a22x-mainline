@@ -1,7 +1,7 @@
 mod common;
 use a22x_ims_adapters::{
     cp,
-    incoming::{End, Report},
+    incoming::{End, Report, PROBE_NS},
     multi, sip,
     worker::{registration::Loss, service::Voice, wire::Control, Slot, SECOND},
 };
@@ -104,11 +104,187 @@ impl Harness {
         self.ring();
         self.answer();
         reply(&self.ok(), 200, "INVITE");
+        plan(&self.ok()); // deferred channel start
         plan(&self.ok());
         assert!(matches!(
             self.ok().as_slice(),
             [Output::Report(Report::Active)]
         ));
+    }
+}
+
+#[test]
+fn reliable_ringing_negotiates_audio_before_answer_and_waits_for_prack() {
+    for slot in Slot::ALL {
+        for header in [
+            "Supported: 100rel\r\n",
+            "Require: 100rel\r\n",
+            "k: 100rel, timer\r\n",
+        ] {
+            for early_click in [false, true] {
+                let mut h = reliable_ims(slot, header);
+                plan(&h.ok());
+                let provisional = h.ok();
+                reply(&provisional, 180, "INVITE");
+                let Output::Packet { text, .. } = &provisional[0] else {
+                    unreachable!()
+                };
+                assert_eq!(sip::header(text, "Require"), "100rel");
+                assert_eq!(sip::header(text, "RSeq"), "1");
+                assert_eq!(sip::header(text, "Content-Type"), "application/sdp");
+                assert!(text.contains("\r\nm=audio "));
+                assert!(!text.contains("a=des:qos"));
+                plan(&h.ok());
+                assert!(matches!(
+                    h.ok().as_slice(),
+                    [Output::Report(Report::Incoming(_))]
+                ));
+                if early_click {
+                    for _ in 0..2 {
+                        assert!(h.control(Voice::Control(Control::Answer)).is_empty());
+                    }
+                }
+                h.now = SECOND / 2;
+                let repeat = h.send(Input::Tick);
+                assert!(
+                    matches!(repeat.as_slice(), [Output::Packet { text: retry, .. }] if text == retry)
+                );
+                assert!(h.ok().is_empty());
+                for bad in [
+                    "RAck: 2 1 INVITE\r\n",
+                    "RAck: 1 2 INVITE\r\n",
+                    "RAck: 1 1 UPDATE\r\n",
+                ] {
+                    let request = packet("PRACK", 2, bad, "");
+                    reply(&h.send(Input::Packet(&request)), 481, "PRACK");
+                    assert!(h.ok().is_empty());
+                }
+                let request = packet("PRACK", 3, "RAck: 1 1 INVITE\r\n", "");
+                reply(&h.send(Input::Packet(&request)), 200, "PRACK");
+                if early_click {
+                    plan(&h.ok());
+                } else {
+                    assert!(h.ok().is_empty());
+                    reply(&h.send(Input::Packet(&request)), 200, "PRACK");
+                    assert!(h.ok().is_empty());
+                    h.answer();
+                }
+                let answer = h.ok();
+                reply(&answer, 200, "INVITE");
+                assert!(
+                    matches!(&answer[0], Output::Packet { text, .. } if text.ends_with("\r\n\r\n"))
+                );
+                plan(&h.ok());
+                plan(&h.ok());
+                assert!(matches!(
+                    h.ok().as_slice(),
+                    [Output::Report(Report::Active)]
+                ));
+            }
+        }
+    }
+}
+
+fn reliable_ims(slot: Slot, header: &str) -> Harness {
+    let owner = common::owner(slot);
+    let cfg = common::config(owner, packet("INVITE", 1, header, SDP), true);
+    let (driver, trying) = Driver::with_placement(
+        owner,
+        DIALOG,
+        0,
+        cfg,
+        a22x_ims_mt_driver::AnswerPlacement::ReliableRinging,
+    )
+    .unwrap();
+    reply(&trying, 100, "INVITE");
+    Harness {
+        owner,
+        now: 0,
+        next: 1,
+        driver,
+    }
+}
+
+#[test]
+fn pending_pickup_is_retired_by_cancel_or_reliable_response_timeout() {
+    for slot in Slot::ALL {
+        for cancel in [false, true] {
+            let mut h = reliable_ims(slot, "Supported: 100rel\r\n");
+            h.ring();
+            assert!(h.control(Voice::Control(Control::Answer)).is_empty());
+            if cancel {
+                let request = packet("CANCEL", 1, "", "");
+                reply(&h.send(Input::Packet(&request)), 200, "CANCEL");
+                reply(&h.ok(), 487, "INVITE");
+            } else {
+                for _ in 0..5 {
+                    h.now = h.driver.deadline_ns().unwrap();
+                    reply(&h.send(Input::Tick), 180, "INVITE");
+                    assert!(h.ok().is_empty());
+                }
+                h.now = h.driver.deadline_ns().unwrap();
+                reply(&h.send(Input::Tick), 480, "INVITE");
+            }
+            let expected = if cancel {
+                End::Remote
+            } else {
+                End::Unavailable
+            };
+            assert!(matches!(h.ok().as_slice(),
+                [Output::Report(Report::Ended(end)), Output::Plan { .. }] if *end == expected));
+            plan(&h.ok());
+            assert!(h.ok().is_empty());
+        }
+    }
+}
+
+#[test]
+fn unsupported_reliable_transport_keeps_sdp_in_the_final_answer() {
+    for slot in Slot::ALL {
+        for header in ["", "Supported: timer, x100rel\r\n", "X-Test: 100rel\r\n"] {
+            let mut h = reliable_ims(slot, header);
+            plan(&h.ok());
+            let p = h.ok();
+            reply(&p, 180, "INVITE");
+            assert!(
+                matches!(&p[0], Output::Packet {text, ..} if text.ends_with("\r\n\r\n")
+                && sip::header(text, "RSeq").is_empty())
+            );
+            plan(&h.ok());
+            assert!(matches!(
+                h.ok().as_slice(),
+                [Output::Report(Report::Incoming(_))]
+            ));
+            h.answer();
+            let final_response = h.ok();
+            reply(&final_response, 200, "INVITE");
+            assert!(
+                matches!(&final_response[0], Output::Packet {text, ..} if text.contains("\r\nm=audio "))
+            );
+        }
+    }
+}
+
+#[test]
+fn refusal_after_the_final_answer_ends_the_dialog_without_ever_publishing_active() {
+    for slot in Slot::ALL {
+        let mut h = Harness::new(slot, false, "");
+        h.ring();
+        h.answer();
+        reply(&h.ok(), 200, "INVITE");
+        plan(&h.ok());
+        assert!(matches!(h.complete(Outcome::Rejected).as_slice(),
+            [Output::Packet {answer:false,text,..}] if text.starts_with("BYE ")));
+        assert!(matches!(
+            h.ok().as_slice(),
+            [
+                Output::Report(Report::Ended(End::MediaUnavailable)),
+                Output::Plan { .. }
+            ]
+        ));
+        plan(&h.ok());
+        assert!(h.ok().is_empty());
+        assert!(h.driver.done());
     }
 }
 
@@ -214,6 +390,50 @@ fn mixed_call(slot: Slot, seq: u32) -> Harness {
     }
 }
 
+#[test]
+fn ready_audio_tcp_invite_udp_prack_requires_local_and_delivery_receipts() {
+    for slot in [Slot::One, Slot::Two] {
+        for outcome in [Outcome::Rejected, Outcome::Unknown, Outcome::Confirmed] {
+            let owner = common::owner(slot);
+            let body = format!("{SDP}a=curr:qos local sendrecv\r\na=curr:qos remote none\r\na=des:qos mandatory local sendrecv\r\na=des:qos mandatory remote sendrecv\r\n");
+            let invite = packet("INVITE", 5, "Supported: 100rel, precondition\r\n", &body)
+                .replace("SIP/2.0/UDP", "SIP/2.0/TCP");
+            let config = common::config(owner, invite, true);
+            let (driver, trying) = Driver::new(owner, DIALOG, 0, config).unwrap();
+            reply(&trying, 100, "INVITE");
+            let mut h = Harness {
+                owner,
+                now: 0,
+                next: 1,
+                driver,
+            };
+            plan(&h.ok());
+            let progress = h.complete(outcome);
+            if outcome != Outcome::Confirmed {
+                assert!(progress.iter().all(|effect| match effect {
+                    Output::Packet { text, .. } => sip::status(text) >= 300,
+                    Output::Report(Report::Incoming(_)) => false,
+                    _ => true,
+                }));
+                continue;
+            }
+            reply(&progress, 183, "INVITE");
+            let prack = packet("PRACK", 6, "RAck: 1 5 INVITE\r\n", "");
+            // Even a PRACK already in the reader may not bypass the 183 receipt.
+            assert!(h.send(Input::Packet(&prack)).is_empty());
+            reply(&h.ok(), 200, "PRACK");
+            reply(&h.ok(), 180, "INVITE");
+            plan(&h.ok());
+            assert!(matches!(
+                h.ok().as_slice(),
+                [Output::Report(Report::Incoming(_))]
+            ));
+            h.answer();
+            reply(&h.ok(), 200, "INVITE");
+        }
+    }
+}
+
 fn reliable_media_flow(slot: Slot, seq: u32) {
     let mut h = mixed_call(slot, seq);
     plan(&h.ok());
@@ -238,19 +458,25 @@ fn reliable_media_flow(slot: Slot, seq: u32) {
     // after the list is committed, without publishing Active twice.
     let ack = mixed_packet("ACK", seq, "", "");
     assert!(h.send(Input::Packet(&ack)).is_empty());
+    plan(&h.ok()); // start before the list, ACK still queued
     plan(&h.ok());
     assert!(matches!(
         h.ok().as_slice(),
         [Output::Report(Report::Active)]
     ));
-    assert_eq!(h.driver.deadline_ns(), None);
+    // Only the RFC 5057 dialog probe remains, from the ACK on.
+    assert_eq!(h.driver.deadline_ns(), Some(PROBE_NS));
     h.now = 32 * SECOND;
-    assert!(h.send(Input::Tick).is_empty());
+    assert!(matches!(h.send(Input::Tick).as_slice(),
+        [Output::Packet { answer: false, text, .. }]
+        if text.starts_with("OPTIONS sip:contact@example.invalid ") && sip::header(text, "CSeq") == "101 OPTIONS"));
+    assert!(h.ok().is_empty());
     let update = mixed_packet("UPDATE", seq + 2, "", &SDP.replace("2304", "2306"));
     reply(&h.send(Input::Packet(&update)), 200, "UPDATE");
     plan(&h.ok());
     assert!(matches!(h.complete(Outcome::Rejected).as_slice(),
-        [Output::Packet { answer: false, text, .. }] if text.starts_with("BYE sip:contact@example.invalid ")));
+        [Output::Packet { answer: false, text, .. }]
+        if text.starts_with("BYE sip:contact@example.invalid ") && sip::header(text, "CSeq") == "102 BYE"));
     assert!(matches!(
         h.ok().as_slice(),
         [
@@ -371,7 +597,7 @@ fn old_dialog_wrong_slot_stale_generation_clock_and_duplicate_receipt_are_inert(
 #[test]
 fn unknown_completion_is_terminal_at_every_serial() {
     for slot in Slot::ALL {
-        for stop_at in 1..=10 {
+        for stop_at in 1..=11 {
             let mut h = Harness::new(slot, false, "");
             while h.next < stop_at {
                 let out = h.ok();
@@ -535,6 +761,7 @@ fn reliable_answer_replays_only_after_confirmed_delivery_and_stops_at_ack() {
     assert_eq!(h.driver.deadline_ns(), None);
     h.now = SECOND;
     assert!(h.send(Input::Tick).is_empty());
+    plan(&h.ok()); // media
     plan(&h.ok());
     assert!(matches!(
         h.ok().as_slice(),
@@ -547,9 +774,11 @@ fn reliable_answer_replays_only_after_confirmed_delivery_and_stops_at_ack() {
         if a < b && first == next));
     assert!(h.send(Input::Packet(&packet("ACK", 1, "", ""))).is_empty());
     assert!(h.ok().is_empty());
-    assert_eq!(h.driver.deadline_ns(), None);
+    assert_eq!(h.driver.deadline_ns(), Some(SECOND + PROBE_NS));
     h.now = 40 * SECOND;
-    assert!(h.send(Input::Tick).is_empty());
+    assert!(matches!(h.send(Input::Tick).as_slice(),
+        [Output::Packet { answer: false, text, .. }] if text.starts_with("OPTIONS ")));
+    assert!(h.ok().is_empty());
     assert!(!h.driver.done());
 }
 
@@ -1074,5 +1303,176 @@ fn zero_sequence_invite_with_ack_during_final_delivery() {
 fn zero_sequence_invite_with_cancel_during_preparation() {
     for slot in Slot::ALL {
         queued_cancellation(slot, 0);
+    }
+}
+
+/// The network's final answer to one of our in-dialog requests.
+fn answer_to(request: &str, code: u16) -> String {
+    let (_, rest) = request.split_once("\r\n").unwrap();
+    format!("SIP/2.0 {code} Reason\r\n{rest}")
+}
+
+fn probe_packet(out: &[Output]) -> String {
+    let [Output::Packet {
+        answer: false,
+        text,
+        ..
+    }] = out
+    else {
+        panic!("missing OPTIONS")
+    };
+    assert!(text.starts_with("OPTIONS "));
+    text.clone()
+}
+
+/// Answered and acknowledged at zero, with a P-CSCF Record-Route.
+fn probed_call(slot: Slot) -> Harness {
+    let mut h = Harness::new(slot, false, "Record-Route: <sip:pcscf.invalid;lr>\r\n");
+    h.talk();
+    assert!(h.send(Input::Packet(&packet("ACK", 1, "", ""))).is_empty());
+    assert_eq!(h.driver.deadline_ns(), Some(PROBE_NS));
+    h
+}
+
+#[test]
+fn dialog_probe_is_sent_like_the_bye_and_the_bye_follows_its_cseq() {
+    for slot in Slot::ALL {
+        let mut h = probed_call(slot);
+        h.now = PROBE_NS;
+        let first = probe_packet(&h.send(Input::Tick));
+        assert!(h.ok().is_empty());
+        assert!(h.send(Input::Packet(&answer_to(&first, 200))).is_empty());
+        h.now = 2 * PROBE_NS;
+        let options = probe_packet(&h.send(Input::Tick));
+        assert!(h.ok().is_empty());
+        h.now += 1;
+        let out = h.control(Voice::Control(Control::Hangup));
+        let [Output::Packet {
+            answer: false,
+            text: bye,
+            ..
+        }] = out.as_slice()
+        else {
+            panic!("missing BYE")
+        };
+        let target = "sip:contact@example.invalid SIP/2.0";
+        assert_eq!(options.lines().next(), Some(&*format!("OPTIONS {target}")));
+        assert_eq!(bye.lines().next(), Some(&*format!("BYE {target}")));
+        for key in [
+            "Max-Forwards",
+            "Route",
+            "From",
+            "To",
+            "Call-ID",
+            "Security-Verify",
+            "Proxy-Require",
+            "Require",
+            "Content-Length",
+        ] {
+            assert_eq!(sip::header(&options, key), sip::header(bye, key), "{key}");
+        }
+        assert_eq!(sip::header(&options, "Route"), "<sip:pcscf.invalid;lr>");
+        assert_eq!(sip::header(&options, "Content-Length"), "0");
+        assert!(options.ends_with("\r\n\r\n") && !options.contains("Session-Expires"));
+        assert!(sip::header(&options, "From").ends_with(";tag=a22x1"));
+        assert_eq!(sip::header(&first, "CSeq"), "101 OPTIONS");
+        assert_eq!(sip::header(&options, "CSeq"), "102 OPTIONS");
+        assert_eq!(sip::header(bye, "CSeq"), "103 BYE");
+        // Every request has its own transaction branch.
+        let branches: Vec<_> = [&first, &options, bye]
+            .iter()
+            .map(|t| sip::header(t, "Via").to_string())
+            .collect();
+        assert!(branches[0] != branches[1] && branches[1] != branches[2]);
+        assert!(branches[2].contains("branch=z9hG4bK1;"));
+    }
+}
+
+#[test]
+fn a_481_to_the_probe_ends_the_call_without_a_bye() {
+    for deferred in [false, true] {
+        let mut h = probed_call(Slot::Two);
+        h.now = PROBE_NS;
+        let options = probe_packet(&h.send(Input::Tick));
+        let gone = answer_to(&options, 481);
+        let ended = if deferred {
+            // The answer overtakes the send receipt and waits for it.
+            assert!(h.send(Input::Packet(&gone)).is_empty());
+            h.ok()
+        } else {
+            assert!(h.ok().is_empty());
+            h.send(Input::Packet(&gone))
+        };
+        assert!(matches!(
+            ended.as_slice(),
+            [
+                Output::Report(Report::Ended(End::Remote)),
+                Output::Plan { .. }
+            ]
+        ));
+        plan(&h.ok());
+        assert!(h.ok().is_empty() && h.driver.done());
+    }
+}
+
+#[test]
+fn a_refused_or_unanswered_probe_keeps_the_call() {
+    let mut h = probed_call(Slot::One);
+    h.now = PROBE_NS;
+    probe_packet(&h.send(Input::Tick));
+    assert!(h.complete(Outcome::Rejected).is_empty());
+    assert!(!h.driver.done());
+    assert_eq!(h.driver.deadline_ns(), Some(2 * PROBE_NS));
+    h.now = 2 * PROBE_NS;
+    let options = probe_packet(&h.send(Input::Tick));
+    assert_eq!(sip::header(&options, "CSeq"), "102 OPTIONS");
+    assert!(h.ok().is_empty());
+    for code in [408, 500] {
+        assert!(h.send(Input::Packet(&answer_to(&options, code))).is_empty());
+    }
+    assert!(!h.driver.done());
+
+    let mut h = Harness::new(Slot::One, false, "");
+    h.driver.probe_interval(0);
+    h.talk();
+    assert!(h.send(Input::Packet(&packet("ACK", 1, "", ""))).is_empty());
+    assert_eq!(h.driver.deadline_ns(), None);
+}
+
+/// The peer's hold inside an answered call: 100, then 200, and neither a CP
+/// plan nor a report. A refused send leaves the conversation alone.
+#[test]
+fn a_peer_hold_is_answered_in_order_and_a_refused_send_keeps_the_call() {
+    for slot in Slot::ALL {
+        for outcome in [Outcome::Confirmed, Outcome::Rejected] {
+            let mut h = Harness::new(slot, false, "");
+            h.talk();
+            assert!(h.send(Input::Packet(&packet("ACK", 1, "", ""))).is_empty());
+            for (seq, ours, theirs) in [
+                (2, "a=sendonly", "a=recvonly"),
+                (3, "a=sendrecv", "a=sendrecv"),
+            ] {
+                let offer = SDP.replace("a=sendrecv", ours);
+                let invite = packet("INVITE", seq, "", &offer)
+                    .replace("invalid>\r\nContact", "invalid>;tag=a22x1\r\nContact")
+                    .replace("SIP/2.0/UDP", "SIP/2.0/TCP");
+                reply(&h.send(Input::Packet(&invite)), 100, "INVITE");
+                let last = h.complete(outcome);
+                reply(&last, 200, "INVITE");
+                assert!(matches!(&last[0], Output::Packet { text, .. }
+                    if text.contains(theirs) && text.contains("Via: SIP/2.0/TCP ")));
+                assert!(h.complete(outcome).is_empty());
+                assert!(h
+                    .send(Input::Packet(&packet("ACK", seq, "", "")))
+                    .is_empty());
+            }
+            assert!(!h.driver.done());
+            assert_eq!(h.driver.deadline_ns(), Some(PROBE_NS));
+            reply(
+                &h.send(Input::Packet(&packet("BYE", 4, "", ""))),
+                200,
+                "BYE",
+            );
+        }
     }
 }

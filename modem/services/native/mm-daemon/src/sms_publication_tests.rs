@@ -327,6 +327,26 @@ fn sent_requires_the_same_live_published_object_for_direct_and_wrapped_replies()
                 reference.into(),
             );
             check(&published, &b, &queue, Some(id));
+            // A matched status report announces DeliveryState once and
+            // never touches State or MessageReference.
+            assert!(published
+                .status(b.object(id).unwrap(), SmsState::Sent)
+                .is_none());
+            for status in [0x20u8, 0] {
+                b.set_sms_delivery(owner, id, status).unwrap();
+                let message = published
+                    .status(b.object(id).unwrap(), SmsState::Sent)
+                    .unwrap();
+                let fields = properties(&message, &path(id), SMS);
+                assert_eq!(fields.len(), 1);
+                assert_eq!(fields["DeliveryState"].0.as_u64(), Some(status.into()));
+                assert!(published
+                    .status(b.object(id).unwrap(), SmsState::Sent)
+                    .is_none());
+                let (_, view) = mm_child(b.object(id).unwrap());
+                assert_eq!(view["DeliveryState"].0.as_u64(), Some(status.into()));
+                assert_eq!(view["State"].0.as_u64(), Some(5));
+            }
             b.update_line(Line {
                 owner,
                 state: LineState::Roaming,
@@ -412,6 +432,10 @@ fn recycled_zero_reference_is_scoped_to_the_original_sent_path() {
                 text: None,
                 sms_options: Default::default(),
                 sms_reference: Some(19),
+                delivery_status: None,
+                sms_class: None,
+                sms_replace: None,
+                sms_report: false,
                 state: State::Sms(SmsState::Sent),
             };
             assert!(published.status(&late, SmsState::Sent).is_none());

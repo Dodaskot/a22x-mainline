@@ -2,7 +2,10 @@
 //! channel, no bus and no wall clock. All numbers and observations are synthetic.
 mod support;
 
-use a22x_telephony::backend::{Action, Change, Direction, Start, MAX_OBJECTS};
+use a22x_telephony::{
+    backend::{Action, Change, Direction, Start, MAX_OBJECTS},
+    subscription::Selection,
+};
 use support::*;
 
 const RING: &[u8] = &[2, 2, 3];
@@ -167,6 +170,8 @@ fn stale_wrong_line_and_unconfirmed_indications_cannot_retire_a_draft() {
     }
     let mut r = Rig::new(ONE, false);
     let first = r.draft();
+    // Unclaimed, it would yield to the other line, see draft_yields.rs.
+    let _ = r.b.begin(first, Action::Start, r.now).unwrap();
     r.owner = TWO;
     assert!(r.frame(1, RING).unwrap().intent.is_none());
     assert_eq!(r.s.current_call(&r.b, ONE), Ok(Some(first)));
@@ -232,12 +237,20 @@ fn a_claimed_draft_and_an_ims_dialog_never_turn_into_a_second_cs_call() {
 #[test]
 fn exhausted_object_table_preserves_the_unclaimed_draft() {
     let mut r = Rig::new(TWO, false);
-    let id = r.draft();
-    for _ in 1..MAX_OBJECTS {
-        let _ =
-            r.b.draft_sms(ONE, "0002".into(), "x".into(), Default::default())
-                .unwrap();
+    // Messages can not fill it. Ended calls that nobody deleted still can.
+    while r
+        .b
+        .draft_sms(ONE, "0002".into(), "x".into(), Default::default())
+        .is_ok()
+    {}
+    r.b.drain().for_each(drop);
+    while r.b.objects().count() < MAX_OBJECTS - 1 {
+        let choice = Selection::Explicit(ONE.slot);
+        let other = r.b.create_call(choice, "0003".into()).unwrap();
+        r.b.refuse_draft(ONE, other).unwrap();
+        r.b.drain().for_each(drop);
     }
+    let id = r.draft();
     r.b.drain().for_each(drop);
     assert_eq!(r.frame(1, RING).err(), Some(Error::TooMany));
     assert_eq!(r.state(id), Phase::Draft);

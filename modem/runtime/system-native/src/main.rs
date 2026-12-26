@@ -11,11 +11,14 @@ mod firewall;
 mod hooks;
 mod jobs;
 mod ofono;
+mod powerd;
+mod proximity;
 mod registers;
 mod session;
 mod shared;
 mod sleep;
 mod usb;
+mod wowlan;
 
 use files::Files;
 use std::path::Path;
@@ -31,7 +34,9 @@ const USAGE: &str = "usage: a22x-system device-check
        a22x-system firewall
        a22x-system ofono-keep
        a22x-system usb-network
-       a22x-system shared-state prepare|save";
+       a22x-system shared-state prepare|save
+       a22x-system powerd-conf
+       a22x-system power-key";
 
 fn run(name: &str, args: &[&str]) -> Result<()> {
     let files = Files::system();
@@ -53,6 +58,12 @@ fn run(name: &str, args: &[&str]) -> Result<()> {
         (_, ["firewall"]) => firewall::run(),
         (_, ["ofono-keep"]) => ofono::keep(&files),
         (_, ["usb-network"]) => usb::serve(),
+        (_, ["powerd-conf"]) => powerd::conf(&files),
+        // One unit of BOOT runs this early in every start.
+        (_, ["power-key"]) => {
+            let level = proximity::level(&files);
+            powerd::power_key(&files).and(level)
+        }
         (_, ["shared-state", "prepare"]) => shared::prepare(&files, shared::bind).map_err(|e| format!("shared modem state: {e}")),
         (_, ["shared-state", "save"]) => shared::save(&files).map_err(|e| format!("shared modem state: {e}")),
         _ => Err(USAGE.into()),

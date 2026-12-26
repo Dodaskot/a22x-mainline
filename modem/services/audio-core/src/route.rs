@@ -1,11 +1,13 @@
-use super::{Error, Id};
+use super::{Address, Error, Id};
 use core::fmt;
 
 /// Bluetooth Hands-Free role advertised by the remote device.
 pub const HFP_HF: &str = "0000111e-0000-1000-8000-00805f9b34fb";
 pub const HFP_PROBE_MS: u32 = 1_000;
 pub const HFP_RESCAN_NS: u64 = 3_000_000_000;
-const BT_TIMEOUT_NS: u64 = 11_000_000_000;
+/// Longer than the helper needs for the whole way: 12.5 s until the headset has
+/// left its music, 4.5 s until its link carries sound, and the handover.
+const BT_TIMEOUT_NS: u64 = 20_000_000_000;
 
 pub fn hands_free(connected: bool, uuids: &[&str]) -> bool {
     connected && uuids.iter().any(|u| u.eq_ignore_ascii_case(HFP_HF))
@@ -34,6 +36,8 @@ pub struct Control {
     pub mute: bool,
     pub bt: Option<u64>,
     pub bt_release: Option<u64>,
+    /// Only with bt: the headset the person chose among several.
+    pub headset: Option<Address>,
 }
 
 impl fmt::Display for Control {
@@ -47,6 +51,9 @@ impl fmt::Display for Control {
         writeln!(out, "mute={}", self.mute as u8)?;
         if let Some(token) = self.bt {
             writeln!(out, "bt={token}")?;
+            if let Some(address) = self.headset {
+                writeln!(out, "headset={address}")?;
+            }
         } else if let Some(token) = self.bt_release {
             writeln!(out, "bt_release={token}")?;
         }
@@ -69,7 +76,9 @@ pub(crate) enum Bluetooth {
         since: u64,
         confirming: bool,
     },
-    Blocked,
+    /// Nobody has said that the voice is at the phone again. The helper which
+    /// had it goes, and the next one cleans up and says so for this token.
+    Blocked { token: u64 },
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -94,11 +103,14 @@ impl Mixer {
             mute: self.mute,
             bluetooth_requested: matches!(self.bt, Requested { .. }),
             bluetooth_active: matches!(self.bt, Requested { active: true, .. }),
-            bluetooth_blocked: self.bt == Blocked,
+            bluetooth_blocked: matches!(self.bt, Blocked { .. }),
         }
     }
 
-    pub fn control(self) -> Option<Control> {
+    /// A peer that holds the call silences the microphone in the file only.
+    /// The user's own choice stays in the properties and returns with it.
+    pub fn control(self, peer_hold: bool) -> Option<Control> {
+        let mute = self.mute || peer_hold;
         use Bluetooth::*;
         let (bt, bt_release) = match self.bt {
             Requested { token, .. } => (Some(token), None),
@@ -113,16 +125,17 @@ impl Mixer {
             Route::Speaker
         } else if bt.is_some() {
             Route::Bluetooth
-        } else if self.mute || bt_release.is_some() {
+        } else if mute || bt_release.is_some() {
             Route::Earpiece
         } else {
             return None;
         };
         Some(Control {
             route,
-            mute: self.mute,
+            mute,
             bt,
             bt_release,
+            headset: None,
         })
     }
 
@@ -147,7 +160,7 @@ impl Mixer {
             | Releasing { since, .. } => since,
             _ => return None,
         };
-        // Python uses elapsed > 11, not >= 11.
+        // Elapsed must be greater than the limit, not equal.
         since.checked_add(BT_TIMEOUT_NS + 1)
     }
 
@@ -155,7 +168,8 @@ impl Mixer {
         use Bluetooth::*;
         let (token, since) = match self.bt {
             Requested { token, since, .. } | Releasing { token, since, .. } => (token, since),
-            Local | Blocked => return Poll::None,
+            Blocked { token } => (token, now),
+            Local => return Poll::None,
         };
         let value = status.and_then(|s| ack(token, s).ok());
         let expired = now.saturating_sub(since) > BT_TIMEOUT_NS;
@@ -163,9 +177,12 @@ impl Mixer {
             self.bt = Local;
             return Poll::Clear;
         }
+        if matches!(self.bt, Blocked { .. }) {
+            return Poll::None;
+        }
         // A dead owner cannot confirm local routing by its exit alone.
         if exited || value == Some("blocked") || (matches!(self.bt, Releasing { .. }) && expired) {
-            self.bt = Blocked;
+            self.bt = Blocked { token };
             return Poll::Clear;
         }
         if let Requested { active, .. } = &mut self.bt {

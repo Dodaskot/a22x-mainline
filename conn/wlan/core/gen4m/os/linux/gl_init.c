@@ -6809,6 +6809,7 @@ static int initWlan(void)
 	if (gprWdev[0])
 		glP2pCreateWirelessDevice(prGlueInfo);
 
+	kalWowRxWakeupInit();
 	gPrDev = NULL;
 
 #if CFG_MTK_ANDROID_WMT && (CFG_SUPPORT_CONNINFRA == 0)
@@ -6825,6 +6826,7 @@ static int initWlan(void)
 #endif
 
 	if (ret == -EIO) {
+		kalWowRxWakeupUninit();
 		kalUninitIOBuffer();
 		return ret;
 	}
@@ -6925,6 +6927,7 @@ static void exitWlan(void)
 #endif
 
 	glUnregisterBus(wlanRemove);
+	kalWowRxWakeupUninit();
 
 	/* free pre-allocated memory */
 	kalUninitIOBuffer();

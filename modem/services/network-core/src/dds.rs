@@ -2,6 +2,7 @@
 //! session is confirmed down. No lane selection or radio commands here.
 //! An allowed NR mode is not evidence of registration or active NSA.
 use crate::{Binding, Outcome, Slot};
+pub mod evidence;
 pub mod executor;
 pub mod reconnect;
 
@@ -40,6 +41,10 @@ pub struct Cut {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     LowerPrevious,
+    /// DDS moved to a line capped at LTE. No subsequent raise is allowed.
+    ReleasePrevious,
+    /// An explicit request to cap the current data line at LTE.
+    LimitSelected,
     RaiseTarget,
     RestorePrevious,
 }
@@ -97,12 +102,15 @@ impl Request {
     }
 
     fn change(self, step: Step) -> Change {
-        let i = if step == Step::RaiseTarget {
+        let i = if matches!(step, Step::RaiseTarget | Step::LimitSelected) {
             self.target as usize
         } else {
             self.old()
         };
-        let (from, to) = if step == Step::LowerPrevious {
+        let (from, to) = if matches!(
+            step,
+            Step::LowerPrevious | Step::ReleasePrevious | Step::LimitSelected
+        ) {
             (NR, LTE)
         } else {
             (LTE, NR)
@@ -143,6 +151,52 @@ pub struct Transfer {
 }
 
 impl Transfer {
+    /// A manual LTE selection can lower only the selected SIM. Returning
+    /// data to a saved LTE line can lower only the former data SIM.
+    fn begin_limit(cut: Cut, original: Pair, lower: Step) -> (Self, Decision) {
+        let r = cut.request;
+        let target = r.target as usize;
+        let phase = if !cut.valid() {
+            Decision::Stop(Stop::Conflict)
+        } else if r.preference[target] != Some(LTE)
+            || !matches!(r.preference[r.old()], Some(LTE | NR))
+            || r.allow_nr != [false; 2]
+        {
+            Decision::Stop(Stop::Policy)
+        } else {
+            match (original[r.old()], original[target], lower) {
+                (Some(LTE), Some(NR), Step::LimitSelected)
+                | (Some(NR), Some(LTE), Step::ReleasePrevious) => Decision::Change(r.change(lower)),
+                (Some(LTE), Some(LTE), _) => Decision::Stop(Stop::BothLte),
+                (None, _, _) | (_, None, _) => Decision::Stop(Stop::Unconfirmed),
+                _ => Decision::Stop(Stop::OtherModes),
+            }
+        };
+        (
+            Self {
+                cut,
+                original,
+                phase,
+            },
+            phase,
+        )
+    }
+
+    /// Only the live data owner can request activation on an initial
+    /// pair of LTE modes. A transfer or inspection alone is insufficient.
+    fn begin_selected(cut: Cut, original: Pair) -> (Self, Decision) {
+        let (mut transfer, first) = Self::begin(cut, original);
+        let request = cut.request;
+        if first == Decision::Stop(Stop::BothLte)
+            && !request.allow_nr[request.old()]
+            && request.permits(request.target as usize)
+        {
+            transfer.phase = Decision::Change(request.change(Step::RaiseTarget));
+        }
+        let decision = transfer.phase;
+        (transfer, decision)
+    }
+
     pub fn begin(cut: Cut, original: Pair) -> (Self, Decision) {
         let r = cut.request;
         let target = r.target as usize;
@@ -213,7 +267,9 @@ impl Transfer {
                 }
                 match c.step {
                     Step::LowerPrevious => Decision::Change(r.change(Step::RaiseTarget)),
-                    Step::RaiseTarget => Decision::Stop(Stop::Complete),
+                    Step::RaiseTarget | Step::LimitSelected | Step::ReleasePrevious => {
+                        Decision::Stop(Stop::Complete)
+                    }
                     Step::RestorePrevious => Decision::Stop(Stop::Restored),
                 }
             }

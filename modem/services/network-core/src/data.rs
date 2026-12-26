@@ -29,6 +29,14 @@ pub fn data_choice(setting: Setting<'_>) -> Option<Slot> {
     }
 }
 
+/// The SIM for mobile data when `only` is the one card in the phone. The
+/// stored choice of the user stays as it is and counts again as soon as its
+/// card is back. A malformed choice is not replaced by a guess.
+pub fn stand_in(setting: Setting<'_>, only: Option<Slot>) -> Option<Slot> {
+    let chosen = data_choice(setting)?;
+    only.filter(|slot| *slot != chosen)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Lane {
     pub slot: Slot,
@@ -138,21 +146,33 @@ pub enum ProfileWork {
     Submitted(Binding),
 }
 
+/// Only the packet domain chooses the dwell. LTE with a secondary NR
+/// cell still has ACT 33. A change to ACT 36 starts a separate interval.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PacketRat {
+    Unconfirmed,
+    Other(u8),
+    Lte,
+    Standalone,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Secondary {
     pub card: Binding,
     pub ready: bool,
     pub packet_state: u32,
-    /// Registered over LTE, so its own profile has already worked.
-    pub lte: bool,
+    pub rat: PacketRat,
     pub profile: ProfileWork,
 }
 
 impl Secondary {
-    /// D18 waited 10 s for every registration. One over 2G is usually only a
-    /// step on the way to LTE. After that step nothing else is expected.
+    pub fn packet(self) -> (PacketRat, u32) {
+        (self.rat, self.packet_state)
+    }
+
+    /// Keep the longer wait for intermediate low-speed registrations.
     pub fn dwell_ms(self) -> u64 {
-        if self.lte {
+        if matches!(self.rat, PacketRat::Lte | PacketRat::Standalone) {
             500
         } else {
             10_000
@@ -164,8 +184,9 @@ impl Secondary {
             && self.card.generation != 0
             && self.ready
             && matches!(self.packet_state, 2 | 6)
+            && self.rat != PacketRat::Unconfirmed
             && match self.profile {
-                ProfileWork::Disabled => true,
+                ProfileWork::Disabled => self.rat != PacketRat::Standalone,
                 ProfileWork::Pending => false,
                 ProfileWork::Resolved(card) | ProfileWork::Submitted(card) => card == self.card,
             }
@@ -257,6 +278,7 @@ struct Reconnect {
     binding: Binding,
     at: u64,
     remaining: u8,
+    inspected: bool,
 }
 
 struct Pending {
@@ -264,7 +286,9 @@ struct Pending {
     started: u64,
     /// The last switch before this one.
     previous: Option<u64>,
-    switch: Option<(Slot, bool)>,
+    switch: Option<(Lane, bool)>,
+    /// Original deadline of a read brought forward for a confirmed user move.
+    inspection: Option<u64>,
 }
 
 /// One physical data lane shared between two independent card generations.
@@ -272,9 +296,15 @@ struct Pending {
 /// lane barrier until the owner reconciles the original operation.
 #[derive(Default)]
 pub struct State {
-    /// The card, whether it is on LTE, and the end of its dwell.
-    dwell: Option<(Binding, bool, u64)>,
+    /// Card, packet RAT and registration, and the BOOTTIME deadline.
+    dwell: Option<(Binding, (PacketRat, u32), u64)>,
     last_switch: Option<u64>,
+    /// Accepted write and count before it. Completion still requires a
+    /// matching increment and a settled current lane from the module.
+    accepted: Option<(Operation, u64)>,
+    /// Only the first reconnect following an accepted switch can complete
+    /// a watched choice. Ordinary recovery never inherits that request.
+    first_reconnect: bool,
     /// After a switch that was never sent: the switch before it, and the
     /// moment from which the next one may be tried.
     refused: Option<(Option<u64>, u64)>,
@@ -303,11 +333,65 @@ impl State {
             binding,
             at,
             remaining: 3,
+            inspected: false,
         });
         Ok(())
     }
 
+    /// A profile notification during a slow move invalidates the target.
+    /// Only a still-unused, confirmed switch can await a fresh full walk.
+    pub fn settings_changed(&self, settings: &mut Settings, now_ns: u64) {
+        self.settings_updated(settings, now_ns, None);
+    }
+
+    pub fn settings_updated(&self, settings: &mut Settings, now_ns: u64, path: Option<&str>) {
+        if let Some((moved, _)) = self.accepted.filter(|(moved, _)| {
+            self.first_reconnect
+                && self.pending.is_none()
+                && self.uncertain.is_none()
+                && self
+                    .reconnect
+                    .as_ref()
+                    .is_some_and(|r| r.binding == moved.binding)
+        }) {
+            settings.review_move(moved, now_ns);
+        } else {
+            if self.pending.is_some() || self.uncertain.is_some() || self.first_reconnect {
+                settings.changed(now_ns);
+            } else {
+                settings.changed_profile(now_ns, path);
+            }
+        }
+    }
+
+    /// Consume the first attempt even if its directed NM checks later fail.
+    /// The caller still verifies the local file, radio and bearer before both
+    /// offering and sending the activation.
+    pub fn take_selection<'a>(
+        &mut self,
+        settings: &'a mut Settings,
+        from: Binding,
+        op: Operation,
+        lane: Lane,
+        now_ns: u64,
+    ) -> Option<crate::SelectedProfile<'a>> {
+        let p = self.pending.as_ref()?;
+        if p.op != op || p.switch.is_some() || !std::mem::take(&mut self.first_reconnect) {
+            return None;
+        }
+        let (moved, count) = self.accepted?;
+        if lane.fail != 0
+            || data_owner(Some(lane), Some(op.binding.slot)).is_none()
+            || count.checked_add(1) != Some(lane.switches)
+            || crate::within(p.started, now_ns, crate::READ_BUDGET_NS).is_err()
+        {
+            return None;
+        }
+        settings.selected_profile(from, moved, op, now_ns)
+    }
+
     pub fn cancel_reconnect(&mut self) {
+        self.first_reconnect = false;
         if let Some(r) = self.reconnect.take() {
             if self.wake == Some((r.binding, r.at)) {
                 self.wake = None;
@@ -332,6 +416,20 @@ impl State {
         now_ns: u64,
         request: Request<'a>,
     ) -> Result<Intent<'a>, Error> {
+        self.prepare_with_inspection(binding, serial, now_ns, request, None)
+    }
+
+    /// The caller can bring forward one *read* for a verified change. An
+    /// inspection cannot issue an action without the full selected-profile
+    /// grant and two fresh neutral observations with device auto off.
+    pub fn prepare_with_inspection<'a>(
+        &mut self,
+        binding: Binding,
+        serial: u64,
+        now_ns: u64,
+        mut request: Request<'a>,
+        previous: Option<Binding>,
+    ) -> Result<Intent<'a>, Error> {
         self.check(binding)?;
         if self.pending.is_some() || self.uncertain.is_some() {
             return Err(Error::InProgress);
@@ -343,7 +441,7 @@ impl State {
         self.retired[binding.slot as usize] = binding.generation - 1;
         self.wake = None;
         let op = Operation { binding, serial };
-        let current = request.current;
+        let mut current = request.current;
         if !current.valid(binding) {
             self.dwell = None;
             return Ok(Intent::Idle);
@@ -358,13 +456,28 @@ impl State {
             self.cancel_reconnect();
         }
         if slot == Slot::Two && current.eligible(binding) {
+            // A conflicting second cut breaks the interval even if the
+            // original RAT reappears before the old timer expires.
+            if let Some(next) = request.confirmed.filter(|_| lane.slot != slot) {
+                if !next.valid(binding) || !next.eligible(binding) || next.lane != Some(lane) {
+                    self.dwell = None;
+                    return Ok(Intent::Idle);
+                }
+                if next.secondary.map(Secondary::packet) != current.secondary.map(Secondary::packet)
+                {
+                    self.dwell = None;
+                    current = next;
+                    request.confirmed = None;
+                    request.apn = None;
+                }
+            }
             if let Some(card) = current.secondary.filter(|card| {
                 !self
                     .dwell
-                    .is_some_and(|(b, lte, _)| b == binding && lte == card.lte)
+                    .is_some_and(|(b, packet, _)| b == binding && packet == card.packet())
             }) {
                 let end = now_ns.saturating_add(card.dwell_ms() * 1_000_000);
-                self.dwell = Some((binding, card.lte, end));
+                self.dwell = Some((binding, card.packet(), end));
             }
         } else {
             self.dwell = None;
@@ -376,9 +489,23 @@ impl State {
                 .refused
                 .filter(|_| lane.fail == 0)
                 .unwrap_or((self.last_switch, 0));
-            let mut due = last.map_or(0, |t| {
-                t.saturating_add(if lane.fail > 1 { 120 * SEC } else { 30 * SEC })
-            });
+            // The old interval also blocked an explicit return chosen in
+            // Settings after a successful switch. Keep it for autonomous
+            // retries, any failure and any ambiguity about the last write.
+            let returning = lane.fail == 0
+                && self.accepted.is_some_and(|(moved, count)| {
+                    data_owner(Some(lane), Some(moved.binding.slot)).is_some()
+                        && count.checked_add(1) == Some(lane.switches)
+                        && request.settings.is_some_and(|s| s.chose_after(moved, slot))
+                });
+            let pause = if lane.fail > 1 {
+                120 * SEC
+            } else if returning {
+                3 * SEC
+            } else {
+                30 * SEC
+            };
+            let mut due = last.map_or(0, |t| t.saturating_add(pause));
             due = due.max(again);
             if slot == Slot::Two {
                 let Some((_, _, dwell)) = self.dwell else {
@@ -391,6 +518,26 @@ impl State {
                 return Ok(Intent::Idle);
             }
             let Some(confirm) = request.confirmed else {
+                // A busy profile turn can withhold the second sample. The
+                // idle owner otherwise waits ten seconds for a full turn.
+                // A same-turn confirm clears this wake on entry to prepare.
+                if self.refused.is_none()
+                    && lane.fail == 0
+                    && data_owner(Some(lane), Some(lane.slot)).is_some()
+                    && !request.nm_busy
+                    && matches!(request.preparing, Preparing::No)
+                    && (slot != Slot::Two
+                        || current
+                            .secondary
+                            .is_some_and(|s| s.profile != ProfileWork::Disabled))
+                {
+                    if let Some(at) = request
+                        .settings
+                        .and_then(|s| s.lane_sample(lane.slot, slot, now_ns))
+                    {
+                        self.wake = Some((binding, at));
+                    }
+                }
                 return Ok(Intent::Idle);
             };
             if !confirm.valid(binding) || confirm.lane != Some(lane) || !confirm.eligible(binding) {
@@ -410,8 +557,9 @@ impl State {
                 op,
                 started: now_ns,
                 previous,
+                inspection: None,
                 switch: Some((
-                    lane.slot,
+                    lane,
                     slot == Slot::Two && matches!(request.preparing, Preparing::Validated),
                 )),
             });
@@ -433,12 +581,32 @@ impl State {
             slot as usize
         }];
         if connected {
+            self.first_reconnect = false;
             self.reconnect = None;
             return Ok(Intent::Idle);
         }
-        if now_ns < reconnect.at {
+        let inspection = (now_ns < reconnect.at).then_some(reconnect.at);
+        if inspection.is_some() {
             self.wake = Some((binding, reconnect.at));
-            return Ok(Intent::Idle);
+            if !self.first_reconnect
+                || reconnect.inspected
+                || reconnect.remaining != 3
+                || self.last_switch.and_then(|t| t.checked_add(3 * SEC)) != inspection
+                || lane.fail != 0
+                || request.connected != [false; 2]
+                || !matches!(request.preparing, Preparing::No)
+                || !current.eligible(binding)
+                || !self.accepted.is_some_and(|(moved, count)| {
+                    count.checked_add(1) == Some(lane.switches)
+                        && previous
+                            .zip(request.settings)
+                            .is_some_and(|(from, settings)| {
+                                settings.selected_version(from, moved, op, now_ns).is_some()
+                            })
+                })
+            {
+                return Ok(Intent::Idle);
+            }
         }
         if !request.session || data_owner(Some(lane), current.selected) != Some(slot) {
             return Ok(Intent::Idle);
@@ -456,9 +624,14 @@ impl State {
                 }
             },
         };
-        if request.nm_busy {
+        // The quiet window may overlap the first usable session. Wait
+        // for its full read instead of spending the sole directed attempt.
+        if request.nm_busy
+            || self.first_reconnect && request.settings.is_some_and(|s| s.reviewing_move(now_ns))
+        {
             return Ok(Intent::Idle);
         }
+        reconnect.inspected |= inspection.is_some();
         reconnect.remaining -= 1;
         if reconnect.remaining == 0 {
             self.reconnect = None;
@@ -471,8 +644,41 @@ impl State {
             started: now_ns,
             previous: self.last_switch,
             switch: None,
+            inspection,
         });
         Ok(Intent::Connect { op, target })
+    }
+
+    pub fn inspecting(&self, op: Operation) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.op == op && p.inspection.is_some())
+    }
+
+    /// An unanswered or unsuitable *read* leaves the regular auto window.
+    /// Once the first grant has been taken, even a refusal or a lost reply
+    /// must go through observe and can never restore that grant.
+    pub fn defer_inspection(&mut self, op: Operation) -> bool {
+        let Some(at) = self
+            .pending
+            .as_ref()
+            .filter(|p| p.op == op && p.switch.is_none() && self.first_reconnect)
+            .and_then(|p| p.inspection)
+        else {
+            return false;
+        };
+        let Some(r) = self
+            .reconnect
+            .as_mut()
+            .filter(|r| r.binding == op.binding && r.inspected && r.remaining == 2)
+        else {
+            return false;
+        };
+        r.remaining += 1;
+        r.at = at;
+        self.wake = Some((op.binding, at));
+        self.pending = None;
+        true
     }
 
     pub fn observe(
@@ -496,16 +702,22 @@ impl State {
             started,
             previous,
             switch,
+            ..
         } = self.pending.take().ok_or(Error::Stale)?;
         let mut switched_from = None;
+        self.first_reconnect = false;
         if event.outcome == Outcome::Unknown {
+            self.accepted = None;
             self.reconnect = None;
             self.uncertain = Some(op);
             self.wake = None;
         } else if let (Outcome::Confirmed, Some((from, skip))) = (event.outcome, switch) {
-            switched_from = Some(from);
+            self.accepted = Some((op, from.switches));
+            switched_from = Some(from.slot);
             if !skip {
                 self.schedule_reconnect(binding, started, 3 * SEC)?;
+                self.first_reconnect =
+                    from.fail == 0 && data_owner(Some(from), Some(from.slot)).is_some();
             }
         } else if event.outcome == Outcome::Rejected && switch.is_some() {
             self.refused = Some((previous, now_ns.saturating_add(SEC)));
@@ -518,6 +730,8 @@ impl State {
     }
 
     pub fn interrupt(&mut self, binding: Binding) {
+        self.first_reconnect = false;
+        self.accepted = None;
         let retired = &mut self.retired[binding.slot as usize];
         *retired = (*retired).max(binding.generation);
         let invalidated = |b: Binding| b.slot == binding.slot && b.generation <= *retired;

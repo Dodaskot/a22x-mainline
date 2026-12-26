@@ -154,6 +154,16 @@ impl Snapshot {
         matched.next().is_none().then_some(mode)
     }
 
+    pub fn group_path(&self) -> multi::Config {
+        multi::Config {
+            me: self.path.local(),
+            pc: self.port,
+            contact: self.contact.as_ref().into(),
+            server: self.server.as_ref().into(),
+            ringing_ns: u64::from(self.policy.ringing) * SECOND,
+        }
+    }
+
     pub fn group_matches(&self, path: &multi::Config) -> bool {
         path.me == self.path.local()
             && path.pc == self.port
@@ -212,6 +222,21 @@ impl Active {
 
     pub fn usable(&self, now: u64) -> bool {
         self.availability.registered && self.reachable(now)
+    }
+
+    /// A builder may only use this registration, its profile and its path.
+    pub fn outgoing_matches(&self, ctx: &Context<'_>, built: &dispatch::mo::Config) -> bool {
+        Arc::ptr_eq(ctx.profile, &built.profile)
+            && built.session.sdp_id == ctx.sdp_id
+            && built.session.me == self.snapshot.path.local()
+            && built.session.pcscf == self.snapshot.peer()
+            && built.session.port == ctx.ps
+            && built.session.proxy_port == ctx.registration.proxy_port
+            && built.session.server == ctx.registration.server
+            && built.session.identity == ctx.registration.identity
+            && built.session.contact == ctx.registration.contact
+            && built.session.routes == ctx.registration.routes
+            && built.policy == ctx.policy
     }
 
     pub fn context(&self, dialog: u64, now_ns: u64) -> Result<Context<'_>, Error> {

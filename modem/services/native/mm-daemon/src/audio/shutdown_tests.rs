@@ -211,3 +211,104 @@ fn retire_held_roster_before_consuming_the_voice_stop_receipt() {
         assert!(state.released());
     }
 }
+
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[test]
+fn fatal_stop_accepts_only_the_committed_local_ringing_out_voice() {
+    for (owner, other) in [(ONE, TWO), (TWO, ONE)] {
+        let call = Call {
+            id: Rig::new(owner, false).draft(),
+            phase: Phase::RingingOut,
+            bearer: Bearer::Ims,
+            closing: false,
+        };
+        let calls = Calls {
+            list: &[call],
+            volte_path: Some(call.id),
+            ..Default::default()
+        };
+        let mut state = State::new(owner);
+        let mut update = state.observe(owner, 100, Event::Calls(calls)).unwrap();
+        while let Some(effect) = update.effect {
+            assert!(super::local_ringback(&state, owner, calls).is_none());
+            update = completed(&mut state, owner, effect.ticket, Outcome::Confirmed);
+        }
+        let voice = state.session(Helper::Voice).unwrap();
+        assert_eq!(super::local_ringback(&state, owner, calls), Some(voice));
+        for wrong in [
+            other,
+            Binding {
+                generation: owner.generation + 1,
+                ..owner
+            },
+        ] {
+            assert!(super::local_ringback(&state, wrong, calls).is_none());
+        }
+        for invalid in [
+            Calls { list: &[], ..calls },
+            Calls {
+                list: &[call, call],
+                ..calls
+            },
+            Calls {
+                volte_path: None,
+                ..calls
+            },
+            Calls {
+                cs_action: true,
+                ..calls
+            },
+            Calls {
+                multi_draining: true,
+                ..calls
+            },
+        ] {
+            assert!(super::local_ringback(&state, owner, invalid).is_none());
+        }
+        for invalid in [
+            Call {
+                phase: Phase::Active,
+                ..call
+            },
+            Call {
+                phase: Phase::RingingIn,
+                ..call
+            },
+            Call {
+                phase: Phase::Dialing,
+                ..call
+            },
+            Call {
+                bearer: Bearer::Cs,
+                ..call
+            },
+            Call {
+                bearer: Bearer::MultiIms,
+                ..call
+            },
+            Call {
+                closing: true,
+                ..call
+            },
+        ] {
+            assert!(super::local_ringback(
+                &state,
+                owner,
+                Calls {
+                    list: &[invalid],
+                    ..calls
+                }
+            )
+            .is_none());
+        }
+        let effect = state
+            .prepare(owner, 1, 100, Request::SetMute(true))
+            .unwrap()
+            .effect
+            .unwrap();
+        assert!(super::local_ringback(&state, owner, calls).is_none());
+        let _ = completed(&mut state, owner, effect.ticket, Outcome::Unknown);
+        assert!(state.uncertain());
+        assert!(super::local_ringback(&state, owner, calls).is_none());
+    }
+}

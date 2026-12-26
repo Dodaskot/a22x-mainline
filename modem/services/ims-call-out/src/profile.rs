@@ -1,5 +1,9 @@
-use crate::{audio_codec, Binding, Error, Slot, RTP};
+use crate::{address, audio_codec, Binding, Error, Slot, RTP};
 use std::net::Ipv6Addr;
+
+/// The IP versions of the modem commands.
+const V4: u8 = 1;
+const V6: u8 = 2;
 
 /// Strings supplied by the owner's already selected, verified profile.
 /// No profile files or carrier table are built into this crate.
@@ -145,7 +149,18 @@ impl Profile {
 
     pub(crate) fn call_info(&self, local: Ipv6Addr) -> Vec<u8> {
         let mut info = self.info.clone();
-        info[self.local_at..self.local_at + 16].copy_from_slice(&local.octets());
+        // Stock (OemIPCHandler::ImsSetPdnIp) has the version in front, 1 or
+        // 2, and leaves the rest of the field zero behind an IPv4 address.
+        let field = &mut info[self.local_at..self.local_at + 16];
+        match address::ipv4(local) {
+            Some(v4) => {
+                field[..4].copy_from_slice(&v4.octets());
+                if let Some(version) = self.local_at.checked_sub(1) {
+                    info[version] = V4;
+                }
+            }
+            None => field.copy_from_slice(&local.octets()),
+        }
         info
     }
 
@@ -158,14 +173,33 @@ impl Profile {
         if !(1..=65534).contains(&port) {
             return Err(Error::InvalidPort);
         }
+        // The channel takes one version for both ends.
+        if !address::same_version(local, peer) {
+            return Err(Error::InvalidAddress);
+        }
+        // Without the version of the template there is no way to change it.
+        let version = self.info[..self.local_at].last();
+        if address::ipv4(local).is_some() && version != Some(&V6) {
+            return Err(Error::InvalidProfile);
+        }
         let mut data = Vec::with_capacity(47);
         data.extend_from_slice(&[session(self.binding.slot), 3]);
         for p in [RTP + 1, port + 1, RTP, port] {
             data.extend_from_slice(&p.to_le_bytes());
         }
-        for address in [peer, local] {
-            data.push(2);
-            data.extend_from_slice(&address.octets());
+        for ip in [peer, local] {
+            // As OemIPCHandler::ImsSetChannel packs it.
+            match address::ipv4(ip) {
+                Some(v4) => {
+                    data.push(V4);
+                    data.extend_from_slice(&v4.octets());
+                    data.extend_from_slice(&[0; 12]);
+                }
+                None => {
+                    data.push(V6);
+                    data.extend_from_slice(&ip.octets());
+                }
+            }
         }
         data.extend_from_slice(&self.channel.tail);
         Ok(data)
@@ -213,7 +247,7 @@ impl MediaParameters {
     }
 }
 
-fn mode_mask(fmtp: Option<&str>, wideband: bool) -> Result<u16, Error> {
+pub(crate) fn mode_mask(fmtp: Option<&str>, wideband: bool) -> Result<u16, Error> {
     let max = if wideband { 8 } else { 7 };
     let text = fmtp.unwrap_or_default();
     let modes = text.match_indices("mode-set=").find_map(|(i, pattern)| {
@@ -249,18 +283,36 @@ fn bandwidth(body: &str, prefix: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-/// Map the selected speech payload, mode set, same-rate telephone events and
-/// optional RS/RR bandwidths into a fresh per-session parameter set.
-pub fn negotiated(profile: &Profile, body: &str, incoming: bool) -> Result<MediaParameters, Error> {
+/// The part of an SDP body that decides how the modem channel is set up.
+/// Equal selections and an equal endpoint need no new channel.
+pub fn selection(body: &str) -> Result<Selection, Error> {
     let chosen = audio_codec(body)?;
-    let wideband = chosen.rate == 16000;
-    let payload: u8 = chosen.pt.parse().map_err(|_| Error::UnsupportedCodec)?;
+    let payload = chosen.pt.parse().map_err(|_| Error::UnsupportedCodec)?;
     let event = chosen
         .dtmf
         .map(str::parse::<u8>)
         .transpose()
         .map_err(|_| Error::UnsupportedCodec)?;
-    let mode_mask = mode_mask(chosen.fmtp, wideband)?;
+    Ok(Selection {
+        payload,
+        rate: chosen.rate,
+        mode_mask: mode_mask(chosen.fmtp, chosen.rate == 16000)?,
+        event,
+    })
+}
+
+/// Map the selected speech payload, mode set, same-rate telephone events and
+/// optional RS/RR bandwidths into a fresh per-session parameter set.
+pub fn negotiated(profile: &Profile, body: &str, incoming: bool) -> Result<MediaParameters, Error> {
+    let chosen = audio_codec(body)?;
+    let wideband = chosen.rate == 16000;
+    let selection = selection(body)?;
+    let Selection {
+        payload,
+        mode_mask,
+        event,
+        ..
+    } = selection;
     let mut codec = if wideband {
         &profile.codec
     } else {
@@ -289,14 +341,8 @@ pub fn negotiated(profile: &Profile, body: &str, incoming: bool) -> Result<Media
             rtcp[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
     }
-    let selection = Some(Selection {
-        payload,
-        rate: chosen.rate,
-        mode_mask,
-        event,
-    });
     Ok(MediaParameters {
-        selection,
+        selection: Some(selection),
         codec,
         dtmf,
         rtcp,

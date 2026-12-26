@@ -32,6 +32,8 @@ pub const LOCK: &str = "/run/a22x-selector.lock";
 pub const STATUS: &str = "selection.json";
 pub const RUNTIME: &str = "runtime.json";
 pub const MAX_FILE: usize = 4 << 20;
+/// One program. BOOT has room for it, and MAX_SET still bounds all of them.
+pub const MAX_ELF: usize = 6 << 20;
 pub const MAX_SET: usize = 16 << 20;
 pub const MAX_RECEIPT: usize = 2048;
 pub const MAX_DESCRIPTOR: usize = 4096;

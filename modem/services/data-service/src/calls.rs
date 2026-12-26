@@ -72,8 +72,15 @@ impl Service {
             if sender.len() > 255 || sender.contains('\0') {
                 return Err(Error::InvalidArgs);
             }
+            // Its activation has lifted NetworkManager's latch.
+            self.refused[slot as usize] = false;
+            self.late[slot as usize] = false;
             let op = Operation { binding, serial };
             self.call = Some(Call {
+                timing: ConnectTime {
+                    start: now_ns,
+                    ..Default::default()
+                },
                 op,
                 request,
                 sender: sender.into(),
@@ -130,8 +137,38 @@ impl Service {
             .as_mut()
             .filter(|c| c.op == op && c.setup == SetupPhase::Queued)
             .ok_or(Error::Stale)?;
+        call.timing.setup = Some(now_ns);
         call.setup = SetupPhase::External;
         Ok(())
+    }
+
+    /// Only the MM owner using dispatch_setup can retire an in-flight link
+    /// on a settings edit. Owner loss, interrupted cards and expired grants
+    /// retain the ordinary cancellation barrier.
+    pub(super) fn retire_setup(&mut self) -> bool {
+        let Some(call) = self.call.as_mut() else {
+            return false;
+        };
+        if !self.staged_links
+            || !matches!(call.setup, SetupPhase::External | SetupPhase::Retiring)
+            || !self.flight.is_some_and(|f| {
+                f.op == call.op && matches!(f.stage, Stage::Setup(_)) && self.now < f.deadline
+            })
+            || self.now >= call.deadline
+        {
+            return false;
+        }
+        call.setup = SetupPhase::Retiring;
+        true
+    }
+
+    /// The caller must stop link-io before it can dispatch another child.
+    /// Keep the original operation, journal and expiry until its receipt.
+    pub fn retiring_setup(&self) -> Option<Operation> {
+        self.call
+            .as_ref()
+            .filter(|c| c.setup == SetupPhase::Retiring)
+            .map(|c| c.op)
     }
 
     fn finish_reply(&mut self, mut reply: Reply, out: &mut Update) {
@@ -144,7 +181,7 @@ impl Service {
             let known = match call.setup {
                 SetupPhase::Queued => Some(Outcome::Rejected),
                 SetupPhase::Confirmed | SetupPhase::Rechecked(_) => Some(Outcome::Confirmed),
-                SetupPhase::External => None,
+                SetupPhase::External | SetupPhase::Retiring => None,
             };
             if let Some(outcome) =
                 known.filter(|_| self.bearer.unresolved() == Some((op.binding, self.admission(op))))
@@ -157,6 +194,15 @@ impl Service {
                         outcome,
                     },
                 );
+            }
+            let timing = call
+                .timing
+                .line(op.binding.slot, self.now, reply.result.is_ok());
+            #[cfg(not(test))]
+            eprintln!("a22x-modemd: {timing}");
+            #[cfg(test)]
+            {
+                self.last_timing = Some(timing);
             }
             self.call = None;
             if self.bearer.unresolved().is_none() {
@@ -236,6 +282,9 @@ impl Service {
             .as_mut()
             .filter(|c| c.op == op)
             .ok_or(Error::Stale)?;
+        if task.work == Work::Start {
+            call.timing.peer = Some(self.now);
+        }
         call.peer_idle = idle;
         if task.work == Work::CheckPeer {
             if !idle {
@@ -264,6 +313,7 @@ impl Service {
                     },
                     out,
                 );
+                self.connect_failed(op.binding.slot);
                 return Ok(());
             }
         };
@@ -436,5 +486,24 @@ impl Service {
             None => (),
         }
         Ok(())
+    }
+}
+
+impl ConnectTime {
+    /// Relative BOOTTIME only. A missing stage is -1, even after a
+    /// rejected, superseded or interrupted request.
+    fn line(&self, slot: Slot, now: u64, ok: bool) -> String {
+        let ms = |at: Option<u64>| {
+            at.and_then(|t| t.checked_sub(self.start))
+                .map_or(-1, |ns| (ns / 1_000_000) as i64)
+        };
+        format!(
+            "data connect time SIM{} ok={ok} peer_ms={} setup_ms={} done_ms={} reply_ms={}",
+            slot.number(),
+            ms(self.peer),
+            ms(self.setup),
+            ms(self.done),
+            ms(Some(now))
+        )
     }
 }

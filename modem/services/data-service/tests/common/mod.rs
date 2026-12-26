@@ -31,6 +31,7 @@ pub fn cut(now: u64, selected: Binding, physical: Binding) -> Snapshot {
         lane: Some(lane),
         selected: Some(selected.slot),
         explicit: Some(selected.slot),
+        stand_in: false,
         owner: net::data_owner(Some(lane), Some(selected.slot)),
         mobile_enabled: true,
         radio_on: true,
@@ -49,6 +50,7 @@ pub fn cut(now: u64, selected: Binding, physical: Binding) -> Snapshot {
     let lines = [ONE, TWO].map(|binding| {
         Some(Line {
             ready: true,
+            rat: net::PacketRat::Other(2),
             present: true,
             visible: true,
             state: 8,

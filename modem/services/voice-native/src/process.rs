@@ -128,10 +128,31 @@ impl stop::Target for Child {
     }
 }
 
-pub fn bounded_output(mut c: Command, ms: u64, cap: usize) -> Result<Vec<u8>> {
+pub fn bounded_output(c: Command, ms: u64, cap: usize) -> Result<Vec<u8>> {
+    bounded_output_with(c, ms, cap, None)
+}
+
+/// Like bounded_output, optionally feeding a small script to stdin. The input
+/// must fit the pipe buffer, so the write cannot block on a stuck helper.
+pub fn bounded_output_with(
+    mut c: Command,
+    ms: u64,
+    cap: usize,
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     watch_parent(&mut c);
+    if input.is_some() {
+        c.stdin(Stdio::piped());
+    }
     let mut child = c.stdout(Stdio::piped()).spawn()?;
     let result = (|| {
+        if let Some(data) = input {
+            if data.len() > 4096 {
+                return Err(invalid("helper input too large"));
+            }
+            let mut pipe = child.stdin.take().ok_or_else(|| invalid("missing input"))?;
+            pipe.write_all(data)?;
+        }
         let mut output = child
             .stdout
             .take()
@@ -177,6 +198,36 @@ pub fn bounded_output(mut c: Command, ms: u64, cap: usize) -> Result<Vec<u8>> {
         let _ = Stop::default().close(&mut child, 60, None);
     }
     result
+}
+
+/// One amixer process for all rows (`amixer -s`), instead of one process per
+/// row. Rows that cannot be expressed exactly fall back to the caller.
+fn amixer_batch(exe: &str, rows: &[(&str, &str)]) -> Result<()> {
+    let script = crate::controls::mixer_script(rows).ok_or_else(|| invalid("mixer script"))?;
+    let mut c = command(exe);
+    c.args(["-c", CARD, "-q", "-s"]);
+    bounded_output_with(c, 450, 4096, Some(script.as_bytes())).map(|_| ())
+}
+
+/// Apply rows in order. A quiet call first tries one batch; if that fails at
+/// any point (even after some rows were applied) every row is applied again one
+/// by one, so the final mixer equals the per-row result. Setting a control twice
+/// to the same value is harmless. A strict call never batches.
+pub fn mixer_rows(exe: &str, rows: &[(&str, &str)], strict: bool) -> Result<()> {
+    if !strict && rows.len() > 1 && amixer_batch(exe, rows).is_ok() {
+        return Ok(());
+    }
+    for (key, value) in rows {
+        let mut c = command(exe);
+        c.args(["-c", CARD, "-q", "cset", &format!("name='{key}'"), value]);
+        if let Err(e) = bounded_output(c, 450, 4 * 1024 * 1024) {
+            if strict {
+                return Err(e);
+            }
+            crate::note("mixer operation unavailable");
+        }
+    }
+    Ok(())
 }
 
 pub fn amixer(args: &[&str]) -> Result<String> {

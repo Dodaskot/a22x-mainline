@@ -199,7 +199,7 @@ fn start(slot: Slot) -> (Service<Memory>, Engines, Io) {
     };
     assert!(control_plan(confirm, 0).unwrap().is_some());
     let mut report = cp::Report {
-        receipts: [None; 7],
+        receipts: Box::new([None; cp::MAX_STEPS]),
         failure: None,
     };
     let ticket = service.registration().pending().unwrap();

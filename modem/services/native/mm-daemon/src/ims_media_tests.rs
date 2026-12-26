@@ -59,6 +59,19 @@ fn local(length: usize) -> String {
     )
 }
 
+/// Made-up audio settings for a registration which has been granted.
+pub(in crate::service::ims_live::routes) fn install_synthetic(
+    ports: &mut Ports,
+    view: ProfileView<'_>,
+    at: u64,
+) -> Result<(), Error> {
+    // The writer wants the session of the SIM in front, as in a real one.
+    let body = local(29)
+        .replace("91050000", "0091050000")
+        .replace("\"0000000000000000\"", "\"0000000000000000000000000000\"");
+    install_at(ports, view, media(body.as_bytes(), view.home).unwrap(), at)
+}
+
 #[test]
 fn profiles_are_private_to_one_live_epoch_and_audio_cannot_renew_it() {
     let body = local(29);
@@ -68,7 +81,9 @@ fn profiles_are_private_to_one_live_epoch_and_audio_cannot_renew_it() {
             generation: 7,
         };
         let (view, available) = sample(binding);
-        let mut ports = super::super::Routes::default().ports().unwrap();
+        let mut ports = super::super::Routes::default()
+            .ports(&super::super::Routes::default(), Slot::One)
+            .unwrap();
         let data = || media(body.as_bytes(), view.home).unwrap();
         assert_eq!(data().carrier, if slot == Slot::One { 1 } else { 65535 });
         assert_eq!(install_at(&mut ports, view, data(), 1), Err(Error::Stale));
@@ -105,7 +120,9 @@ fn profiles_are_private_to_one_live_epoch_and_audio_cannot_renew_it() {
 
 #[test]
 fn codec_replacement_requires_the_granted_home_on_both_lines() {
-    let mut ports = super::super::Routes::default().ports().unwrap();
+    let mut ports = super::super::Routes::default()
+        .ports(&super::super::Routes::default(), Slot::One)
+        .unwrap();
     let old = local(29);
     let new = local(30);
     let lines = Slot::ALL.map(|slot| {

@@ -167,6 +167,92 @@ impl Radio {
     }
 }
 
+/// What a change of MM's modem, 3GPP or SIM properties means for the view.
+/// The view reads only the properties below; each other change was one
+/// complete reread (managed objects, both SIMs, the snapshot twice and the
+/// calls) for nothing, about once a second on an idle phone.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Relevance {
+    /// Read the whole view again.
+    Refresh,
+    /// Only the signal quality changed: the new strength, if recent.
+    Strength(Option<u8>),
+    /// MM reports LTE or LTE+NR. Keep only a proven current LTE view.
+    Lte,
+    LteStrength(Option<u8>),
+    /// Nothing the view shows.
+    None,
+}
+
+const VIEW_KEYS: &[(&str, &[&str])] = &[
+    (
+        MODEM,
+        &[
+            "Sim",
+            "State",
+            "PowerState",
+            "UnlockRequired",
+            "AccessTechnologies",
+            "CurrentCapabilities",
+            "Manufacturer",
+            "Model",
+            "Revision",
+            "DeviceIdentifier",
+            "Plugin",
+        ],
+    ),
+    (
+        REG,
+        &[
+            "RegistrationState",
+            "OperatorName",
+            "OperatorCode",
+            "EnabledFacilityLocks",
+        ],
+    ),
+    (SIM, &["Active"]),
+];
+
+pub(super) fn relevance(message: &Message) -> Relevance {
+    let Ok((interface, changed, invalidated)) = message.read3::<String, Props, Vec<String>>()
+    else {
+        return Relevance::Refresh;
+    };
+    let Some((_, keys)) = VIEW_KEYS.iter().find(|(name, _)| *name == interface) else {
+        return Relevance::Refresh;
+    };
+    if !invalidated.is_empty() {
+        return Relevance::Refresh;
+    }
+    // Radio-core toggles the NR bit when the secondary cell group comes
+    // and goes. model::technology projects both exact masks as "lte".
+    const LTE: u64 = 1 << 14;
+    const LTE_NR: u64 = LTE | (1 << 15);
+    if interface == MODEM
+        && changed.get("AccessTechnologies").is_some_and(|v| {
+            v.0.arg_type() == dbus::arg::ArgType::UInt32
+                && matches!(v.0.as_u64(), Some(LTE | LTE_NR))
+        })
+        && changed
+            .keys()
+            .all(|k| matches!(k.as_str(), "AccessTechnologies" | "SignalQuality"))
+        && message.iter_init().nth(3).is_none()
+    {
+        return if changed.contains_key("SignalQuality") {
+            model::signal_percent(&changed).map_or(Relevance::Refresh, Relevance::LteStrength)
+        } else {
+            Relevance::Lte
+        };
+    }
+    if changed.keys().any(|k| keys.contains(&k.as_str())) {
+        return Relevance::Refresh;
+    }
+    if interface == MODEM && changed.contains_key("SignalQuality") {
+        return model::signal_percent(&changed).map_or(Relevance::Refresh, Relevance::Strength);
+    }
+    Relevance::None
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct Grant {
     pub(super) key: Binding,
@@ -180,6 +266,31 @@ pub(super) struct Grant {
     pub(super) sms_uncertain: bool,
 }
 impl Bridge<'_> {
+    fn known_idle_lte(&self, path: Option<&str>) -> bool {
+        !self.view_unsettled
+            && self.voice_work.quiet()
+            && self.ussd.quiet()
+            && self.deferred.quiet()
+            && self.messages.quiet()
+            && self
+                .radios
+                .values()
+                .all(|r| r.key.generation != 0 && r.view.registered && !self.calls.on_line(r.key))
+            && self.radios.values().any(|r| {
+                Some(&*r.view.modem) == path
+                    && r.view.lte
+                    && matches!(r.view.properties.get(OF_NETWORK).and_then(|p| p.get("Technology")),
+                        Some(Field::Text(t)) if t == "lte")
+            })
+    }
+
+    pub(super) fn keep_lte(&self, path: Option<&str>) -> Result<bool> {
+        if !self.known_idle_lte(path) {
+            return Ok(false);
+        }
+        self.idle_pair()
+    }
+
     pub fn snapshot(&self) -> Result<Radios> {
         let epoch = self
             .peer
@@ -300,14 +411,52 @@ impl Bridge<'_> {
                     let Some(&pause) = settle.next() else {
                         // MM is alive but has no coherent view of its SIMs.
                         // It checks the generation of every request, so the
-                        // last view can stay until its next signal.
+                        // last view can stay until its next signal. Do not
+                        // treat that stale view as proof of unchanged LTE.
+                        self.view_unsettled = true;
                         return Ok(());
                     };
                     std::thread::sleep(std::time::Duration::from_millis(pause));
                 }
-                result => return result,
+                result => {
+                    self.view_unsettled = result.is_err();
+                    return result;
+                }
             }
         }
+    }
+
+    /// A new signal strength of a modem already shown: change that one
+    /// property, as the reread would have. A modem not shown is read again.
+    pub fn strength(&mut self, path: Option<&str>, value: Option<u8>) -> Result<()> {
+        let Some(radio) = self
+            .radios
+            .values_mut()
+            .find(|r| Some(&*r.view.modem) == path)
+        else {
+            return self.refresh();
+        };
+        if !radio.view.registered {
+            return Ok(());
+        }
+        let Some(network) = radio.view.properties.get_mut(OF_NETWORK) else {
+            return Ok(());
+        };
+        let field = value.map(Field::Percent);
+        if network.get("Strength") == field.as_ref() {
+            return Ok(());
+        }
+        let Some(field) = field else {
+            // The reread drops the value without a signal; so does this.
+            network.remove("Strength");
+            return Ok(());
+        };
+        network.insert("Strength", field.clone());
+        let path = radio.path();
+        send(
+            self.bus,
+            signal(&path, OF_NETWORK, "PropertyChanged").append2("Strength", field.variant()),
+        )
     }
 
     /// An object named by a signal can be gone before it is read. Read the
@@ -396,6 +545,126 @@ pub(crate) mod tests {
                 ))
             })
             .collect()
+    }
+
+    #[test]
+    fn only_changes_the_view_shows_read_it_again() {
+        use dbus::arg::{RefArg, Variant};
+        let changed = |iface: &str, fields: Vec<(&str, Box<dyn RefArg>)>, gone: Vec<String>| {
+            let props: Props = fields
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), Variant(v)))
+                .collect();
+            let m = Message::new_signal(
+                "/org/freedesktop/ModemManager1/Modem/0",
+                PROPS,
+                "PropertiesChanged",
+            )
+            .unwrap()
+            .append3(iface, props, gone);
+            relevance(&m)
+        };
+        let quality = |q: u32, recent: bool| -> Box<dyn RefArg> { Box::new((q, recent)) };
+        assert_eq!(
+            changed(MODEM, vec![("SignalQuality", quality(55, true))], vec![]),
+            Relevance::Strength(Some(55))
+        );
+        assert_eq!(
+            changed(MODEM, vec![("SignalQuality", quality(55, false))], vec![]),
+            Relevance::Strength(None)
+        );
+        assert_eq!(
+            changed(MODEM, vec![("SignalQuality", quality(101, true))], vec![]),
+            Relevance::Refresh
+        );
+        assert_eq!(
+            changed(
+                MODEM,
+                vec![
+                    ("SignalQuality", quality(55, true)),
+                    ("AccessTechnologies", Box::new(1u32 << 14))
+                ],
+                vec![]
+            ),
+            Relevance::LteStrength(Some(55))
+        );
+        let access =
+            |bits: u32| -> (&str, Box<dyn RefArg>) { ("AccessTechnologies", Box::new(bits)) };
+        for bits in [1 << 14, 3 << 14] {
+            assert_eq!(changed(MODEM, vec![access(bits)], vec![]), Relevance::Lte);
+            assert_eq!(
+                changed(
+                    MODEM,
+                    vec![access(bits), ("SignalQuality", quality(55, false))],
+                    vec![]
+                ),
+                Relevance::LteStrength(None)
+            );
+            assert_eq!(
+                changed(
+                    MODEM,
+                    vec![access(bits), ("SignalQuality", quality(101, true))],
+                    vec![]
+                ),
+                Relevance::Refresh
+            );
+            assert_eq!(
+                changed(MODEM, vec![access(bits), ("State", Box::new(8i32))], vec![]),
+                Relevance::Refresh
+            );
+            assert_eq!(
+                changed(MODEM, vec![access(bits)], vec!["Sim".into()]),
+                Relevance::Refresh
+            );
+        }
+        for bits in [0, 1 << 3, 1 << 15, 1 << 16, (1 << 14) | 2, u32::MAX] {
+            assert_eq!(
+                changed(MODEM, vec![access(bits)], vec![]),
+                Relevance::Refresh
+            );
+        }
+        assert_eq!(
+            changed(
+                MODEM,
+                vec![("AccessTechnologies", Box::new(1u64 << 14))],
+                vec![]
+            ),
+            Relevance::Refresh
+        );
+        for (iface, key) in [
+            (MODEM, "State"),
+            (MODEM, "UnlockRequired"),
+            (REG, "RegistrationState"),
+            (REG, "OperatorCode"),
+            (SIM, "Active"),
+        ] {
+            assert_eq!(
+                changed(iface, vec![(key, Box::new(1u32))], vec![]),
+                Relevance::Refresh,
+                "{key}"
+            );
+        }
+        for (iface, key) in [
+            (MODEM, "Bearers"),
+            (MODEM, "CurrentModes"),
+            (REG, "PacketServiceState"),
+            (SIM, "SimIdentifier"),
+        ] {
+            assert_eq!(
+                changed(iface, vec![(key, Box::new(1u32))], vec![]),
+                Relevance::None,
+                "{key}"
+            );
+        }
+        assert_eq!(
+            changed(REG, vec![], vec!["OperatorName".into()]),
+            Relevance::Refresh
+        );
+        assert_eq!(changed(EXT, vec![], vec![]), Relevance::Refresh);
+        let odd = Message::new_signal("/", PROPS, "PropertiesChanged")
+            .unwrap()
+            .append1(MODEM);
+        assert_eq!(relevance(&odd), Relevance::Refresh);
     }
 
     #[test]

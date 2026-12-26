@@ -107,15 +107,7 @@ fn data_link_waits_for_each_leaf_and_issues_the_pinned_directory_once() {
 #[test]
 #[ignore = "requires an isolated UID 0 / GID 0 synthetic TMPDIR"]
 fn data_link_never_replaces_a_partial_or_complete_observation() {
-    for name in [
-        CLASS,
-        IFACE,
-        ALIAS,
-        IFINDEX,
-        CONF,
-        MODE,
-        "sys/class/net",
-    ] {
+    for name in [CLASS, IFACE, ALIAS, IFINDEX, CONF, MODE, "sys/class/net"] {
         let mut p = fixture();
         dir(&p, CONF);
         dir(&p, IFACE);
@@ -168,15 +160,7 @@ fn tools_are_found_where_sbin_is_a_link_to_bin() {
 #[test]
 #[ignore = "requires an isolated UID 0 / GID 0 synthetic TMPDIR"]
 fn data_link_never_masks_a_redirect_or_missing_parent_while_waiting() {
-    for name in [
-        CLASS,
-        IFACE,
-        ALIAS,
-        IFINDEX,
-        CONF,
-        MODE,
-        "sys/class/net",
-    ] {
+    for name in [CLASS, IFACE, ALIAS, IFINDEX, CONF, MODE, "sys/class/net"] {
         let mut p = fixture();
         if matches!(name, ALIAS | IFINDEX) {
             dir(&p, IFACE);
@@ -290,6 +274,19 @@ fn an_index_arriving_last_and_a_clean_restart_each_supply_one_usable_link() {
         let (fd, link) = next.data_link().unwrap().unwrap();
         verify(&next, registry(&next, Some(fd)), link);
         assert!(next.data_link().is_err());
+
+        // The data side starts again in the same process: the same interface,
+        // as often as it takes, and its open marker goes to the evidence.
+        for turn in 0..2 {
+            let parts = next.data_parts(false).unwrap();
+            assert!(parts.profiles.is_none());
+            verify(&next, parts.files, parts.link.unwrap());
+            let journal = next.root.join(super::super::super::JOURNAL);
+            let marker = journal.join(format!("pending.{turn:016x}"));
+            fs::write(&marker, "x").unwrap();
+            assert!(next.set_aside(&marker) && !marker.exists());
+            assert!(!next.set_aside(&next.root.join("etc/a22x")));
+        }
     }
 }
 

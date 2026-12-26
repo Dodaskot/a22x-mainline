@@ -80,6 +80,14 @@ fn mm() -> Vec<u8> {
     include_bytes!("../../../portable/units/a22x-modemd-r1.service.in").to_vec()
 }
 
+/// The unit before r8.0, which the fixed texts below describe. The present
+/// one has a single line more.
+fn old_mm() -> Vec<u8> {
+    let text = String::from_utf8(mm()).unwrap();
+    assert_eq!(text.matches("TimeoutStopSec=100\n").count(), 1);
+    text.replace("TimeoutStopSec=100\n", "").into_bytes()
+}
+
 fn native() -> Entries {
     let mut tree = fixture_tree();
     replace(&mut tree, &mm()).unwrap();
@@ -141,11 +149,11 @@ fn replacement_roundtrips_with_exact_sms_and_unchanged_auxiliaries() {
     let old = fixture_tree();
     let mut tree = old.clone();
     let sms = tree[&key(SMS)].data.as_ptr();
-    replace(&mut tree, &mm()).unwrap();
+    replace(&mut tree, &old_mm()).unwrap();
     assert_eq!(tree[&key(SMS)].data.as_ptr(), sms);
     assert_eq!(digest(tree[&key(SMS)].data.clone()), STORE_UNIT);
     assert!(body(&tree, SMS).contains("ConditionPathExists=!/run/a22x-selected/mm.inbox.native\n"));
-    assert_eq!(tree[&key(MM)].data, mm());
+    assert_eq!(tree[&key(MM)].data, old_mm());
     for name in [
         SMS,
         "a22x-sim.service",
@@ -159,9 +167,9 @@ fn replacement_roundtrips_with_exact_sms_and_unchanged_auxiliaries() {
     validate(&decoded).unwrap();
     assert_eq!(
         digest(packed),
-        "ba856a4686b086ac31fb1a7c238794c7fcf51d268c41b8fad34b73c32526357c"
+        "ce1d1f76b061f44fe87ef5d72c2e34849dcd697d253ccec9594dae1af69d31f7"
     );
-    refused(tree, &mm());
+    refused(tree, &old_mm());
 }
 
 #[test]
@@ -198,6 +206,21 @@ fn cold_selector_loads_the_adapter_without_requesting_a_job() {
         record.extend_from_slice(&entry.data);
     }
     assert_eq!(digest(record), R1);
+}
+
+/// The images before r8.0 are packed again from their own unit.
+#[test]
+fn the_unit_without_a_stop_limit_still_gives_the_old_set() {
+    let old = String::from_utf8(old_mm()).unwrap();
+    assert_eq!(digest(old_mm()), OLD_MM_UNIT);
+    let mut tree = fixture_tree();
+    replace(&mut tree, old.as_bytes()).unwrap();
+    assert!(validate(&tree).is_ok());
+    for other in ["TimeoutStopSec=99\n", "TimeoutStopSec=100\n\n"] {
+        let mut tree = fixture_tree();
+        let text = format!("{old}{other}");
+        assert_eq!(replace(&mut tree, text.as_bytes()), Err("units-mm-pin"));
+    }
 }
 
 #[test]
@@ -353,7 +376,19 @@ fn small_jobs_have_one_program_and_no_shell() {
             "\nBindReadOnlyPaths={SYSTEM}:/etc/t2-powerd/hooks/{hook}:norbind\n"
         )));
     }
-    assert!(power.contains("\nExecStart=/run/a22x/bin/t2-powerd -f\n"));
+    // The settings are made before each start and given with -c.
+    assert!(power.contains(&format!("\nExecStartPre=-{SYSTEM} powerd-conf\nExecStart=/run/a22x/bin/t2-powerd -c /run/a22x/etc/t2-powerd.conf -f\n")));
+    assert_eq!(power.matches("\nExecStart=").count(), 1);
+    assert_eq!(power.matches("t2-powerd -f").count(), 0);
+    let key_unit = body(&tree, "a22x-power-key.service");
+    assert!(key_unit.contains(&format!("\nExecStart={SYSTEM} power-key\n")));
+    assert!(key_unit.contains("\nBefore=systemd-logind.service sysinit.target shutdown.target\n"));
+    assert!(key_unit.contains("\nType=oneshot\n"));
+    assert_eq!(
+        tree[&key("sysinit.target.wants/a22x-power-key.service")],
+        Entry::new(LINK, b"../a22x-power-key.service".as_slice())
+    );
+    assert!(!key_unit.contains("/etc/"));
     assert_eq!(
         tree[&key("sleep.target.wants/a22x-sleep.service")],
         Entry::new(LINK, b"../a22x-sleep.service".as_slice())

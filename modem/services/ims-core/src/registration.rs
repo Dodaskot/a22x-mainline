@@ -96,7 +96,12 @@ impl Leg {
         let contact = single(request, "Contact")?;
         let ep = local_endpoint(contact)?;
         // Retain the plain binding only, excluding any protected feature values.
-        let contact = format!("<sip:{}@[{}]:{}>", ep.user, ep.address, ep.port);
+        let contact = format!(
+            "<sip:{}@{}:{}>",
+            ep.user,
+            crate::address::host(ep.address),
+            ep.port
+        );
         Ok(Self {
             domain: domain.into(),
             contact: contact.into_boxed_str(),
@@ -457,11 +462,9 @@ impl<'a> ServiceRoute<'a> {
     }
 }
 
-pub fn accepted_route<'a>(response: &'a str, fallback: &'a str) -> Result<ServiceRoute<'a>, Error> {
-    if status(response) != 200 || head(response).len() > MAX_HEADER {
-        return Err(Error::InvalidContext);
-    }
-    let mut identity = None;
+/// The public identities of a registration in the order of the registrar.
+pub fn associated_identities(response: &str) -> Result<Vec<&str>, Error> {
+    let mut found = Vec::new();
     for field in headers_with_compact(response, "P-Associated-URI") {
         for item in crate::binding::items(field, b',') {
             let item = item?.trim();
@@ -473,13 +476,50 @@ pub fn accepted_route<'a>(response: &'a str, fallback: &'a str) -> Result<Servic
             if uri.is_empty() || uri.contains(['\0', '\r', '\n']) {
                 return Err(Error::InvalidHeader);
             }
-            if identity.is_none()
-                || uri.starts_with("tel:") && !identity.is_some_and(|s: &str| s.starts_with("tel:"))
-            {
-                identity = Some(uri);
-            }
+            found.push(uri);
         }
     }
+    Ok(found)
+}
+
+/// Which public identity of a registration names the subscriber in calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Naming {
+    /// The default one, whatever it is.
+    #[default]
+    First,
+    /// The first of a kind, or the default one if there is none.
+    Tel,
+    Sip,
+}
+
+impl Naming {
+    /// Where in the list of the registrar the choice is.
+    pub fn choose(self, named: &[impl AsRef<str>]) -> usize {
+        let start = match self {
+            Self::First => return 0,
+            Self::Tel => "tel:",
+            Self::Sip => "sip:",
+        };
+        let found = named.iter().position(|uri| uri.as_ref().starts_with(start));
+        found.unwrap_or(0)
+    }
+
+    /// The choice in an answer which `accepted_route` takes.
+    pub fn of(self, response: &str) -> Option<&str> {
+        let named = associated_identities(response).ok()?;
+        named.get(self.choose(&named)).copied()
+    }
+}
+
+pub fn accepted_route<'a>(response: &'a str, fallback: &'a str) -> Result<ServiceRoute<'a>, Error> {
+    if status(response) != 200 || head(response).len() > MAX_HEADER {
+        return Err(Error::InvalidContext);
+    }
+    // The first one is the default public identity (TS 24.229 5.1.1.2). Stock
+    // names itself with it in From and P-Preferred-Identity. An operator with
+    // another wish has it in its profile, see `Naming`.
+    let identity = associated_identities(response)?.into_iter().next();
     let mut routes = Vec::new();
     for field in headers_with_compact(response, "Service-Route") {
         for item in crate::binding::items(field, b',') {

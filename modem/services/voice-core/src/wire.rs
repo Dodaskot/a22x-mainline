@@ -53,11 +53,14 @@ pub fn normalize(raw: &str) -> Result<String, Error> {
 
 /// Classification for the owner's registration policy, never a fallback
 /// authorization. Always use the current binding, even for these numbers.
-pub fn emergency(normalized: &str) -> bool {
-    matches!(
-        normalized,
-        "112" | "911" | "999" | "000" | "08" | "110" | "118" | "119"
-    )
+///
+/// The two lists of the stock phone: 112 and 911 always, the others only
+/// without a card, when no operator can give them another meaning. 110 is
+/// the police in Germany and stays with 112. Numbers which the network
+/// (0x0216) or the card (EF_ECC) names are not read yet and belong here.
+pub fn emergency(normalized: &str, card: bool) -> bool {
+    matches!(normalized, "112" | "911" | "110")
+        || !card && matches!(normalized, "999" | "000" | "08" | "118" | "119")
 }
 
 /// Borrow the valid digits in a CALL_LIST row. TON can add a leading plus.

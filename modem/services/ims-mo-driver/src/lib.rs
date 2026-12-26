@@ -101,11 +101,15 @@ pub struct Driver {
     identity: String,
     profile: Arc<cp::Profile>,
     sdp: incoming_sdp::Session,
+    /// Our description in the last accepted update of the answered call.
+    local_sdp: Option<Box<str>>,
     last_offer: Option<(Box<str>, Box<str>)>,
     queue: VecDeque<mo::Intent>,
     flight: Option<Kind>,
     serial: u64,
     awaiting_permit: bool,
+    /// The refused preparation has had its second attempt.
+    prepared_again: bool,
     stopped: Option<Stop>,
     quiet: bool,
     retired: bool,
@@ -157,6 +161,11 @@ impl Driver {
             return Err(Error::InvalidArgs);
         }
         Self::start(owner, dialog, now_ns, config, version)
+    }
+
+    /// The peer holds this answered call. Read it after each step.
+    pub fn peer_holds(&self) -> bool {
+        self.call.peer_holds()
     }
 
     /// Preserve this ceiling on completion or transfer to a group.

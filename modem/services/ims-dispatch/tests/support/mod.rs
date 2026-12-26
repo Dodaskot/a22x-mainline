@@ -11,7 +11,7 @@ pub const AOR: &str = "sip:test@ims.invalid";
 pub fn session() -> Session {
     Session::new(LOCAL.parse().unwrap(), PEER.parse().unwrap(), None).unwrap()
 }
-fn profile(binding: Binding) -> Arc<cp::Profile> {
+pub fn profile(binding: Binding) -> Arc<cp::Profile> {
     let templates = cp::Templates {
         call_info: "fa<local>bb",
         codec: &"ac".repeat(32),
@@ -79,6 +79,8 @@ pub struct Fake {
     pub mode: bool,
     pub version: u64,
     pub discarded: Vec<u64>,
+    /// Use the queued group instead of the synchronous callbacks below.
+    pub queued: Option<Arc<cp::Profile>>,
 }
 impl Fake {
     pub fn new(owner: Binding) -> Self {
@@ -91,6 +93,7 @@ impl Fake {
             mode: true,
             version: 2,
             discarded: Vec::new(),
+            queued: None,
         }
     }
 }
@@ -163,8 +166,35 @@ impl Ports for Fake {
             normalized: number.starts_with('+').then(|| number.into()),
             policy: adapters::sip::VoicePolicy::default(),
             multi,
-            profile: profile(owner),
+            profile: self.queued.clone().unwrap_or_else(|| profile(owner)),
         })
+    }
+    fn group_queued(
+        &mut self,
+        owner: Binding,
+        _: u64,
+        _: u64,
+        last_serial: u64,
+    ) -> Result<group::queued::Config, Error> {
+        let profile = self.queued.clone().ok_or(Error::Unsupported)?;
+        let group::Config { path, .. } = self.group_config(owner, 0, 0, last_serial)?;
+        Ok(group::queued::Config {
+            path,
+            server_port: 5082,
+            last_serial,
+            profile,
+            fresh: || 7,
+        })
+    }
+    fn group_outgoing(
+        &mut self,
+        owner: Binding,
+        epoch: u64,
+        dialog: u64,
+        number: &str,
+    ) -> Result<mo::Config, Error> {
+        // Another Call-ID than the first call of this dialog.
+        self.outgoing(owner, epoch, dialog + 100, number, true)
     }
     fn outgoing_sdp_version(&self, owner: Binding, epoch: u64, dialog: u64) -> u64 {
         assert_eq!(owner, self.owner);

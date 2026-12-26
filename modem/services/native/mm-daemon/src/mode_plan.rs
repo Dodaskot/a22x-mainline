@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! The synchronous policy runs on value types only. It never borrows a
 //! connection, descriptor, command authority or credential from the owner.
-use a22x_mode_control::{run, Action, Port, Snapshot, Submit};
+use a22x_mode_control::{run_boot_cap, run_release, run_selected, Action, Port, Snapshot, Submit};
 use a22x_network_core::{
     dds::executor::{Authorization, Report},
     Slot,
@@ -73,13 +73,25 @@ pub(super) struct Plan {
 
 impl Plan {
     pub fn spawn(deadline: u64) -> Option<Self> {
+        Self::start(deadline, run_selected)
+    }
+
+    pub fn spawn_boot_cap(deadline: u64) -> Option<Self> {
+        Self::start(deadline, run_boot_cap)
+    }
+
+    pub fn spawn_release(deadline: u64) -> Option<Self> {
+        Self::start(deadline, run_release)
+    }
+
+    fn start(deadline: u64, execute: fn(&mut Policy, u64) -> Option<Report>) -> Option<Self> {
         let (owner, actions) = channel();
         let (tx, replies) = channel();
         let thread = Builder::new()
             .name("mode-proof".into())
             .spawn(move || {
                 let mut policy = Policy { owner, replies };
-                let report = run(&mut policy, deadline);
+                let report = execute(&mut policy, deadline);
                 let _ = policy.owner.send(Request::End(report));
             })
             .ok()?;

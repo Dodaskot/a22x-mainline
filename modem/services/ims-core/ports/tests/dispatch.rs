@@ -53,6 +53,7 @@ fn fields(port: u16) -> EndpointFields<'static> {
         client_port: port,
         proxy_port: 5100,
         server: "synthetic",
+        naming: Default::default(),
     }
 }
 fn event(binding: Binding, kind: EventKind) -> Input<'static> {
@@ -277,7 +278,7 @@ fn real_dispatch_begin_handoff_final_and_subscription_both_lanes() {
         let reg = read.registration(owner, 1).unwrap();
         assert_eq!(
             (reg.identity, reg.port, reg.proxy_port),
-            ("tel:test", 5061, 5100)
+            ("sip:public@ims.invalid", 5061, 5100)
         );
         assert_eq!(
             reg.routes,
@@ -362,11 +363,14 @@ fn refresh_without_replacement_keeps_established_routing() {
     let active = confirmed();
     let p = Prepared::renew(&prepare(A, 3, Kind::Refresh), 3, &active, leg(3)).unwrap();
     let msg = response(200, 3, 45)
-        .replace("tel:test", "tel:other")
+        .replace("sip:public@", "sip:other@")
         .replace("route-a", "route-new");
     let renewed = p.projection(path(2), 4, &msg, None).unwrap();
     let view = renewed.view(A, 1, bearer(), 4).unwrap();
-    assert_eq!(view.registration_fields().identity, "tel:test");
+    assert_eq!(
+        view.registration_fields().identity,
+        "sip:public@ims.invalid"
+    );
     assert_eq!(view.endpoint_fields().routes[0], "<sip:route-a.invalid;lr>");
     assert_eq!(renewed.until_ns(), 4 + 45 * SECOND);
     assert_eq!(active.until_ns(), 2 + 60 * SECOND);
@@ -380,15 +384,22 @@ fn refresh_replacement_updates_only_the_new_snapshot() {
     let p = p
         .protected(&handoff(A, 3, Kind::Refresh), 4, path(2), 7, leg(4))
         .unwrap();
-    let msg = response(200, 4, 40).replace("tel:test", "tel:next");
+    let msg = response(200, 4, 40).replace("sip:public@", "sip:next@");
     assert!(p.response(path(2), &response(403, 4, 0)).is_ok());
     assert!(p.response(path(2), &msg).is_err());
     assert!(p.projection(path(7), 5, &msg, Some(fields(5061))).is_err());
     let new = p.projection(path(7), 5, &msg, Some(fields(5071))).unwrap();
     assert!(new.path() == path(7));
+    let tel = EndpointFields {
+        naming: sip::Naming::Tel,
+        ..fields(5071)
+    };
+    let named = p.projection(path(7), 5, &msg, Some(tel)).unwrap();
+    let named = named.view(A, 1, bearer(), 6).unwrap();
+    assert_eq!(named.registration_fields().identity, "tel:test");
     let view = new.view(A, 1, bearer(), 6).unwrap();
     assert_eq!(view.registration_fields().port, 5071);
-    assert_eq!(view.registration_fields().identity, "tel:next");
+    assert_eq!(view.registration_fields().identity, "sip:next@ims.invalid");
     assert_eq!(view.endpoint_fields().ps, 5062);
     assert_eq!(
         active
@@ -396,7 +407,7 @@ fn refresh_replacement_updates_only_the_new_snapshot() {
             .unwrap()
             .registration_fields()
             .identity,
-        "tel:test"
+        "sip:public@ims.invalid"
     );
 }
 #[test]
@@ -479,7 +490,8 @@ fn three_voice_configs_consume_the_same_selected_path_after_refresh() {
     let reg = v.registration_fields();
     assert_eq!(mo.session.identity, reg.identity);
     assert_eq!(mo.session.routes, reg.routes);
-    assert_eq!((mo.session.port, mt.pc, g.path.pc), (5071, 5071, 5071));
+    assert_eq!(reg.port, 5071);
+    assert_eq!((mo.session.port, mt.pc, g.path.pc), (5062, 5071, 5071));
     assert_eq!(v.endpoint_fields().ps, 5062);
     assert_eq!(mo.session.contact, mt.incoming.contact);
     assert_eq!(g.path.contact, reg.contact);

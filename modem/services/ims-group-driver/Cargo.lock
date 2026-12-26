@@ -27,9 +27,18 @@ name = "a22x-ims-group-driver"
 version = "0.1.0"
 dependencies = [
  "a22x-ims-adapters",
+ "a22x-ims-mo-driver",
  "a22x-ims-multi",
  "a22x-telephony",
  "ims-call-out",
+]
+
+[[package]]
+name = "a22x-ims-mo-driver"
+version = "0.1.0"
+dependencies = [
+ "a22x-ims-adapters",
+ "a22x-telephony",
 ]
 
 [[package]]

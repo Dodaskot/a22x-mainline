@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<AudioParam>
+ <ParamTree>
+  <Param path="RCV" param_id="0"/>
+  <Param path="HS" param_id="0"/>
+  <Param path="SPK_LO" param_id="0"/>
+ </ParamTree>
+ <ParamUnitPool>
+  <ParamUnit param_id="0">
+   <Param name="mic_idx_range_max" value="8"/>
+   <Param name="swagc_gain_map" value="9,8,7,6,5,4,3,2,1"/>
+   <Param name="ul_pga_gain_map" value="6,6,6,12,12,12,18,18,18"/>
+  </ParamUnit>
+ </ParamUnitPool>
+</AudioParam>

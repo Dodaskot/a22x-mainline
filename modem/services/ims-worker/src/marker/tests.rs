@@ -1,7 +1,63 @@
-//! Inject failures at each durability boundary. No file names or OS I/O.
+//! Durability fault injection and private directory regression tests.
 use super::*;
 use std::cell::RefCell;
 use std::rc::Rc;
+
+#[test]
+fn repeat_unknown_keeps_the_canonical_inode_and_never_opens_a_stage() {
+    use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+    let path = std::env::temp_dir().join(format!("ims-marker-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&path)
+        .unwrap();
+    for slot in [Slot::One, Slot::Two] {
+        let mut dir = Directory::new(&path);
+        let _claim = dir.claim(slot).unwrap();
+        let name = dir.path(slot);
+        dir.write(slot, 0, Bound::Unknown).unwrap();
+        let original = File::open(&name).unwrap();
+        let mut marker = Marker::new(dir, slot, 0).unwrap();
+        marker.begin(1).unwrap();
+        marker.confirmed(2, 8 * SECOND).unwrap();
+        marker.finish(3, false).unwrap();
+        assert_eq!(std::fs::read(&name).unwrap(), b"unknown\n");
+        assert_eq!(
+            name.metadata().unwrap().ino(),
+            original.metadata().unwrap().ino()
+        );
+        assert!(path.read_dir().unwrap().all(|p| !p
+            .unwrap()
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b".ims-")));
+        let mut dir = marker.store;
+        std::fs::write(&name, b"unknowN\n").unwrap();
+        dir.write(slot, 4, Bound::Unknown).unwrap();
+        assert_ne!(
+            name.metadata().unwrap().ino(),
+            original.metadata().unwrap().ino()
+        );
+        assert_eq!(std::fs::read(&name).unwrap(), b"unknown\n");
+        dir.write(slot, 0, Bound::Until(2 * SECOND)).unwrap();
+        assert_eq!(std::fs::read(&name).unwrap(), b"ttl 2\n");
+        dir.write(slot, 1, Bound::Unknown).unwrap();
+        assert_eq!(std::fs::read(&name).unwrap(), b"unknown\n");
+        let peer = path.join("link");
+        std::fs::hard_link(&name, &peer).unwrap();
+        assert!(dir.write(slot, 2, Bound::Unknown).is_err());
+        std::fs::remove_file(&peer).unwrap();
+        std::fs::set_permissions(&name, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(dir.write(slot, 2, Bound::Unknown).is_err());
+        std::fs::rename(&name, &peer).unwrap();
+        symlink(&peer, &name).unwrap();
+        assert!(dir.write(slot, 2, Bound::Unknown).is_err());
+        assert_eq!(std::fs::read(&peer).unwrap(), b"unknown\n");
+        std::fs::remove_file(&name).unwrap();
+        std::fs::remove_file(&peer).unwrap();
+    }
+    std::fs::remove_dir_all(path).unwrap();
+}
 
 #[derive(Clone)]
 struct Trace {

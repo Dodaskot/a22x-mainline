@@ -14,6 +14,8 @@ use std::time::Duration;
 const LPM: &str = "/sys/devices/platform/c55fce0.power-controller";
 pub const USB: &str = "/sys/devices/platform/11200000.usb/musb-hdrc.2.auto/power/wakeup";
 const WIFI: &str = "/sys/module/wlan_6833_axi/parameters/suspend_fw_own";
+/// The Wi-Fi interfaces of the driver: station and hotspot.
+const WIFI_LINKS: [&str; 2] = ["/sys/class/net/wlan0/flags", "/sys/class/net/swlan0/flags"];
 const POLICIES: &str = "/sys/devices/system/cpu/cpufreq";
 const STATUS: [&str; 7] = [
     "status",
@@ -97,6 +99,21 @@ fn boot(files: &Files, settle: Duration) -> Result<()> {
     Ok(())
 }
 
+/// Wi-Fi is switched on (IFF_UP), with or without a network.
+fn wifi_on(files: &Files) -> bool {
+    WIFI_LINKS.iter().any(|link| {
+        let flags = files.text(link);
+        u32::from_str_radix(flags.trim_start_matches("0x"), 16).is_ok_and(|f| f & 1 != 0)
+    })
+}
+
+/// Leaves the chip with the driver for this sleep.
+pub fn keep_wifi(files: &Files) {
+    if files.exists(WIFI) {
+        let _ = files.put(WIFI, "N");
+    }
+}
+
 /// Every step is tried, whatever happened to the one before.
 pub fn off(files: &Files) {
     for name in [
@@ -149,7 +166,11 @@ pub fn on(files: &Files, usb_off: bool) -> Result<()> {
     if usb_off || !computer {
         let _ = files.put(USB, "disabled");
     }
-    if files.text("/sys/class/net/wlan0/operstate") == "up" && files.exists(WIFI) {
+    // The driver lets the last scan end and hands the chip to its firmware.
+    // Otherwise a request of the chip nobody can answer takes the SoC out of
+    // its sleep thousands of times. Being connected says nothing about that:
+    // each sleep drops the network, and the next one comes while it scans.
+    if wifi_on(files) && files.exists(WIFI) {
         let _ = files.put(WIFI, "Y");
     }
     Ok(())
@@ -185,6 +206,7 @@ pub mod tests {
         tree.add(USB, "enabled\n");
         tree.add(WIFI, "N\n");
         tree.add("/sys/class/net/wlan0/operstate", "up\n");
+        tree.add(WIFI_LINKS[0], "0x1003\n");
         tree.add("/sys/class/udc/musb/state", "not attached\n");
         tree
     }
@@ -222,6 +244,7 @@ pub mod tests {
         let tree = phone(true);
         tree.add("/sys/class/udc/musb/state", "configured\n");
         tree.add("/sys/class/net/wlan0/operstate", "down\n");
+        tree.add(WIFI_LINKS[0], "0x1002\n");
         let files = tree.files();
         on(&files, false).unwrap();
         assert_eq!(
@@ -230,6 +253,30 @@ pub mod tests {
         );
         on(&files, true).unwrap();
         assert_eq!(files.text(USB), "disabled");
+    }
+
+    /// The night of 24 December: 22 of 31 sleeps began during a scan, and
+    /// none of them was deep.
+    #[test]
+    fn wifi_is_handed_over_whenever_it_is_on() {
+        for (state, station, hotspot, handed) in [
+            ("up", "0x1003", "0x1002", "Y"),
+            ("down", "0x1003", "0x1002", "Y"),
+            ("dormant", "0x1003", "0x1002", "Y"),
+            ("down", "0x1002", "0x1003", "Y"),
+            ("down", "0x1002", "0x1002", "N"),
+            ("", "", "", "N"),
+        ] {
+            let tree = phone(true);
+            tree.add("/sys/class/net/wlan0/operstate", format!("{state}\n"));
+            tree.add(WIFI_LINKS[0], format!("{station}\n"));
+            tree.add(WIFI_LINKS[1], format!("{hotspot}\n"));
+            let files = tree.files();
+            on(&files, false).unwrap();
+            assert_eq!(files.text(WIFI), handed, "{state} {station} {hotspot}");
+            off(&files);
+            assert_eq!(files.text(WIFI), "N");
+        }
     }
 
     #[test]

@@ -426,6 +426,47 @@ fn wrong_receipt_timeout_and_unknown_keep_the_original_barrier() {
 }
 
 #[test]
+fn withdrawing_a_primary_inspection_never_cancels_an_issued_or_uncertain_read() {
+    for slot in [Slot::One, Slot::Two] {
+        let mut s = State::default();
+        let v = start(&mut s, slot);
+        let mut p = Port::new(slot);
+        assert!(!s.discard_primary_inspection(v.owner));
+        let inspect = next(&mut s, v, p.t).unwrap();
+        assert!(!s.discard_primary_inspection(v.owner));
+        let update = p
+            .step(&mut s, v, inspect, Delivery::NotAttempted, false)
+            .unwrap();
+        assert!(update.new == Some(v));
+        let mut wrong = v.owner;
+        wrong.generation += 1;
+        assert!(!s.discard_primary_inspection(wrong));
+        assert_eq!(s.discard_primary_inspection(v.owner), slot == Slot::One);
+        if slot == Slot::One {
+            assert!(!s.discard_primary_inspection(v.owner));
+            assert!(next(&mut s, v, p.t).is_none());
+            assert_eq!(s.rearm_lookup(v.owner), Ok(true));
+            let fresh = next(&mut s, v, p.t).unwrap();
+            assert_eq!(fresh.effect(), Effect::Inspect);
+            let update = p
+                .step(&mut s, v, fresh, Delivery::NotAttempted, false)
+                .unwrap();
+            assert!(update.new == Some(v));
+        }
+        let issue = next(&mut s, v, p.t).unwrap();
+        assert_eq!(issue.effect(), Effect::Begin);
+        assert!(!s.discard_primary_inspection(v.owner));
+        let update = p.step(&mut s, v, issue, Delivery::Written, false).unwrap();
+        assert!(update.new == Some(v));
+        assert!(!s.discard_primary_inspection(v.owner));
+        assert_eq!(s.rearm_lookup(v.owner), Ok(false));
+        s.tick(p.t + 4_500_000_000).unwrap();
+        assert!(!s.discard_primary_inspection(v.owner));
+        assert!(s.uncertain(slot) == Some(issue));
+    }
+}
+
+#[test]
 fn a_lookup_may_start_again_only_while_nothing_is_open_or_unknown() {
     let mut s = State::default();
     let v = start(&mut s, Slot::Two);
@@ -624,4 +665,45 @@ fn a_pending_drain_keeps_only_the_timeout_deadline() {
     s.tick(expiry).unwrap();
     assert!(s.uncertain(Slot::One) == Some(begin));
     assert!(s.deadline_ns().is_none() && s.pending(Slot::One).is_none());
+}
+
+#[test]
+fn a_restarted_owner_takes_the_home_of_the_same_run_and_card_only() {
+    let home = Home::new("00101").unwrap();
+    let mut s = State::default();
+    let v = start(&mut s, Slot::One);
+    assert!(!v.identity.received);
+    // Another run, another card event, or the second SIM: nothing.
+    assert!(!s.restore_home(v.owner, RUN + 1, v.witness, home).unwrap());
+    let other = match v.witness {
+        Witness::Primary(e) => Witness::Primary(e + 1),
+        w => w,
+    };
+    assert!(!s.restore_home(v.owner, RUN, other, home).unwrap());
+    let second = start(&mut s, Slot::Two);
+    assert_eq!(
+        s.restore_home(second.owner, RUN, second.witness, home),
+        Err(Error::InvalidArgs)
+    );
+    assert!(!s.current(v.owner).unwrap().identity.received);
+    // The same run and card: known at once, and no lookup is scheduled.
+    assert!(s.restore_home(v.owner, RUN, v.witness, home).unwrap());
+    let now = s.current(v.owner).unwrap();
+    assert!(now.identity.received);
+    assert!(now.identity.home.is_some_and(|h| h.as_str() == "00101"));
+    assert!(s.sim_identity(v.owner, false, NOW).unwrap().is_none());
+    // A known home is never replaced.
+    let other_home = Home::new("00102").unwrap();
+    assert!(!s.restore_home(v.owner, RUN, v.witness, other_home).unwrap());
+}
+
+#[test]
+fn a_slot_without_a_card_takes_its_first_generation_once() {
+    for slot in Slot::ALL {
+        let mut s = State::default();
+        let owner = s.open_empty(slot).unwrap();
+        assert_eq!((owner.slot, owner.generation), (slot, 1));
+        assert!(s.line(slot).is_none());
+        assert_eq!(s.open_empty(slot), Err(Error::Stale));
+    }
 }

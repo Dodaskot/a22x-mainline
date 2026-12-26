@@ -158,7 +158,7 @@ fn pin_required(lock: u32) -> Option<&'static str> {
     .copied()
 }
 
-fn signal_percent(modem: &Props) -> Result<Option<u8>> {
+pub(crate) fn signal_percent(modem: &Props) -> Result<Option<u8>> {
     let Some(quality) = modem.get("SignalQuality") else {
         return Ok(None);
     };

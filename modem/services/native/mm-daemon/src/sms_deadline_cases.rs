@@ -67,7 +67,7 @@ fn suspend_before_or_during_sync_retires_the_prefix_but_keeps_the_later_deadline
 }
 
 #[test]
-fn suspension_inside_the_second_write_aborts_the_whole_queue_and_keeps_its_marker() {
+fn suspension_inside_the_second_write_aborts_the_whole_queue_without_stopping() {
     for slot in Slot::ALL {
         for delay in [0, 8_000_000_000] {
             let (mut w, mut b, mut io, jobs) = prefix(slot);
@@ -76,8 +76,10 @@ fn suspension_inside_the_second_write_aborts_the_whole_queue_and_keeps_its_marke
             io.after_write = Some(due + delay);
             advance(&mut w, &mut b, &mut io, due - 1);
             assert_eq!(io.deadlines, [due; 3]);
-            assert_eq!(io.settled, [1, 2]);
-            assert!(io.stopped && w.sms.uncertain(slot));
+            // The write went out, so the result is unknown, but the channel
+            // itself is sound: the marker is settled and nothing is stopped.
+            assert_eq!(io.settled, [1, 2, 3]);
+            assert!(!io.stopped && w.sms.uncertain(slot));
             assert_eq!(w.sms.uncertain_ticket(slot), b.unresolved());
             assert_eq!(w.operation_deadline(), None);
             assert_eq!(w.completed.len(), 2);

@@ -11,6 +11,10 @@ use std::fmt;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
 
+// The one address type of the service, see there.
+#[allow(dead_code)]
+#[path = "../../ims-core/src/address.rs"]
+mod address;
 mod state;
 mod wire;
 
@@ -118,6 +122,8 @@ pub enum End {
     InvalidMedia,
     Failed(u16),
     RuntimeError,
+    /// The INVITE never left the phone.
+    NotSent,
 }
 
 /// The worker adds its own outgoing command key. No SIP text is echoed here.
@@ -163,6 +169,7 @@ impl fmt::Display for Report {
                 End::MediaRefused => "ended failed:MediaRefused",
                 End::InvalidMedia => "ended failed:ValueError",
                 End::RuntimeError => "ended failed:RuntimeError",
+                End::NotSent => "ended failed:not-sent",
                 End::Failed(code) => return write!(f, "ended failed:{code}"),
             },
         })
@@ -241,8 +248,12 @@ pub enum Event<'a> {
     InvalidMedia,
     /// Result of preparing the call path and rechecking registration.
     Prepared(bool),
+    /// The owner proved that this copy of the INVITE never left the phone.
+    InviteNotSent,
     Response(Response<'a>),
     Request(Request<'a>),
+    /// A request whose offer cannot be negotiated. The call goes on.
+    Unacceptable(Request<'a>),
     MediaStarted(bool),
     Handoff(bool),
     Deregistered(bool),

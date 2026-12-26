@@ -26,6 +26,10 @@ fn secondary_port_is_a_fresh_non_registered_run_only() {
     for field in STATE.split_whitespace() {
         let (key, value) = field.split_once('=').unwrap();
         let other = if value == "0" { 1 } else { 0 };
+        // Any number of deep sleeps will do, see `port_ready`.
+        if key == "dpm_lost" {
+            continue;
+        }
         for corrupt in [
             STATE.replace(field, &format!("{key}={other}")),
             STATE.replace(field, ""),
@@ -52,6 +56,8 @@ struct TestPort {
     drift: fn(&mut Tick),
     refuse: Option<usize>,
     unknown: Option<usize>,
+    /// Readings of the result which the kernel defers (EAGAIN).
+    deferred_reads: u8,
 }
 
 impl TestPort {
@@ -113,6 +119,7 @@ impl TestPort {
             drift: |_| {},
             refuse: None,
             unknown: None,
+            deferred_reads: 0,
         }
     }
 
@@ -190,6 +197,10 @@ impl Port for TestPort {
         Ok(())
     }
     fn receive(&mut self) -> Result<Vec<u8>> {
+        if self.deferred_reads > 0 {
+            self.deferred_reads -= 1;
+            return Err(Error::InProgress);
+        }
         if self.replace_during_read {
             self.snapshot.evidence.crosscheck = Some(Observation::parse(READY_NO_DOMAINS).unwrap());
         }
@@ -948,5 +959,54 @@ fn replacing_the_primary_during_a_passive_wait_never_reads_or_emits_again() {
         assert_eq!(p.reserves, completed + 1);
         assert_eq!(p.claims, [(8_000_000, Some(3))]);
         assert!(!p.issued.contains(&Some(0)));
+    }
+}
+
+/// The start of image ej: SIM2's reply is there, but the kernel defers the
+/// reading (EAGAIN) while it updates the record. The start is put off and
+/// reported as postponed; MM goes on instead of ending with exit 73. A
+/// lost handoff (unknown result) still ends it, as before.
+#[test]
+fn a_deferred_reading_of_the_reply_puts_the_start_off_and_never_ends_mm() {
+    let (mut primary, service, contact, snapshot) = contact_tests::ready();
+    let mut port = TestPort::new();
+    port.contact = contact;
+    port.snapshot = snapshot;
+    let mut startup = Startup::default();
+    assert!(startup.admit(contact, |_| Ok(())).unwrap());
+    let mut job = port.begin().unwrap();
+    contact
+        .report(&mut primary, &service, Settings::Started)
+        .unwrap();
+    port.reply(1, 255, -1);
+    port.deferred_reads = 1;
+    let result = job.poll(
+        at(port.now),
+        &mut port,
+        &mut startup.normal,
+        &mut primary,
+        &service,
+    );
+    assert_eq!(result, Ok(false));
+    assert!(job.ended, "a deferred reading postpones the start");
+    // The same turn: a deferred reading is no cause to end MM.
+    assert!(stopped(&mut port, Error::InProgress).is_ok());
+    assert!(stopped(&mut port, Error::Aborted).is_err());
+}
+
+/// 24.12. in the morning: SIM2 on LTE, and its closed IMS session could not be
+/// opened again since 04:40. This one count was all that differed from the
+/// evening before: 40 deep sleeps of the phone.
+#[test]
+fn the_deep_sleep_of_the_phone_leaves_the_port_of_sim2_usable() {
+    const RUN: u64 = 8_000_000;
+    let ready = |text: &str| crate::profiles::working_port(text.as_bytes(), RUN);
+    assert!(ready(STATE));
+    assert!(STATE.contains("dpm_lost=0 "));
+    assert!(ready(&STATE.replace("dpm_lost=0 ", "dpm_lost=40 ")));
+    for fault in ["d17q_seq1", "d17q_bad0", "sms_bad", "d17d_lost"] {
+        let text = STATE.replace(&format!("{fault}=0 "), &format!("{fault}=1 "));
+        assert_ne!(text, STATE, "{fault}");
+        assert!(!ready(&text), "{fault}");
     }
 }

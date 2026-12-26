@@ -34,7 +34,13 @@ use std::fs::File;
 
 const CHECK_NS: u64 = 250_000_000;
 const STOP_POLL_NS: u64 = 20_000_000;
+/// While a headset has the call. Nobody hears anything after the helper.
+const LINKED_NS: u64 = 100_000_000;
+/// For one attempt to clean up without a call. The next one comes later.
+const CLEAN_NS: u64 = 4_000_000_000;
 const REAP_NS: u64 = 1_000_000_000;
+/// A voice which has not reported yet is asked often, but not for ever.
+const READY_NS: u64 = 15_000_000_000;
 const SELECTED_RUNTIME: &str = "/run/a22x-selected";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -138,11 +144,18 @@ struct Dispute {
     before: Option<Stamp>,
 }
 
+struct Ringback {
+    publication: Ticket,
+    voice: Option<Session>,
+    tone: files::Tone,
+}
+
 pub struct AudioIo {
     voice: Program,
     inhibit: Program,
     sink: File,
     speech: Option<Process>,
+    speech_since: u64,
     wake: Option<Process>,
     owner: Option<Binding>,
     // Generation and last core effect sequence, retained across SIM turns.
@@ -154,8 +167,15 @@ pub struct AudioIo {
     dispute: Option<Dispute>,
     rejected_removal: Option<(Ticket, u64, Publication)>,
     hfp: Option<Release>,
+    /// The last voice helper was killed or has failed.
+    unclean: bool,
+    cleaner: Option<Process>,
+    cleanings: u32,
+    clean_at: u64,
     last_token: u64,
     confirmed_control: Option<Control>,
+    ringback: Option<Ringback>,
+    terminal: bool,
     // Drop the writer lock only after both Process values have been dropped.
     files: Files,
 }
@@ -195,6 +215,7 @@ impl AudioIo {
             inhibit,
             sink: config.sink,
             speech: None,
+            speech_since: 0,
             wake: None,
             owner: None,
             seen: [(0, 0); 2],
@@ -205,8 +226,14 @@ impl AudioIo {
             dispute: None,
             rejected_removal: None,
             hfp: None,
+            unclean: false,
+            cleaner: None,
+            cleanings: 0,
+            clean_at: 0,
             last_token: 0,
             confirmed_control: None,
+            ringback: None,
+            terminal: false,
         })
     }
 
@@ -227,7 +254,8 @@ impl AudioIo {
     /// Clearing public Bluetooth flags cannot settle an outstanding token.
     /// Both a live owner and its final status can still owe route release.
     pub fn local_route_ready(&self) -> bool {
-        self.stop.is_none()
+        !self.terminal
+            && self.stop.is_none()
             && self.hfp.is_none()
             && self.rejected_removal.is_none()
             && self.uncertain().is_none()
@@ -288,6 +316,10 @@ impl AudioIo {
         if self.pending_release() != Some(release) {
             return Err(Error::Stale);
         }
+        // Its last step switches the driver off, after the word.
+        if self.cleaner.is_some() {
+            return Err(Error::Uncertain);
+        }
         if !self
             .files
             .status(release.token)?
@@ -296,12 +328,33 @@ impl AudioIo {
             return Err(Error::Uncertain);
         }
         self.hfp = None;
+        (self.cleanings, self.clean_at) = (0, 0);
         Ok(())
+    }
+
+    /// The last helper was killed with the end of its call, and the next call
+    /// can be one of the other SIM, which waits for this word. The caller
+    /// checks core.quiescent() and asks again with every turn.
+    pub fn clean(&mut self, now: u64) {
+        let Some(release) = self.pending_release().filter(|_| self.stop.is_none()) else {
+            return;
+        };
+        if let Some(cleaner) = self.cleaner.as_mut() {
+            // Dropping it kills and reaps one which does not end.
+            if cleaner.exited() != Ok(false) || now >= self.clean_at {
+                self.cleaner = None;
+            }
+        } else if now >= self.clean_at {
+            self.clean_at = now.saturating_add(CLEAN_NS << self.cleanings.min(6));
+            self.cleanings += 1;
+            let (session, token) = (release.session, release.token);
+            self.cleaner = self.voice.clean(session, &self.sink, token).ok();
+        }
     }
 
     /// The caller checks core.quiescent() before transferring the shared lease.
     pub fn release(&mut self, binding: Binding) -> Result<()> {
-        if self.owner != Some(binding) {
+        if self.terminal || self.owner != Some(binding) {
             return Err(Error::Stale);
         }
         if self.pending_release().is_some() {
@@ -324,7 +377,8 @@ impl AudioIo {
     fn admit(&mut self, binding: Binding, serial: u64, now: u64, effect: &Effect) -> Result<()> {
         let ticket = effect.ticket;
         let (generation, sequence) = self.seen[binding.slot as usize];
-        if binding != ticket.binding()
+        if self.terminal
+            || binding != ticket.binding()
             || binding.generation == 0
             || binding.generation < generation
             || (binding.generation == generation && ticket.sequence() <= sequence)
@@ -378,16 +432,14 @@ impl AudioIo {
             Command::Ringback(on) => {
                 outcome = self.publish(ticket, serial, Publication::Tone(on))?;
             }
-            Command::Start(session) => {
+            Command::Start(session) | Command::PrepareReceive { session, .. } => {
+                let prepare = matches!(effect.command, Command::PrepareReceive { .. });
                 if session.start != ticket || self.session(session.helper).is_some() {
                     return Err(Error::Busy);
                 }
                 self.files.check()?;
                 let program = match session.helper {
                     Helper::Voice => {
-                        if self.hfp.is_some() {
-                            return Err(Error::Uncertain);
-                        }
                         if !self.files.local_control(self.confirmed_control)? {
                             return Err(Error::WrongState);
                         }
@@ -395,9 +447,54 @@ impl AudioIo {
                     }
                     Helper::Inhibit => &self.inhibit,
                 };
-                let child = program.start(session, &self.sink)?;
+                // Only the helper itself can put the mixer right. A request
+                // whose owner is gone passes to its successor.
+                if session.helper == Helper::Voice {
+                    self.cleaner = None;
+                }
+                let open = self.hfp.map(|release| release.token);
+                let left = open
+                    .or(self.unclean.then_some(0))
+                    .filter(|_| session.helper == Helper::Voice);
+                let child = program.start(session, &self.sink, prepare, left)?;
+                if session.helper == Helper::Voice {
+                    self.unclean = false;
+                    if let Some(release) = self.hfp.as_mut() {
+                        release.session = session;
+                    }
+                }
+                // On an initial RingingOut roster the core publishes the
+                // tone immediately before starting the matching voice.
+                if session.helper == Helper::Voice && !prepare {
+                    if let Some(r) = self.ringback.as_mut().filter(|r| {
+                        r.voice.is_none()
+                            && r.publication.binding() == binding
+                            && r.publication.sequence().checked_add(1) == Some(ticket.sequence())
+                    }) {
+                        r.voice = Some(session);
+                    }
+                }
                 *self.child_mut(session.helper) = Some(child);
                 self.last_poll = now_ns;
+                if session.helper == Helper::Voice {
+                    self.speech_since = now_ns;
+                }
+            }
+            Command::ActivateReceive(session) => {
+                if session.helper != Helper::Voice
+                    || self.session(Helper::Voice) != Some(session)
+                    || session.start.binding() != binding
+                {
+                    return Err(Error::Stale);
+                }
+                self.files.check()?;
+                let open = self.hfp.map(|release| release.token);
+                if open != self.process(session)?.left.filter(|_| open.is_some())
+                    || !self.files.local_control(self.confirmed_control)?
+                {
+                    return Err(Error::WrongState);
+                }
+                self.process(session)?.activate()?;
             }
             Command::Stop { session, grace_ms } => {
                 let allowed = match session.helper {
@@ -455,6 +552,9 @@ impl AudioIo {
             if token == 0 || child.exited()? {
                 return Err(Error::WrongState);
             }
+            if child.token.is_none() && self.hfp.is_some() {
+                return Err(Error::Busy);
+            }
             if ctl.bt_release.is_some() && (child.token != Some(token) || self.hfp.is_none()) {
                 return Err(Error::Stale);
             }
@@ -505,6 +605,11 @@ impl AudioIo {
     }
 
     fn publish(&mut self, ticket: Ticket, serial: u64, op: Publication) -> Result<Outcome> {
+        if matches!(op, Publication::Tone(_)) {
+            // Neither a failed write nor later content-only reconciliation
+            // can grant a terminal right to remove this pathname.
+            self.ringback = None;
+        }
         let commit = match self.files.publish(op, serial) {
             Ok(commit) => commit,
             Err(error) => {
@@ -517,7 +622,14 @@ impl AudioIo {
         // A failed post-publication sync can still have exposed a new token.
         self.track_token(op, serial);
         match commit {
-            Commit::Done => {
+            Commit::Done(tone) => {
+                if let Some(tone) = tone {
+                    self.ringback = Some(Ringback {
+                        publication: ticket,
+                        voice: self.session(Helper::Voice),
+                        tone,
+                    });
+                }
                 if let Publication::Control(ctl) = op {
                     self.confirmed_control = ctl;
                 }
@@ -586,7 +698,7 @@ impl AudioIo {
             .as_ref()
             .filter(|p| p.session == session)
             .ok_or(Error::Stale)?;
-        let Some(token) = child.token else {
+        let Some(token) = child.token.or(child.left) else {
             return Ok(None);
         };
         let status = self.files.status(token)?;
@@ -596,12 +708,61 @@ impl AudioIo {
         Ok(status)
     }
 
+    /// The modem has confirmed the speech channel of this very helper, and
+    /// nobody is ending it.
+    pub fn speech_ready(&self, session: Session) -> bool {
+        self.stop.is_none()
+            && self
+                .speech
+                .as_ref()
+                .is_some_and(|p| p.session == session && p.ready())
+    }
+
     fn finish(&mut self, session: Session) -> Option<String> {
         // Obtain the last generation-bound sample after reap, before removing
         // the session. Invalid inputs are passed to the core as missing.
         let status = self.bluetooth_status(session).ok().flatten();
+        if session.helper == Helper::Voice {
+            self.unclean = self.speech.as_ref().is_some_and(|p| !p.clean);
+        }
         *self.child_mut(session.helper) = None;
         status
+    }
+
+    /// Terminal path for the still-admitted MM owner. Never completes an
+    /// audio-core ticket, reconciles external effects or releases a lease.
+    /// The caller must exit on success and on failure alike.
+    pub fn finish_local_ringback(
+        &mut self,
+        voice: Session,
+        mut permitted: impl FnMut() -> bool,
+    ) -> Result<()> {
+        let binding = voice.start.binding();
+        if self.owner != Some(binding)
+            || voice.helper != Helper::Voice
+            || self.session(Helper::Voice) != Some(voice)
+            || !self.local_route_ready()
+            || self.confirmed_control.is_some()
+        {
+            return Err(Error::Stale);
+        }
+        let ring = self
+            .ringback
+            .take()
+            .filter(|r| r.voice == Some(voice) && r.publication.binding() == binding)
+            .ok_or(Error::Stale)?;
+        self.terminal = true;
+        let files = &self.files;
+        self.speech.as_mut().ok_or(Error::Stale)?.finish_voice(|| {
+            if !permitted() {
+                return Err(Error::Stale);
+            }
+            files.check_tone(&ring.tone)
+        })?;
+        if !permitted() {
+            return Err(Error::Stale);
+        }
+        files.finish_tone(ring.tone)
     }
 
     pub fn deadline_ns(&self) -> Option<u64> {
@@ -611,14 +772,27 @@ impl AudioIo {
                     .min(self.last_poll.saturating_add(STOP_POLL_NS)),
             );
         }
+        if self.pending_release().is_some() {
+            return Some(match self.cleaner {
+                Some(_) => self.last_poll.saturating_add(LINKED_NS),
+                None => self.clean_at.max(self.last_poll.saturating_add(LINKED_NS)),
+            });
+        }
+        let waits = self.speech.as_ref().is_some_and(Process::may_report)
+            && self.now < self.speech_since.saturating_add(READY_NS);
+        let pause = match self.hfp {
+            _ if waits => STOP_POLL_NS,
+            Some(_) => LINKED_NS,
+            None => CHECK_NS,
+        };
         (self.speech.is_some() || self.wake.is_some())
-            .then_some(self.last_poll.saturating_add(CHECK_NS))
+            .then_some(self.last_poll.saturating_add(pause))
     }
 
     /// Nonblocking reap. A timeout authorizes one forced termination of the
     /// same owned process, never a repeated TERM or a second launch.
     pub fn poll(&mut self, now_ns: u64) -> Result<Option<Notice>> {
-        if now_ns < self.now {
+        if self.terminal || now_ns < self.now {
             return Err(Error::Stale);
         }
         self.now = now_ns;
@@ -647,6 +821,9 @@ impl AudioIo {
                 status,
             })));
         }
+        if let Some(voice) = self.speech.as_mut() {
+            voice.listen();
+        }
         for helper in [Helper::Voice, Helper::Inhibit] {
             if let Some(child) = self.child_mut(helper).as_mut() {
                 if child.exited()? {
@@ -670,6 +847,64 @@ mod tests {
     use a22x_audio_core::{Request, State};
     use a22x_telephony::subscription::Slot;
     use std::{fs, os::unix::fs::MetadataExt};
+
+    #[test]
+    fn an_unknown_tone_cannot_gain_ownership_from_readback() {
+        use a22x_audio_core::{Bearer, Call, Calls, Phase, RINGBACK};
+        use a22x_telephony::{
+            backend::Backend,
+            subscription::{Line, LineState, Selection},
+        };
+        use std::num::NonZeroU32;
+        let temp = dir::Temp::new();
+        temp.program(b"\x7fELF");
+        let mut io = AudioIo::open(temp.config()).unwrap();
+        let owner = Binding {
+            slot: Slot::One,
+            generation: 1,
+        };
+        let mut backend = Backend::new(NonZeroU32::MIN);
+        backend
+            .update_line(Line {
+                owner,
+                state: LineState::Home,
+            })
+            .unwrap();
+        let call = Call {
+            id: backend
+                .create_call(Selection::Explicit(owner.slot), "0".into())
+                .unwrap(),
+            bearer: Bearer::Ims,
+            phase: Phase::RingingOut,
+            closing: false,
+        };
+        let mut core = State::new(owner);
+        let ring = core
+            .observe(
+                owner,
+                1,
+                Event::Calls(Calls {
+                    list: &[call],
+                    volte_path: Some(call.id),
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+            .effect
+            .unwrap();
+        assert!(matches!(ring.command, Command::Ringback(true)));
+        io.files.fail_sync_once = true;
+        let lost = io.execute(&ring, 1).unwrap().unwrap();
+        assert_eq!(lost.outcome, Outcome::Unknown);
+        assert!(io.ringback.is_none());
+        assert_eq!(fs::read_to_string(temp.0.join(TONE)).unwrap(), RINGBACK);
+        assert!(matches!(
+            io.reconcile(owner, lost.io_serial),
+            Ok(Event::Reconciled { applied: true, .. })
+        ));
+        assert!(io.ringback.is_none());
+        assert!(temp.0.join(TONE).exists());
+    }
 
     #[test]
     fn lost_sync_confirmation_is_not_replayed() {

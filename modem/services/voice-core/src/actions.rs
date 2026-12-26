@@ -4,6 +4,11 @@ use a22x_telephony::{
     subscription::{LineState, Selection},
 };
 
+/// Without a card some more numbers count, as on every phone.
+fn help_number(backend: &Backend, owner: Binding, number: &str) -> bool {
+    wire::emergency(number, backend.line(owner.slot).state != LineState::Absent)
+}
+
 impl State {
     /// Validate the exact unacknowledged CS write against the current owner,
     /// roster and gate. The transport must consume it once and journal it.
@@ -104,10 +109,20 @@ impl State {
             if self.binding.is_some() || self.flight.is_some() {
                 return Err(Error::InProgress);
             }
-            if !self.gate.available() || !self.route(binding, &number, true) {
+            let help =
+                (self.gate.flight || self.gate.limited) && help_number(backend, binding, &number);
+            let ahead = (help || self.gate.moving)
+                && backend.line(binding.slot).state == LineState::Searching
+                || help && backend.helps(binding);
+            // Which way it goes is asked at its Start.
+            if !self.gate.available() || !ahead && !self.route(binding, &number, true) {
                 return Err(Error::WrongState);
             }
-            let id = backend.create_call(Selection::Explicit(binding.slot), number)?;
+            let id = if ahead {
+                backend.create_ahead(binding, number)?
+            } else {
+                backend.create_call(Selection::Explicit(binding.slot), number)?
+            };
             self.sync(backend)?;
             return Ok(Intent::Created(id));
         }
@@ -167,8 +182,9 @@ impl State {
                 // A definite admission failure releases the draft before any
                 // ticket. An attempted handoff or an IMS-owned call never does.
                 let number = &backend.object(id)?.number;
+                let help = self.helping(backend, binding, number);
                 if (!self.gate.available()
-                    || !backend.line(binding.slot).state.registered()
+                    || !(backend.line(binding.slot).state.registered() || help)
                     || !self.route(binding, number, true))
                     && !self.gate.ims_owns_voice
                     && l.attempt.is_none()
@@ -358,6 +374,13 @@ impl State {
         Ok((origin, ring))
     }
 
+    /// This line has no network, and none is there. The number is for help.
+    fn helping(&self, backend: &Backend, owner: Binding, number: &str) -> bool {
+        self.gate.limited
+            && (backend.line(owner.slot).state == LineState::Searching || backend.helps(owner))
+            && help_number(backend, owner, number)
+    }
+
     pub(super) fn direct(
         &mut self,
         backend: &mut Backend,
@@ -375,7 +398,14 @@ impl State {
                 backend.begin_cs_answer(origin, ring.sequence, ring.observed_ns, self.now)?;
             return self.submit(backend, ticket, serial, delete, replied);
         }
-        match backend.begin(id, action, self.now)? {
+        let help =
+            action == Action::Start && self.helping(backend, owner, &backend.object(id)?.number);
+        let start = if help {
+            backend.begin_ahead(id, self.now)?
+        } else {
+            backend.begin(id, action, self.now)?
+        };
+        match start {
             Start::Submit(ticket) => self.submit(backend, ticket, serial, delete, replied),
             Start::AlreadyStarted => Ok(Intent::Noop),
         }

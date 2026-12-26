@@ -3,7 +3,7 @@ use crate::{
     Config, Dns64, Error, Lane, Primary, Session, Setting, Slot, Status,
 };
 use a22x_bearer_core::FastV4Epoch;
-use a22x_network_core::{data_choice, data_owner};
+use a22x_network_core::{data_choice, data_owner, stand_in};
 use std::fs::File;
 
 const STATE_BYTES: usize = 8192;
@@ -18,6 +18,8 @@ pub struct Snapshot {
     pub lane: Option<Lane>,
     pub selected: Option<Slot>,
     pub explicit: Option<Slot>,
+    /// The only card stands in for the absent one which the user chose.
+    pub stand_in: bool,
     pub owner: Option<Slot>,
     pub radio_on: bool,
     pub mobile_enabled: bool,
@@ -31,8 +33,11 @@ pub struct Snapshot {
 
 impl Snapshot {
     /// Preserve the distinction between absent, invalid, and explicit choices.
+    /// Always the stored one, also while another card stands in.
     pub fn setting(&self) -> Setting<'static> {
         match (self.explicit, self.selected) {
+            (Some(Slot::One), Some(Slot::One)) if self.stand_in => Setting::Text("2"),
+            (Some(Slot::Two), Some(Slot::Two)) if self.stand_in => Setting::Text("1"),
             (Some(Slot::One), Some(Slot::One)) => Setting::Text("1"),
             (Some(Slot::Two), Some(Slot::Two)) => Setting::Text("2"),
             (None, Some(Slot::One)) => Setting::Missing,
@@ -52,6 +57,7 @@ impl Snapshot {
 pub(super) struct Observation {
     pub view: Snapshot,
     pub lane: Option<Stamp>,
+    pub primary_apn: PrimaryActivation,
     pub choice: Option<Stamp>,
     markers: [Option<Stamp>; 2],
     alias: Option<Stamp>,
@@ -67,6 +73,50 @@ impl Observation {
         next.view.now_ns = self.view.now_ns;
         next.view.monotonic_ms = self.view.monotonic_ms;
         self == next
+    }
+}
+
+/// Sequence numbers of the current service, owner and both card trackers.
+/// A capable transport without a complete pair cannot accept a name.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum PrimaryActivation {
+    Legacy,
+    Unavailable,
+    Pair([u64; 6]),
+}
+
+impl PrimaryActivation {
+    fn parse(raw: &str) -> Result<Self, Error> {
+        let mut features = raw
+            .split_whitespace()
+            .filter_map(|s| s.strip_prefix("apn0="));
+        let value = match (features.next(), features.next()) {
+            (None, None) => return Ok(Self::Legacy),
+            (Some("1"), None) => return Ok(Self::Unavailable),
+            (Some(value), None) => value.strip_prefix("1/").ok_or(Error::Protocol)?,
+            _ => return Err(Error::Protocol),
+        };
+        let mut parts = value.split('/');
+        let mut pair = [0u64; 6];
+        for field in &mut pair {
+            let part = parts.next().ok_or(Error::Protocol)?;
+            if !(1..=20).contains(&part.len())
+                || part.starts_with('0')
+                || !part.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(Error::Protocol);
+            }
+            *field = part.parse().map_err(|_| Error::Protocol)?;
+        }
+        if parts.next().is_some()
+            || pair.contains(&u64::MAX)
+            || pair[1] > u32::MAX as u64
+            || pair[2] > pair[3]
+            || pair[4] > pair[5]
+        {
+            return Err(Error::Protocol);
+        }
+        Ok(Self::Pair(pair))
     }
 }
 
@@ -90,6 +140,8 @@ pub(super) struct Sources {
     state: Identity,
     lane: Option<Identity>,
     interface: Option<Interface>,
+    /// The one card in the phone, when the other slot is known to be empty.
+    pub only: Option<Slot>,
 }
 
 fn pinned(dir: &Directory, node: Node, id: Option<Identity>) -> Result<Option<Stamp>, Error> {
@@ -151,6 +203,7 @@ impl Sources {
             state,
             lane,
             interface,
+            only: None,
         })
     }
 
@@ -171,14 +224,15 @@ impl Sources {
         Ok((parsed, FastV4Epoch::parse(raw, monotonic_ms)))
     }
 
-    fn lane(&self) -> Result<Option<(Stamp, Lane)>, Error> {
+    fn lane(&self) -> Result<Option<(Stamp, Lane, PrimaryActivation)>, Error> {
         let Some(stamp) = pinned(&self.sms, Node::Lane, self.lane)? else {
             return Ok(None);
         };
         let mut buf = [0; LANE_BYTES];
         let raw = record(&self.sms, Node::Lane, stamp, &mut buf)?;
         let lane = Lane::parse(raw).ok_or(Error::Protocol)?;
-        Ok(Some((stamp, lane)))
+        let primary_apn = PrimaryActivation::parse(raw)?;
+        Ok(Some((stamp, lane, primary_apn)))
     }
 
     fn choice(&self, stamp: Option<Stamp>) -> Result<Setting<'static>, Error> {
@@ -239,7 +293,8 @@ impl Sources {
         let markers = self.markers()?;
         let choice = self.settings.probe(Node::Choice)?;
         let file = self.choice(choice)?;
-        let selected = data_choice(file);
+        let stand_in = stand_in(file, self.only);
+        let selected = stand_in.or_else(|| data_choice(file));
         let first_lane = self.lane()?;
         let (status, before) = self.status(monotonic_ms)?;
         let mut buf = [0; ALIAS_BYTES];
@@ -275,12 +330,13 @@ impl Sources {
             .map(|s| Session::from_alias(s, before, after))
             .transpose()
             .map_err(|_| Error::Protocol)?;
-        let lane = first_lane.map(|(_, l)| l);
+        let lane = first_lane.map(|(_, l, _)| l);
         Ok(Observation {
             view: Snapshot {
                 lane,
                 selected,
-                explicit: file.explicit(),
+                explicit: stand_in.or_else(|| file.explicit()),
+                stand_in: stand_in.is_some(),
                 owner: data_owner(lane, selected),
                 radio_on: markers[0].is_none(),
                 mobile_enabled: markers[1].is_none(),
@@ -290,7 +346,8 @@ impl Sources {
                 monotonic_ms,
                 now_ns,
             },
-            lane: first_lane.map(|(stamp, _)| stamp),
+            lane: first_lane.map(|(stamp, _, _)| stamp),
+            primary_apn: first_lane.map_or(PrimaryActivation::Legacy, |(_, _, feature)| feature),
             choice,
             markers,
             alias,

@@ -194,6 +194,13 @@ impl Pair {
             dir,
         }
     }
+    pub fn reopen(&mut self, i: usize) -> Result<(), Error> {
+        let b = self.owners[i];
+        self.service.attach(b, self.dir.config(), boot())?;
+        self.t[i] = Track::new();
+        self.ports.0[i] = Fake::new(b);
+        Ok(())
+    }
     pub fn reattach(&mut self, i: usize) -> Result<(), Error> {
         let old = self.owners[i];
         let b = Binding {
@@ -270,6 +277,11 @@ impl Pair {
             Publish(EventKind::MultiReady) => {
                 t.mark("multi");
                 t.mark(&format!("enabled-{}", n.serial.unwrap()));
+            }
+            // The sound of a call belongs to a line which is still open.
+            Publish(EventKind::Media(_)) => {
+                assert!(n.serial.is_none() && n.operation.is_none());
+                assert!(!t.exit, "the sound of a closed line");
             }
             Ussi(client::UssiEvent::Ready { cookie: 9, .. }) => t.mark("ussi"),
             Ussi(client::UssiEvent::Error {

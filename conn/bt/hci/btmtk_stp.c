@@ -7,7 +7,10 @@
  * plain H4 frames, so this only powers the function through WMT and moves
  * H4 frames between STP and hci_core.
  */
+#include <linux/io.h>
 #include <linux/module.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/skbuff.h>
 #include <linux/workqueue.h>
 #include <linux/unaligned.h>
@@ -25,11 +28,80 @@ struct btmtk_stp {
 	struct sk_buff *rx_skb;		/* frame being reassembled */
 	unsigned int rx_need;		/* bytes still missing for the current stage */
 	bool rx_in_hdr;
+	struct delayed_work voice_work;
+	void __iomem *voice_ctl;	/* packet indicator shared with mtk-btcvsd */
 	u8 rx_buf[BTMTK_STP_RXBUF];
 	u8 tx_buf[HCI_MAX_FRAME_SIZE + 1];
 };
 
 static struct btmtk_stp *g_bt;
+
+/*
+ * The controller raises BTMTK_VOICE_IRQ for every voice packet and does not
+ * sleep before the host has taken it back, which only the interrupt handler of
+ * mtk-btcvsd does. When the sound is closed before the voice link (1.3 s,
+ * usual at the end of a call), that interrupt is masked, the last packet stays
+ * unanswered, and the controller keeps itself and the 26 MHz clock on until it
+ * is switched off. So answer it here once the last voice link is gone. Bits as
+ * in mtk-btcvsd (BT_CVSD_CLEAR).
+ */
+#define BTMTK_VOICE_IRQ		BIT(31)
+#define BTMTK_VOICE_CLEAR	(BTMTK_VOICE_IRQ | GENMASK(24, 21))
+#define BTMTK_VOICE_ASLEEP	0xdeadfeed	/* read while the controller sleeps */
+#define BTMTK_VOICE_DELAY_MS	100		/* the core has seen the event by then */
+
+static bool btmtk_stp_voice_left(u32 ctl)
+{
+	return ctl != BTMTK_VOICE_ASLEEP && (ctl & BTMTK_VOICE_IRQ);
+}
+
+static void btmtk_stp_voice_work(struct work_struct *work)
+{
+	struct btmtk_stp *bt = container_of(work, struct btmtk_stp, voice_work.work);
+	u32 ctl;
+
+	/* Another voice link: its own end comes here again. */
+	if (hci_conn_num(bt->hdev, SCO_LINK))
+		return;
+	ctl = readl(bt->voice_ctl);
+	if (!btmtk_stp_voice_left(ctl))
+		return;
+	writel(ctl & ~BTMTK_VOICE_CLEAR, bt->voice_ctl);
+	bt_dev_info(bt->hdev, "answered the last voice packet (0x%08x)", ctl);
+}
+
+/*
+ * Before the core gets the event: it still counts the link that has ended. Also
+ * when one was set up or refused: the work may have left the bit because of it.
+ */
+static void btmtk_stp_voice_event(struct btmtk_stp *bt, const struct sk_buff *skb)
+{
+	if (bt->voice_ctl && hci_skb_pkt_type(skb) == HCI_EVENT_PKT && skb->len &&
+	    (skb->data[0] == HCI_EV_DISCONN_COMPLETE ||
+	     skb->data[0] == HCI_EV_SYNC_CONN_COMPLETE) &&
+	    hci_conn_num(bt->hdev, SCO_LINK))
+		mod_delayed_work(system_percpu_wq, &bt->voice_work,
+				 msecs_to_jiffies(BTMTK_VOICE_DELAY_MS));
+}
+
+/* The registers belong to the sound driver: its node says where they are. */
+static void __iomem *btmtk_stp_voice_map(void)
+{
+	struct device_node *np;
+	struct resource res;
+	void __iomem *ctl = NULL;
+	u32 offset;
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,mtk-btcvsd-snd");
+	if (!np)
+		return NULL;
+	if (of_device_is_available(np) && !of_address_to_resource(np, 0, &res) &&
+	    !of_property_read_u32_index(np, "mediatek,offset", 4, &offset) &&
+	    IS_ALIGNED(offset, 4) && resource_size(&res) >= 4 && offset <= resource_size(&res) - 4)
+		ctl = ioremap(res.start + offset, 4);
+	of_node_put(np);
+	return ctl;
+}
 
 /* the factory address lives in nvdata (APCFG/APRDEB/BT_Addr), not in the chip */
 static char *bdaddr;
@@ -39,6 +111,24 @@ MODULE_PARM_DESC(bdaddr, "public BD address, e.g. 00:11:22:33:44:55");
 static bool dump;
 module_param(dump, bool, 0644);
 MODULE_PARM_DESC(dump, "hex-dump raw STP rx/tx chunks");
+
+static bool radio = true;
+module_param(radio, bool, 0644);
+MODULE_PARM_DESC(radio, "send the stock radio and transmit power settings at power on");
+
+/*
+ * The packet types, latency and retransmission effort of a voice link, as
+ * in the HCI command. Zero keeps what the host asked for.
+ */
+static ushort esco_types;
+module_param(esco_types, ushort, 0644);
+MODULE_PARM_DESC(esco_types, "packet types of a voice link, 0 keeps the request");
+static ushort esco_latency;
+module_param(esco_latency, ushort, 0644);
+MODULE_PARM_DESC(esco_latency, "maximum latency of a voice link in ms, 0 keeps the request");
+static ushort esco_effort;
+module_param(esco_effort, ushort, 0644);
+MODULE_PARM_DESC(esco_effort, "retransmission effort plus one, 0 keeps the request");
 
 static unsigned int btmtk_hdr_len(u8 type)
 {
@@ -113,6 +203,7 @@ static void btmtk_stp_rx(struct btmtk_stp *bt, const u8 *data, int len)
 				continue;
 		}
 		bt->hdev->stat.byte_rx += bt->rx_skb->len;
+		btmtk_stp_voice_event(bt, bt->rx_skb);
 		hci_recv_frame(bt->hdev, bt->rx_skb);
 		bt->rx_skb = NULL;
 	}
@@ -160,6 +251,7 @@ static int btmtk_stp_close(struct hci_dev *hdev)
 
 	mtk_wcn_stp_register_event_cb(BT_TASK_INDX, NULL);
 	cancel_work_sync(&bt->rx_work);
+	cancel_delayed_work_sync(&bt->voice_work);	/* no register of a block without power */
 	kfree_skb(bt->rx_skb);
 	bt->rx_skb = NULL;
 	mtk_wcn_wmt_func_off(WMTDRV_TYPE_BT);
@@ -221,6 +313,28 @@ static int btmtk_stp_fake_cmd(struct hci_dev *hdev, struct sk_buff *skb)
  * Ownership of @skb: freed here on success only. On a negative return
  * hci_send_frame() frees it, so error paths must leave it alone.
  */
+/* Change the copy that goes to the controller, never the request itself. */
+static void btmtk_stp_voice_link(u8 *frame, unsigned int len)
+{
+	struct hci_cp_enhanced_setup_sync_conn *cp;
+	ushort types = READ_ONCE(esco_types), latency = READ_ONCE(esco_latency);
+	ushort effort = READ_ONCE(esco_effort);
+
+	if (len != 1 + HCI_COMMAND_HDR_SIZE + sizeof(*cp) || frame[0] != HCI_COMMAND_PKT ||
+	    get_unaligned_le16(frame + 1) != HCI_OP_ENHANCED_SETUP_SYNC_CONN)
+		return;
+	cp = (void *)(frame + 1 + HCI_COMMAND_HDR_SIZE);
+	/* An ordinary CVSD link has its own table of fallbacks. */
+	if (cp->tx_coding_format.id == 0x02)
+		return;
+	if (types)
+		put_unaligned_le16(types, &cp->pkt_type);
+	if (latency)
+		put_unaligned_le16(latency, &cp->max_latency);
+	if (effort)
+		cp->retrans_effort = effort - 1;
+}
+
 static int btmtk_stp_send(struct hci_dev *hdev, struct sk_buff *skb)
 {
 	struct btmtk_stp *bt = hci_get_drvdata(hdev);
@@ -233,6 +347,7 @@ static int btmtk_stp_send(struct hci_dev *hdev, struct sk_buff *skb)
 		return -EMSGSIZE;
 	bt->tx_buf[0] = hci_skb_pkt_type(skb);
 	skb_copy_bits(skb, 0, bt->tx_buf + 1, skb->len);
+	btmtk_stp_voice_link(bt->tx_buf, len);
 
 	if (dump)
 		print_hex_dump(KERN_INFO, "btstp tx: ", DUMP_PREFIX_OFFSET, 16, 1,
@@ -282,6 +397,46 @@ static int btmtk_stp_setup(struct hci_dev *hdev)
 	return btmtk_stp_set_bdaddr(hdev, &ba);
 }
 
+/*
+ * What the stock library sends to an MT6833 with an MT6631 at every power on,
+ * in its order: Set_Radio, Set_Radio_Total, Set_TX_Power_Offset. The values
+ * are the same for every phone of this model (the stock defaults and BT_Addr
+ * of nvdata agree), so nothing here belongs to one unit. Without them the
+ * controller stays at the power of its own firmware. A refusal leaves
+ * Bluetooth working as before.
+ */
+static void btmtk_stp_radio(struct hci_dev *hdev)
+{
+	static const u8 level[8] = { 0x07, 0, 0, 0, 0x05, 0x07, 0, 0 };
+	static const u8 offset[0x60];
+	u8 total[0xff];
+	const struct {
+		u16 opcode;
+		u8 len;
+		const void *data;
+	} steps[] = {
+		{ 0xfc79, sizeof(level), level },
+		{ 0xfc2d, sizeof(total), total },
+		{ 0xfc93, sizeof(offset), offset },
+	};
+	struct sk_buff *skb;
+	int i, status;
+
+	memset(total, 0xff, sizeof(total));
+	total[0] = 0;
+	for (i = 0; i < ARRAY_SIZE(steps); i++) {
+		skb = __hci_cmd_sync(hdev, steps[i].opcode, steps[i].len, steps[i].data,
+				     HCI_INIT_TIMEOUT);
+		if (IS_ERR(skb)) {
+			status = PTR_ERR(skb);
+		} else {
+			status = skb->len ? skb->data[0] : 0;
+			kfree_skb(skb);
+		}
+		bt_dev_info(hdev, "radio setting %04x: %d", steps[i].opcode, status);
+	}
+}
+
 static int btmtk_stp_post_init(struct hci_dev *hdev)
 {
 	/*
@@ -295,6 +450,9 @@ static int btmtk_stp_post_init(struct hci_dev *hdev)
 	static const u8 sleep_params[] = { 0x03, 0x04, 0, 0, 0, 0, 0 };
 	struct sk_buff *skb;
 	int err;
+
+	if (radio)
+		btmtk_stp_radio(hdev);
 
 	skb = __hci_cmd_sync(hdev, 0xfc7a, sizeof(sleep_params), sleep_params,
 			     HCI_INIT_TIMEOUT);
@@ -319,6 +477,7 @@ static int __init btmtk_stp_init(void)
 	if (!bt)
 		return -ENOMEM;
 	INIT_WORK(&bt->rx_work, btmtk_stp_rx_work);
+	INIT_DELAYED_WORK(&bt->voice_work, btmtk_stp_voice_work);
 
 	hdev = hci_alloc_dev();
 	if (!hdev) {
@@ -337,11 +496,27 @@ static int __init btmtk_stp_init(void)
 	hdev->post_init = btmtk_stp_post_init;
 	/* WMT function-off also discards the programmed factory address. */
 	hci_set_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
+	/*
+	 * The HCI core sends commands from its PM_SUSPEND_PREPARE notifier. Each
+	 * one wakes the chip through STP, whose power management then holds the
+	 * "MT662x" wakeup source, after user space has written wakeup_count: the
+	 * suspend was refused every time Bluetooth was on. The notifier would also
+	 * drop every connection, so a headset could not ring or wake the phone.
+	 * As in the stock driver, leave the controller alone: it sleeps by itself
+	 * (0xfc7a) and raises BTIF_WAKEUP_IRQ when it has something for the host.
+	 */
+	hci_set_quirk(hdev, HCI_QUIRK_NO_SUSPEND_NOTIFIER);
+
+	bt->voice_ctl = btmtk_stp_voice_map();
+	if (!bt->voice_ctl)
+		bt_dev_warn(hdev, "no voice registers, it may stay awake after a call");
 
 	g_bt = bt;
 	err = hci_register_dev(hdev);
 	if (err < 0) {
 		g_bt = NULL;
+		if (bt->voice_ctl)
+			iounmap(bt->voice_ctl);
 		hci_free_dev(hdev);
 		kfree(bt);
 		return err;
@@ -355,6 +530,8 @@ static void __exit btmtk_stp_exit(void)
 
 	hci_unregister_dev(bt->hdev);
 	g_bt = NULL;
+	if (bt->voice_ctl)
+		iounmap(bt->voice_ctl);
 	hci_free_dev(bt->hdev);
 	kfree(bt);
 }

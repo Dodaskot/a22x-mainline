@@ -18,6 +18,7 @@ struct Script {
     sent: Vec<Action>,
     records: Vec<Record>,
     handoff: Handoff,
+    occupied: [bool; 2],
 }
 
 impl Transport for Script {
@@ -32,6 +33,9 @@ impl Transport for Script {
     }
     fn record(&mut self, record: Record) {
         self.records.push(record);
+    }
+    fn occupied(&self) -> [bool; 2] {
+        self.occupied
     }
 }
 
@@ -61,6 +65,7 @@ fn setup() -> (Scheduler, Work, Backend, Script) {
             sent: vec![],
             records: vec![],
             handoff: Handoff::Submitted,
+            occupied: [false; 2],
         },
     )
 }
@@ -73,6 +78,9 @@ fn offer(slot: Slot, serial: u64, step: Option<u8>) -> Dispatch {
             Operation::Cp { key, step },
             None,
             Output::Cp(cp::Intent {
+                outgoing_start: None,
+                closes: false,
+                sound: None,
                 binding,
                 token: cp::Token { serial, step },
                 command: cp::Command::Status,
@@ -239,27 +247,24 @@ fn one_refused_head_per_turn_with_the_original_binding_and_no_duplicate() {
         }
         assert!(!scheduler.idle(&work));
         assert_eq!(scheduler.deadline_ns(&work), Some(0));
+        // The transmission at its deadline is refused before the turn can
+        // end early; the head of the queue is still refused once.
         assert_eq!(
             scheduler.turn(&mut work, &mut b, &mut (), [None; 2], 150, &mut io),
-            Err(Error::Timeout)
-        );
-        assert!(
-            matches!(io.records.as_slice(), [Record::Rejected(s, Error::Timeout)] if s.binding == binding(first))
-        );
-        assert_eq!(
-            scheduler.turn(&mut work, &mut b, &mut (), [None; 2], 151, &mut io),
             Err(Error::Stale)
         );
-        assert!(
-            matches!(io.records.last(), Some(Record::Rejected(s, Error::Stale)) if s.binding == binding(second))
-        );
+        assert!(matches!(
+            io.records.as_slice(),
+            [Record::Rejected(a, Error::Timeout), Record::Rejected(b, Error::Stale)]
+                if a.binding == binding(first) && b.binding == binding(second)
+        ));
         let p = scheduler
             .turn(&mut work, &mut b, &mut (), [None; 2], 152, &mut io)
             .unwrap();
         assert_eq!(
             p,
             Progress {
-                turn: 3,
+                turn: 2,
                 ..Progress::default()
             }
         );
@@ -389,4 +394,134 @@ fn profile_borrows_the_same_journal_and_queue_as_the_owner() {
     assert!(s.holds(owner) && !s.idle(&w));
     s.journal_mut().cancel_unissued(10, marker).unwrap();
     assert!(s.idle(&w) && !s.fault());
+}
+
+/// An INVITE beside the first request of a renewal was refused, and with it
+/// went the call and the registration. It waits now in its place. The other
+/// line does not wait for that, and the deadline of the packet stays.
+#[test]
+fn a_packet_waits_for_the_request_of_its_registration() {
+    const S: u64 = 1_000_000_000;
+    let deadline = 20 * S;
+    let packet = |slot, serial| {
+        let mut d = offer(slot, serial, None);
+        d.action.deadline_ns = Some(deadline);
+        if let NoticeKind::Action(Output::Send { deadline_ns, .. }) = &mut d.notice.kind {
+            *deadline_ns = deadline;
+        }
+        d
+    };
+    for slot in Slot::ALL {
+        let peer = Slot::ALL[1 - slot as usize];
+        for late in [false, true] {
+            let (mut scheduler, mut work, mut b, mut io) = setup();
+            let mut ports = ();
+            let mut owner = scheduler.owner(&mut ports, [None; 2]);
+            for d in [packet(slot, 1), offer(slot, 2, Some(0)), packet(peer, 3)] {
+                owner.reserve(d.action).unwrap();
+                owner.enqueue(d.action, d.notice);
+            }
+            io.occupied[slot as usize] = true;
+            // Without workers a taken action is refused, which shows it.
+            let taken = |io: &Script| -> Vec<_> {
+                let stamp = |r: &Record| match r {
+                    Record::Rejected(s, e) => (s.binding.slot, s.operation, *e),
+                    _ => panic!("no refusal"),
+                };
+                io.records.iter().map(stamp).collect()
+            };
+            for now in S..S + 3 {
+                let _ = scheduler.turn(&mut work, &mut b, &mut (), [None; 2], now, &mut io);
+                let seen = taken(&io);
+                assert_eq!(seen.len(), 1);
+                assert_eq!(seen[0].0, peer);
+            }
+            if late {
+                let _ = scheduler.turn(&mut work, &mut b, &mut (), [None; 2], deadline, &mut io);
+                let own = packet(slot, 1).action.stamp.operation;
+                assert!(taken(&io)[1..].contains(&(slot, own, Error::Timeout)));
+                continue;
+            }
+            io.occupied = [false; 2];
+            for now in S + 4..S + 6 {
+                let _ = scheduler.turn(&mut work, &mut b, &mut (), [None; 2], now, &mut io);
+            }
+            let order: Vec<_> = taken(&io)[1..].iter().map(|r| r.1).collect();
+            let own = [packet(slot, 1), offer(slot, 2, Some(0))];
+            assert_eq!(order, own.map(|d| d.action.stamp.operation));
+            assert!(io.sent.is_empty());
+        }
+    }
+}
+
+/// Live 25.12.2026: SIM1 refused its new worker in each turn, and nothing of
+/// either SIM left the queue any more. A real fault still stops the turn.
+#[test]
+fn a_line_which_refuses_its_worker_does_not_stop_the_queue_of_both() {
+    for error in [Error::Stale, Error::WrongState, Error::Protocol] {
+        let (mut scheduler, mut work, mut b, mut io) = setup();
+        let mut ports = ();
+        let mut owner = scheduler.owner(&mut ports, [None; 2]);
+        for (n, slot) in Slot::ALL.into_iter().enumerate() {
+            let d = offer(slot, n as u64 + 1, Some(0));
+            owner.reserve(d.action).unwrap();
+            owner.enqueue(d.action, d.notice);
+        }
+        work.step_model = Some(error);
+        for now in 1..=2 {
+            let turn = scheduler.turn(&mut work, &mut b, &mut (), [None; 2], now, &mut io);
+            // The refusal of the action itself may come first.
+            assert!(turn == Err(error) || turn == Err(Error::Stale));
+        }
+        // Without workers both are refused, which only a taken action is.
+        let taken = if error == Error::Protocol { 0 } else { 2 };
+        assert_eq!(io.records.len(), taken, "{error:?}");
+    }
+}
+
+/// After a resume, or a turn held for seconds by a stale input, an action
+/// still in the queue is refused as known unsent before its owner's timer
+/// would take the silence for an unknown write (image er, 2026-12-20).
+#[test]
+fn a_queued_action_is_refused_in_time_even_when_every_turn_ends_early() {
+    use super::super::ims_owner::{CONTROL_HOLD_NS, SEND_MARGIN_NS};
+    const S: u64 = 1_000_000_000;
+    let (mut scheduler, mut work, mut b, mut io) = setup();
+    let mut ports = ();
+    let mut owner = scheduler.owner(&mut ports, [None; 2]);
+    let control = offer(Slot::Two, 1, Some(0));
+    let mut send = offer(Slot::One, 2, None);
+    let deadline = 20 * S;
+    send.action.deadline_ns = Some(deadline);
+    if let NoticeKind::Action(Output::Send { deadline_ns, .. }) = &mut send.notice.kind {
+        *deadline_ns = deadline;
+    }
+    for d in [control, send] {
+        owner.reserve(d.action).unwrap();
+        owner.enqueue(d.action, d.notice);
+    }
+    // Every turn ends at a stale input, before the queue.
+    let stale = || Err(Error::Stale);
+    let mut turn = |now: u64, io: &mut Script| {
+        io.input.push_back(stale());
+        scheduler.turn(&mut work, &mut b, &mut (), [None; 2], now, io)
+    };
+    assert_eq!(turn(S, &mut io), Err(Error::Stale));
+    assert_eq!(turn(S + CONTROL_HOLD_NS - 1, &mut io), Err(Error::Stale));
+    assert!(io.records.is_empty() && io.sent.is_empty());
+    assert_eq!(turn(S + CONTROL_HOLD_NS, &mut io), Err(Error::Stale));
+    assert!(matches!(
+        io.records.as_slice(),
+        [Record::Rejected(s, Error::Timeout)] if s.binding == binding(Slot::Two)
+    ));
+    // The phone slept until one second before the transmission's deadline.
+    assert_eq!(turn(deadline - SEND_MARGIN_NS, &mut io), Err(Error::Stale));
+    assert!(matches!(
+        io.records.last(),
+        Some(Record::Rejected(s, Error::Timeout)) if s.binding == binding(Slot::One)
+    ));
+    assert_eq!(io.records.len(), 2);
+    assert!(io.sent.is_empty());
+    // Both refusals are known: neither is a doubt of the queue.
+    assert!(!scheduler.queue().uncertain());
 }

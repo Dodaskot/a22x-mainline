@@ -464,8 +464,9 @@ fn late_cancel_does_not_replace_the_remote_bye() {
             "INVITE",
         );
         plan(&complete(&mut d, slot, 6, Outcome::Confirmed, 1520));
+        plan(&complete(&mut d, slot, 7, Outcome::Confirmed, 1525));
         assert!(matches!(
-            complete(&mut d, slot, 7, Outcome::Confirmed, 1530).as_slice(),
+            complete(&mut d, slot, 8, Outcome::Confirmed, 1530).as_slice(),
             [Output::Report(Report::Active)]
         ));
         let in_dialog = |method| {
@@ -484,7 +485,7 @@ fn late_cancel_does_not_replace_the_remote_bye() {
             200,
             "CANCEL",
         );
-        assert!(complete(&mut d, slot, 8, Outcome::Confirmed, 1710).is_empty());
+        assert!(complete(&mut d, slot, 9, Outcome::Confirmed, 1710).is_empty());
         reply(
             &d.step(b, 1, 1800 * MS, Input::Packet(&in_dialog("BYE")))
                 .unwrap(),
@@ -492,11 +493,11 @@ fn late_cancel_does_not_replace_the_remote_bye() {
             "BYE",
         );
         assert!(matches!(
-            complete(&mut d, slot, 9, Outcome::Confirmed, 1810).as_slice(),
+            complete(&mut d, slot, 10, Outcome::Confirmed, 1810).as_slice(),
             [Output::Report(Report::Ended(_)), Output::Plan { .. }]
         ));
-        plan(&complete(&mut d, slot, 10, Outcome::Confirmed, 1820));
-        assert!(complete(&mut d, slot, 11, Outcome::Confirmed, 1830).is_empty());
+        plan(&complete(&mut d, slot, 11, Outcome::Confirmed, 1820));
+        assert!(complete(&mut d, slot, 12, Outcome::Confirmed, 1830).is_empty());
         let summary = d.take_observations().unwrap();
         assert!(summary.cancellation.is_some() && summary.timing.is_none());
         assert!(summary

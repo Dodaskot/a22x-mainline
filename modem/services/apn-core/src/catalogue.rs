@@ -7,7 +7,7 @@ use super::{valid_apn, valid_home, Apn, IP, IPV4V6, IPV6};
 
 pub const MAX_CATALOGUE_BYTES: usize = 4 << 20;
 
-fn document(raw: &[u8]) -> Option<&str> {
+pub(super) fn document(raw: &[u8]) -> Option<&str> {
     if raw.len() > MAX_CATALOGUE_BYTES {
         return None;
     }
@@ -194,9 +194,7 @@ fn default_and_supl(flags: &str) -> bool {
         || (a.eq_ignore_ascii_case("supl") && b.eq_ignore_ascii_case("default"))
 }
 
-/// Check all rows with the requested name and home network. Only anonymous
-/// default + SUPL dual-stack rows with an exact attribute whitelist qualify.
-pub fn initial_from_catalogue<'a>(home: &str, name: &'a str, catalogue: &[u8]) -> Option<&'a str> {
+pub(super) fn safe_initial_row(node: &Element<'_>) -> bool {
     const ALLOWED: &[&str] = &[
         "carrier",
         "apn",
@@ -206,6 +204,19 @@ pub fn initial_from_catalogue<'a>(home: &str, name: &'a str, catalogue: &[u8]) -
         "protocol",
         "carrier_enabled",
     ];
+    // Reject even empty and namespace-qualified extra attributes.
+    default_and_supl(node.attr("type").unwrap_or_default())
+        && node.attribute_count()
+            == ALLOWED
+                .iter()
+                .filter(|key| node.attr(key).is_some())
+                .count()
+        && matches!(internet_row(node), Internet::Usable { kind: IPV4V6, .. })
+}
+
+/// Check all rows with the requested name and home network. Only anonymous
+/// default + SUPL dual-stack rows with an exact attribute whitelist qualify.
+pub fn initial_from_catalogue<'a>(home: &str, name: &'a str, catalogue: &[u8]) -> Option<&'a str> {
     if !valid_apn(name) {
         return None;
     }
@@ -214,16 +225,7 @@ pub fn initial_from_catalogue<'a>(home: &str, name: &'a str, catalogue: &[u8]) -
         if node.attr("apn").unwrap_or_default().to_lowercase() != name {
             return true;
         }
-        // The whitelist excludes all authentication and service qualifiers,
-        // including empty and namespace-qualified extra attributes.
-        if !default_and_supl(node.attr("type").unwrap_or_default())
-            || node.attribute_count()
-                != ALLOWED
-                    .iter()
-                    .filter(|key| node.attr(key).is_some())
-                    .count()
-            || !matches!(internet_row(node), Internet::Usable { kind: IPV4V6, .. })
-        {
+        if !safe_initial_row(node) {
             return false;
         }
         found = true;

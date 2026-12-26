@@ -9,8 +9,14 @@ pub use a22x_telephony::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+pub mod centre;
 mod decode;
-pub use decode::{decode, decode_hex, Decoded, Group};
+pub mod disposition;
+pub mod ims_ready;
+pub mod report;
+pub mod sim_mail;
+pub mod sim_sms;
+pub use decode::{decode, decode_hex, Decoded, Group, Indication, Voicemail};
 
 pub const PART_WAIT_NS: u64 = 1800 * 1_000_000_000;
 pub const READ_WINDOW_NS: u64 = 3 * 86400 * 1_000_000_000;
@@ -127,6 +133,13 @@ pub struct Delivery {
     pub timestamp: String,
     pub unattributed: bool,
     pub missing: u8,
+    /// PID 0x41..=0x47 of the first part: replaces an earlier message of
+    /// the same sender and PID.
+    pub replace: Option<u8>,
+    /// Octets of an 8-bit data SMS, in part order.
+    pub binary: Option<Vec<u8>>,
+    /// TS 23.038 message class 0..=3 of the first part, when the DCS has one.
+    pub class: Option<u8>,
 }
 
 #[must_use]
@@ -193,6 +206,7 @@ impl Series {
         let mut files = Vec::with_capacity(self.parts.len());
         let mut text = String::new();
         let mut unattributed = false;
+        let mut binary: Option<Vec<u8>> = None;
         let mut next = 1u16;
         let total = self.group.total;
         let first = &self
@@ -203,12 +217,17 @@ impl Series {
             .message;
         let sender = first.sender.clone();
         let timestamp = first.timestamp.clone();
+        let replace = disposition::classify(first).replace;
+        let class = disposition::message_class(first.dcs);
         for (index, part) in self.parts {
             for _ in next..u16::from(index) {
                 text.push_str(" […] ");
             }
             next = u16::from(index) + 1;
             text.push_str(&part.message.text);
+            if let Some(octets) = part.message.binary.as_deref() {
+                binary.get_or_insert_default().extend_from_slice(octets);
+            }
             unattributed |= file_slot(&part.name).is_none();
             files.push(part.name);
         }
@@ -219,6 +238,9 @@ impl Series {
             id: 0,
             owner: self.owner,
             missing: total - files.len() as u8,
+            replace,
+            binary,
+            class,
             files,
             sender,
             timestamp,
@@ -442,6 +464,9 @@ impl State {
             text: message.text.clone(),
             unattributed: file_slot(name).is_none(),
             missing: 0,
+            replace: disposition::classify(&message).replace,
+            binary: message.binary.as_deref().map(<[u8]>::to_vec),
+            class: disposition::message_class(message.dcs),
         };
         self.publish(&mut delivery);
         Ok(Update::Received(delivery))

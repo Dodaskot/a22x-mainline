@@ -77,6 +77,127 @@ fn submit(core: &mut Backend, p: &mut Protocol, t: Ticket, floor: u64, now: u64,
     assert!(!part.bytes.is_empty());
 }
 
+mod acceptance {
+    use super::*;
+    use a22x_telephony::backend::SmsOptions;
+
+    fn prepare(core: &mut Backend, slot: Slot, count: u8, requested: bool) -> (Protocol, Ticket) {
+        let id = core
+            .create_sms_with(
+                Explicit(slot),
+                char::from(b'0').to_string(),
+                "x".repeat(153 * usize::from(count)),
+                SmsOptions::new(None, requested).unwrap(),
+            )
+            .unwrap();
+        let Start::Submit(t) = core.begin(id, Action::Send, 100).unwrap() else {
+            panic!("expected a submission");
+        };
+        let mut p = Protocol::default();
+        lookup(core, &mut p, t);
+        assert!(core.sms_acceptances(t.owner(), id).unwrap().is_empty());
+        (p, t)
+    }
+
+    #[test]
+    fn each_requested_part_keeps_its_own_modem_reference_until_the_object_is_removed() {
+        for slot in Slot::ALL {
+            for count in [1, 2, 3, 255] {
+                let mut b = backend();
+                let (mut p, t) = prepare(&mut b, slot, count, true);
+                for n in 1..=count {
+                    let seq = 101 + u64::from(n);
+                    let at = 100 + u64::from(n) * 3;
+                    submit(&mut b, &mut p, t, seq - 1, at, n);
+                    let reference = n.wrapping_mul(128);
+                    let data = [0, 0, 0, reference];
+                    let e = || Event {
+                        data: &data,
+                        ..ack(slot, seq)
+                    };
+                    assert_eq!(
+                        p.observe(&mut b, e(), at + 1),
+                        Ok(if n == count {
+                            Step::Confirmed { reference }
+                        } else {
+                            Step::Ready
+                        })
+                    );
+                    assert_eq!(p.observe(&mut b, e(), at + 2), Ok(Step::Ignored));
+                    let receipts = b.sms_acceptances(t.owner(), t.object()).unwrap();
+                    assert_eq!(receipts.len(), usize::from(n));
+                    for (i, r) in receipts.iter().enumerate() {
+                        let k = i as u8 + 1;
+                        assert_eq!((r.number, r.total), (k, count));
+                        assert_eq!(r.reference, k.wrapping_mul(128));
+                        assert_eq!(r.attempt, t.serial());
+                        assert_eq!(r.issued_ns, 100 + u64::from(k) * 3);
+                        assert_eq!(r.accepted_ns, r.issued_ns + 1);
+                    }
+                    // The original, single-reference publication contract is independent.
+                    assert_eq!(
+                        b.object(t.object()).unwrap().sms_reference,
+                        (n == count).then_some(reference)
+                    );
+                }
+                let peer = if slot == One { Two } else { One };
+                assert!(b.sms_acceptances(b.line(peer).owner, t.object()).is_err());
+                b.delete(t.owner(), t.object()).unwrap();
+                assert!(b.sms_acceptances(t.owner(), t.object()).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn do_not_record_without_a_request_or_count_unrelated_and_rejected_parts() {
+        for slot in Slot::ALL {
+            for requested in [false, true] {
+                let mut b = backend();
+                let (mut p, t) = prepare(&mut b, slot, 2, requested);
+                submit(&mut b, &mut p, t, 101, 103, 1);
+                let other = if slot == One { Two } else { One };
+                assert_eq!(p.observe(&mut b, ack(other, 102), 104), Ok(Step::Ignored));
+                assert_eq!(p.observe(&mut b, ack(slot, 101), 104), Ok(Step::Ignored));
+                assert!(b.sms_acceptances(t.owner(), t.object()).unwrap().is_empty());
+                assert_eq!(p.observe(&mut b, ack(slot, 102), 105), Ok(Step::Ready));
+                submit(&mut b, &mut p, t, 102, 106, 2);
+                let failed = Event {
+                    data: &[0, 1, 0, 0],
+                    ..ack(slot, 103)
+                };
+                assert_eq!(p.observe(&mut b, failed, 107), Ok(Step::Rejected));
+                assert_eq!(
+                    b.sms_acceptances(t.owner(), t.object()).unwrap().len(),
+                    usize::from(requested)
+                );
+                let o = b.object(t.object()).unwrap();
+                assert_eq!(
+                    (o.state, o.sms_reference),
+                    (State::Sms(SmsState::Failed), None)
+                );
+                b.update_line(line(slot, 29)).unwrap();
+                assert!(b.sms_acceptances(t.owner(), t.object()).is_err());
+                assert!(b.sms_acceptances(b.line(slot).owner, t.object()).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn deadline_is_not_acceptance_even_with_a_positive_reference() {
+        for slot in Slot::ALL {
+            let mut b = backend();
+            let (mut p, t) = prepare(&mut b, slot, 1, true);
+            submit(&mut b, &mut p, t, 101, 103, 1);
+            assert_eq!(
+                p.observe(&mut b, ack(slot, 102), t.deadline()),
+                Ok(Step::Timeout)
+            );
+            assert!(b.sms_acceptances(t.owner(), t.object()).unwrap().is_empty());
+            assert_eq!(b.object(t.object()).unwrap().sms_reference, None);
+        }
+    }
+}
+
 #[test]
 fn searching_keeps_only_the_existing_receipt_window() {
     for slot in Slot::ALL {

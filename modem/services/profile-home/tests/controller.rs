@@ -277,7 +277,7 @@ fn restoration_rechecks_the_peer_card_and_time_before_reading_result() {
 }
 
 #[test]
-fn reject_observation_rollback_even_when_newer_than_origin() {
+fn reject_own_observation_rollback_even_when_newer_than_origin() {
     for case in 0..4 {
         let mut f = Fixture::new();
         if case == 3 {
@@ -321,7 +321,13 @@ fn reject_observation_rollback_even_when_newer_than_origin() {
             2 => f.records[2] = dual(193) + &dual(195),
             _ => f.change(Node::Home, "phase=3 event=8", "phase=3 event=9"),
         }
-        assert!(matches!(p.poll(&mut f, known), Err(Error::Stale)));
+        let next = p.poll(&mut f, known);
+        if case == 3 {
+            // Whatever the receipt of the other slot does, this one waits on.
+            assert!(matches!(next, Ok(Poll::Waiting(_))));
+        } else {
+            assert!(matches!(next, Err(Error::Stale)));
+        }
         assert_eq!(f.answers, 0);
     }
 }
@@ -591,8 +597,71 @@ fn unknown_commits_never_run_a_second_callback() {
         assert_eq!(f.answers, 0);
     }
 }
+/// The second half is 23.12., 506 s: SIM2 had asked for its network when
+/// another card came into the slot of SIM1. The answer was thrown away.
 #[test]
-fn both_receipts_fence_the_submission_and_reply() {
+fn a_changed_peer_costs_no_answer_and_an_own_invalid_receipt_does() {
+    for slot in [Slot::One, Slot::Two] {
+        let peer = if slot == Slot::One {
+            Slot::Two
+        } else {
+            Slot::One
+        };
+        let mut f = Fixture::new();
+        let p = f.start(slot);
+        f.update(slot, 4);
+        assert!(matches!(
+            p.poll_diagnosed(&mut f, known),
+            Err((Error::Invalid, "poll: answer phase"))
+        ));
+        assert_eq!(f.answers, 0);
+        // The other slot looks up its own card, or gets another one: this
+        // lane waits on, and then reads its own answer.
+        for card_changed in [false, true] {
+            let mut f = Fixture::new();
+            let p = f.start(slot);
+            let (own, other) = (slot.number() as usize - 1, peer.number() as usize - 1);
+            let another_card = |row: String| {
+                let next = row
+                    .replace("card_event=1", "card_event=2")
+                    .replace("epoch=1 ", "epoch=2 ");
+                assert_ne!(next, row);
+                next
+            };
+            if card_changed {
+                let mut rows = CHANNELS.map(dual);
+                rows[other] = another_card(std::mem::take(&mut rows[other]));
+                f.records[2] = rows.concat();
+            }
+            let receipts = |phase: u8, event: u32| {
+                let mut rows = [String::new(), String::new()];
+                rows[own] = receipt(CHANNELS[own], u64::from(phase == 3), phase, event);
+                rows[other] = if card_changed {
+                    another_card(receipt(CHANNELS[other], 0, 0, 0))
+                } else {
+                    receipt(CHANNELS[other], 1, 3, 11)
+                };
+                rows.concat()
+            };
+            f.change(Node::Head, "head=10", "head=11");
+            f.records[3] = receipts(0, 0);
+            let p = match p.poll_diagnosed(&mut f, known) {
+                Ok(Poll::Waiting(p)) => p,
+                Ok(_) => panic!("an answer of the peer"),
+                Err((_, at)) => panic!("lane {own} lost its lookup: {at}"),
+            };
+            f.change(Node::Head, "head=11", "head=12");
+            f.records[3] = receipts(3, 12);
+            f.records[4] = format!(
+                "10 opaque\n11 19 ipc{other} 0a02/2 06303032303230\n12 20 ipc{own} 0a02/2 06303031303130\n"
+            );
+            assert!(matches!(p.poll(&mut f, known), Ok(Poll::Resolved { .. })));
+        }
+    }
+}
+
+#[test]
+fn both_receipts_fence_the_submission_and_the_own_one_the_reply() {
     for s in [Slot::One, Slot::Two] {
         let mut f = Fixture::new();
         f.update(s, 2);
@@ -600,12 +669,12 @@ fn both_receipts_fence_the_submission_and_reply() {
             .unwrap()
             .begin(&mut f, |_| panic!())
             .is_err());
-        let mut f = Fixture::new();
-        let p = f.start(Slot::Two);
-        f.update(s, if s == Slot::One { 3 } else { 4 });
-        assert!(p.poll(&mut f, known).is_err());
-        assert_eq!(f.answers, 0);
     }
+    let mut f = Fixture::new();
+    let p = f.start(Slot::Two);
+    f.update(Slot::Two, 4);
+    assert!(p.poll(&mut f, known).is_err());
+    assert_eq!(f.answers, 0);
 }
 #[test]
 fn torn_result_waits_for_a_whole_sample() {
@@ -696,4 +765,114 @@ fn home_and_ready_pair_have_independent_requirements() {
     f.records[2] = absent.replace("READY", "CARD_NOT_PRESENT") + &dual(195);
     assert!(ready_pair(f.records[2].as_bytes(), 1_000_000, T).is_err());
     assert!(inspect(&mut f, Slot::Two).is_ok());
+}
+
+#[test]
+fn only_two_secondary_inspections_share_a_preflight_clock() {
+    for (first, last) in [
+        (Slot::One, Slot::One),
+        (Slot::One, Slot::Two),
+        (Slot::Two, Slot::One),
+    ] {
+        let mut f = Fixture::new();
+        let before = inspect(&mut f, first).unwrap();
+        let after = inspect(&mut f, last).unwrap();
+        assert!(matches!(
+            CheckedBegin::second(before, after),
+            Err(Error::Stale)
+        ));
+    }
+    for rollback in [false, true] {
+        let mut f = Fixture::new();
+        let before = inspect(&mut f, Slot::Two).unwrap();
+        f.change(Node::Head, "head=10", "head=11");
+        if rollback {
+            f.now.monotonic_ns -= 1;
+            f.now.boottime_ns -= 1;
+        } else {
+            f.now.boottime_ns += MAX_CLOCK_DRIFT_NS;
+        }
+        let after = inspect(&mut f, Slot::Two).unwrap();
+        assert!(matches!(
+            CheckedBegin::second(before, after),
+            Err(Error::Expired)
+        ));
+    }
+}
+
+#[test]
+fn moving_the_head_does_not_restart_the_original_clock_sample() {
+    let mut f = Fixture::new();
+    let before = inspect(&mut f, Slot::Two).unwrap();
+    f.change(Node::Head, "head=10", "head=11");
+    f.now.boottime_ns += MAX_CLOCK_DRIFT_NS - 1;
+    let after = inspect(&mut f, Slot::Two).unwrap();
+    let checked = CheckedBegin::second(before, after).unwrap();
+    f.now.boottime_ns += 1;
+    let denied = checked.begin_with(
+        &mut f,
+        || -> Result<()> { panic!("opened") },
+        |_, _| panic!("sent"),
+    );
+    assert!(matches!(denied, Err(Error::Expired)));
+}
+
+/// 24.12., a start with SIM2 alone: dual_v1 and home_v1 as they were 5 s
+/// after the start. home_head_v1 was missing for a fault of the module; its
+/// line is what the corrected module gives there.
+#[test]
+fn a_lookup_of_sim2_needs_no_card_in_the_first_slot() {
+    let recorded = || {
+        let mut f = Fixture::new();
+        f.records = [
+            STATE.replace("t_first=1 ", "t_first=10022 "),
+            "version=1 run_ns=10022286076 control=2 source=10021500000 head=1 continuous=1\n".into(),
+            concat!(
+                "version=1 run_ns=10022286076 channel=193 boundary=5 card_event=5 cs_event=0 ps_event=0 epoch=3 events=5 status=CARD_NOT_PRESENT cs=-1 ps=-1 cs_act=-1 ps_act=-1 gaps=0 card_ns=11061481768 cs_ns=0 ps_ns=0\n",
+                "version=1 run_ns=10022286076 channel=195 boundary=9 card_event=9 cs_event=15 ps_event=16 epoch=3 events=16 status=READY cs=2 ps=2 cs_act=33 ps_act=33 gaps=0 card_ns=11963403076 cs_ns=14399603307 ps_ns=14399603307\n"
+            )
+            .into(),
+            concat!(
+                "version=1 run_ns=10022286076 channel=193 epoch=0 card_event=0 serial=0 phase=0 event=0\n",
+                "version=1 run_ns=10022286076 channel=195 epoch=3 card_event=9 serial=1 phase=3 event=1\n"
+            )
+            .into(),
+            String::new(),
+        ];
+        f.now = Clocks {
+            boottime_ns: 14_990_000_000,
+            monotonic_ns: 14_990_000_000,
+        };
+        f
+    };
+    assert!(inspect(&mut recorded(), Slot::Two).is_ok());
+    // The empty slot itself has nothing to look up.
+    assert!(inspect(&mut recorded(), Slot::One).is_err());
+    // A card which is there has to be the one of the request.
+    for (from, to) in [
+        (
+            "channel=195 epoch=3 card_event=9",
+            "channel=195 epoch=0 card_event=0",
+        ),
+        ("channel=195 epoch=3", "channel=195 epoch=2"),
+        (
+            "channel=193 epoch=0 card_event=0",
+            "channel=193 epoch=0 card_event=5",
+        ),
+        (
+            "channel=193 epoch=0 card_event=0",
+            "channel=193 epoch=2 card_event=0",
+        ),
+    ] {
+        let mut f = recorded();
+        f.change(Node::Home, from, to);
+        assert!(inspect(&mut f, Slot::Two).is_err(), "{to}");
+    }
+    let mut f = Fixture::new();
+    f.change(
+        Node::Home,
+        "channel=193 epoch=1 card_event=3",
+        "channel=193 epoch=0 card_event=0",
+    );
+    assert!(inspect(&mut f, Slot::Two).is_err(), "a ready SIM1 is named");
 }

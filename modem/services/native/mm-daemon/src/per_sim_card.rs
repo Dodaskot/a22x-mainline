@@ -53,6 +53,7 @@ mod tests {
             access: 0,
             packet: 0,
             packet_code: None,
+            packet_act: None,
             circuit: false,
             quality: (0, false),
             modem_state: None,

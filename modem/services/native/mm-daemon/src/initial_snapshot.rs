@@ -61,6 +61,11 @@ impl Gate {
         };
     }
 
+    /// This pair can no longer be bound: every later answer is a refusal.
+    pub(super) fn refused(&self) -> bool {
+        matches!(self, Self::Refused)
+    }
+
     fn refuse(&mut self) -> Result<Children, &'static str> {
         *self = Self::Refused;
         Err(REFUSE)
@@ -335,5 +340,52 @@ mod tests {
             Err(REFUSE)
         );
         assert_eq!(gate.check(&next, Children::new(), false), Err(REFUSE));
+    }
+
+    /// A start in steps of 10 ms: the service samples every 150 ms, the
+    /// adapter reads from 1.0 s on and is bound after 350 ms of the pair it
+    /// was prepared for. SIM1 gets a new generation at `change`. When may
+    /// the service write? `ends` is what the service does with the window.
+    fn may_write(change: Option<u64>, ends: impl Fn(&Gate, u64) -> bool) -> u64 {
+        let zero = Instant::now();
+        let at = |ms| zero + Duration::from_millis(ms);
+        let (mut gate, mut prepared, mut bound) = (Gate::default(), None, 0);
+        for ms in (0..60_000).step_by(10) {
+            let pair = [1 + u64::from(change.is_some_and(|c| ms >= c)), 1];
+            if ms % 150 == 0 {
+                gate.observe(pair, at(ms));
+            }
+            if ends(&gate, ms) {
+                return ms;
+            }
+            if ms >= 1_000 && ms % 100 == 0 {
+                let read = gate.check(&image(pair, [IDLE; 2]), Children::new(), false);
+                let first = *prepared.get_or_insert(pair);
+                bound = if read.is_ok() && first == pair {
+                    bound + 100
+                } else {
+                    0
+                };
+                if bound > 350 {
+                    return ms;
+                }
+            }
+        }
+        panic!("never")
+    }
+
+    #[test]
+    fn a_new_generation_during_the_binding_does_not_hold_the_start() {
+        // Before: only the adapter or the limit of 30 s ended the window.
+        let old = |_: &Gate, ms| ms >= 30_000;
+        assert_eq!(may_write(None, old), 1_300);
+        assert_eq!(may_write(Some(1_290), old), 30_000);
+        let new = |gate: &Gate, ms| gate.refused() || ms >= 4_000;
+        assert_eq!(may_write(None, new), 1_300);
+        let after = may_write(Some(1_290), new);
+        eprintln!("new SIM1 generation while the adapter binds: before 30000 ms, after {after} ms");
+        assert!(after <= 1_350, "{after}");
+        // A change before the first complete view was never a problem.
+        assert_eq!(may_write(Some(500), new), 1_300);
     }
 }

@@ -971,3 +971,70 @@ fn an_old_peer_deadline_cannot_disconnect_a_new_activation_or_a_rebound_target()
         }
     }
 }
+
+// NM obtains a new static IP configuration even when the shared interface
+// and address bytes stay the same. No resolver from the other owner survives.
+#[test]
+fn either_lane_replaces_the_resolver_set_without_a_second_default_bearer() {
+    for (old, next) in [(ONE, TWO), (TWO, ONE)] {
+        for family in [Family::Ipv4, Family::Dual, Family::Ipv6] {
+            for empty in [true, false] {
+                let mut state = State::default();
+                let req = Request::SimpleConnect(Options {
+                    family: Some(family),
+                    roaming: Roaming::Any,
+                });
+                connect(&mut state, old, 0, 1, req, ready(old));
+                let prior = state.config(old.slot);
+                assert!(prior.connected() && !state.config(next.slot).connected());
+                let mut incoming = ready(next);
+                let session = incoming.session.as_mut().unwrap();
+                session.dns4 = if empty {
+                    [None; 3]
+                } else {
+                    [Some("192.0.2.54".parse().unwrap()), None, None]
+                };
+                incoming.dns64 = Dns64::parse(if empty { b"" } else { b"2001:db8::54" });
+                let withdrawn = snapshot(
+                    &mut state,
+                    next,
+                    1,
+                    Snapshot {
+                        owner: None,
+                        session: None,
+                        ..incoming
+                    },
+                );
+                assert_eq!(withdrawn.withdrawn, Some(old.slot));
+                assert!(Slot::ALL
+                    .into_iter()
+                    .all(|slot| state.config(slot) == Config::default()));
+                let _ = state.observe(old, 2, Event::Switched).unwrap();
+                connect(&mut state, next, 2 + SETTLE_NS, 2, req, incoming);
+                let current = state.config(next.slot);
+                assert!(current.connected() && state.config(old.slot) == Config::default());
+                assert!(current != prior && current.interface == prior.interface);
+                assert_eq!(current.family, Some(family));
+                if family != Family::Ipv6 {
+                    let v4 = current.ipv4.unwrap();
+                    assert_eq!(v4.dns, incoming.session.unwrap().dns4);
+                    assert_eq!(v4.address, prior.ipv4.unwrap().address);
+                    assert_eq!((v4.prefix, v4.gateway), (32, None));
+                    if family == Family::Dual {
+                        assert_eq!(current.ipv6.unwrap().dns, [None; 2]);
+                    } else {
+                        assert!(current.ipv6.is_none());
+                    }
+                } else {
+                    assert!(current.ipv4.is_none());
+                    let v6 = current.ipv6.unwrap();
+                    assert_eq!(v6.address, prior.ipv6.unwrap().address);
+                    assert_eq!(
+                        v6.dns.iter().flatten().copied().collect::<Vec<_>>(),
+                        incoming.dns64.servers().collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+    }
+}

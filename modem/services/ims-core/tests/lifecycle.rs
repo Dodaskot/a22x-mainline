@@ -256,7 +256,7 @@ fn no_unchallenged_initial_grant_or_reused_sequence_after_interrupt() {
 fn public_identity_and_route_order() {
     let ok = "SIP/2.0 200 OK\r\nP-Associated-URI: <sip:a@test.invalid>, <tel:test>\r\nService-Route: <sip:a;lr>,<sip:b;lr>\r\nService-Route: <sip:c;lr>\r\n\r\n";
     let out = accepted_route(ok, "fallback").unwrap();
-    assert_eq!(out.identity, "tel:test");
+    assert_eq!(out.identity, "sip:a@test.invalid");
     assert_eq!(out.routes, ["<sip:a;lr>", "<sip:b;lr>", "<sip:c;lr>"]);
 }
 
@@ -268,6 +268,7 @@ fn public_and_protected_prefixes_are_disjoint_and_header_safe() {
     let peer = "2001:db8::2".parse().unwrap();
     let advertised = [peer];
     let mut fields = RegisterFields {
+        registrar: None,
         home: "00101",
         user: &user,
         local,
@@ -300,8 +301,10 @@ fn public_and_protected_prefixes_are_disjoint_and_header_safe() {
             verify: "verified",
             access: Some("test"),
             equipment: Some(&equipment),
+            smsip: false,
         })
         .unwrap();
+    assert!(!protected.contains("smsip"));
     assert!(header(&protected, "Via").contains("]:5062;"));
     assert!(header(&protected, "Contact").contains("sip.instance"));
     assert_eq!(header(&protected, "P-Access-Network-Info"), "test");
@@ -323,9 +326,38 @@ fn public_and_protected_prefixes_are_disjoint_and_header_safe() {
             advertised: &[],
             verify: "verified",
             access: None,
-            equipment: Some(&equipment)
+            equipment: Some(&equipment),
+            smsip: false,
         })
         .is_err());
+    // Only the protected request names SMS over IMS, and only if asked to.
+    let tagged = fields
+        .prefix(RegisterPath::Protected {
+            peer,
+            advertised: &advertised,
+            verify: "verified",
+            access: None,
+            equipment: Some(&equipment),
+            smsip: true,
+        })
+        .unwrap();
+    let named = header(&tagged, "Contact");
+    assert!(named.contains(";+g.3gpp.smsip;+sip.instance="));
+    for (reply, echoed) in [
+        (format!("{public};+g.3gpp.smsip;expires=90"), true),
+        (format!("{public};+G.3GPP.SMSIP;expires=90"), true),
+        (format!("{public};expires=90"), false),
+        (format!("{public};+g.3gpp.smsip=\"no\""), false),
+        (format!("{public};note=\"+g.3gpp.smsip\""), false),
+        ("<sip:other@[2001:db8::9]:5062>;+g.3gpp.smsip".into(), false),
+        (
+            format!("{public};+g.3gpp.smsip, {public};+g.3gpp.smsip"),
+            false,
+        ),
+    ] {
+        let text = format!("SIP/2.0 200 OK\r\nContact: {reply}\r\n\r\n");
+        assert_eq!(smsip_echo(&text, &public), echoed, "{reply}");
+    }
     fields.client = "offer\r\nUnexpected: injected";
     assert!(fields.prefix(RegisterPath::Offer).is_err());
     assert!(contact("bad\n", local, 5062).is_err());
@@ -386,4 +418,27 @@ fn fresh_offer_has_at_most_two_distinct_advertised_slots() {
     r.tick(OWNER, 2, 31 * SEC).unwrap();
     r.tick(OWNER, 2, 37 * SEC).unwrap();
     assert_eq!(r.tick(OWNER, 2, 43 * SEC), Ok(Step::Timeout));
+}
+
+#[test]
+fn an_operator_can_ask_for_a_kind_of_identity() {
+    use Naming::*;
+    let answer = |list: &str| format!("SIP/2.0 200 OK\r\nP-Associated-URI: {list}\r\n\r\n");
+    let both = answer("<sip:a@test.invalid>, <tel:1>, <tel:2>");
+    let swapped = answer("<tel:1>,\"A, B\" <sip:a@test.invalid>");
+    let sip = "sip:a@test.invalid";
+    for (naming, text, wanted) in [
+        (First, &both, sip),
+        (Tel, &both, "tel:1"),
+        (Sip, &both, sip),
+        (First, &swapped, "tel:1"),
+        (Tel, &swapped, "tel:1"),
+        (Sip, &swapped, sip),
+        // Without one of that kind the default stays.
+        (Tel, &answer("<sip:a@test.invalid>"), sip),
+        (Sip, &answer("<tel:1>"), "tel:1"),
+    ] {
+        assert_eq!(naming.of(text), Some(wanted), "{naming:?}");
+    }
+    assert_eq!(Tel.of("SIP/2.0 200 OK\r\n\r\n"), None);
 }

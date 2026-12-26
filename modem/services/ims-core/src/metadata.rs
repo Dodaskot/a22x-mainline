@@ -1,5 +1,6 @@
 //! Projection for the dispatcher. No raw REGISTER, credentials, device
 //! features, user-agent string or packet body belong in the correlation copy.
+use crate::address::{host, usable};
 use crate::binding::{items, local_endpoint};
 use crate::sip::{digits, head, parse_cseq, single, token, unfold};
 use crate::{
@@ -37,10 +38,7 @@ impl RegisterMetadata<'_> {
         if local.address != self.local
             || !token(local.user)
             || local.user.len() > 255
-            || self.local.is_unspecified()
-            || self.local.is_multicast()
-            || self.local.is_loopback()
-            || self.local.to_ipv4_mapped().is_some()
+            || !usable(self.local)
             || self.via_port == 0
         {
             return Err(Error::InvalidContact);
@@ -70,18 +68,18 @@ impl RegisterMetadata<'_> {
         Ok(format!(
             concat!(
                 "REGISTER sip:{} SIP/2.0\r\n",
-                "Via: SIP/2.0/UDP [{}]:{};branch=z9hG4bK{:x};rport\r\n",
-                "Call-ID: {}\r\nCSeq: {} REGISTER\r\nContact: <sip:{}@[{}]:{}>\r\n",
+                "Via: SIP/2.0/UDP {}:{};branch=z9hG4bK{:x};rport\r\n",
+                "Call-ID: {}\r\nCSeq: {} REGISTER\r\nContact: <sip:{}@{}:{}>\r\n",
                 "Expires: {}\r\nContent-Length: 0\r\n\r\n"
             ),
             self.domain,
-            self.local,
+            host(self.local),
             self.via_port,
             self.branch,
             self.call_id,
             self.sequence,
             local.user,
-            local.address,
+            host(local.address),
             local.port,
             self.expires
         ))
@@ -98,14 +96,14 @@ impl RegisterMetadata<'_> {
         let endpoint = self.validate()?;
         let user = endpoint.user;
         if self.contact != crate::contact(user, self.local, endpoint.port)?
-            && self.contact != format!("<sip:{user}@[{}]:{}>", self.local, endpoint.port)
+            && self.contact != format!("<sip:{user}@{}:{}>", host(self.local), endpoint.port)
         {
             return Err(Error::InvalidContact);
         }
         Ok(format!(
             concat!(
                 "REGISTER sip:{domain} SIP/2.0\r\n",
-                "Via: SIP/2.0/UDP [{local}]:{port};branch=z9hG4bK{branch:x};rport\r\n",
+                "Via: SIP/2.0/UDP {local}:{port};branch=z9hG4bK{branch:x};rport\r\n",
                 "Max-Forwards: 70\r\nFrom: <sip:{user}@{domain}>;tag={tag:x}\r\n",
                 "To: <sip:{user}@{domain}>\r\nCall-ID: {call}\r\nCSeq: {sequence} REGISTER\r\n",
                 "Contact: {contact}\r\nExpires: {expires}\r\n",
@@ -115,7 +113,7 @@ impl RegisterMetadata<'_> {
                 "Content-Length: 0\r\n\r\n"
             ),
             domain = self.domain,
-            local = self.local,
+            local = host(self.local),
             port = self.via_port,
             branch = self.branch,
             user = user,

@@ -1,4 +1,4 @@
-use crate::{Error, Mode, Request, Response};
+use crate::{address, Error, Mode, Request, Response};
 use std::fmt::Write;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
@@ -8,6 +8,7 @@ use std::sync::Arc;
 /// randomness for each call and a source of 48-bit branch suffixes.
 pub struct Session {
     pub me: Ipv6Addr,
+    /// Via sent-by port. This is the UE's protected server port.
     pub port: u16,
     pub pcscf: Ipv6Addr,
     pub proxy_port: u16,
@@ -24,9 +25,10 @@ pub struct Session {
 }
 
 pub fn offer_sdp(me: Ipv6Addr, sdp_id: u64, rtp: u16) -> String {
+    let me = address::sdp(me);
     format!(
         concat!(
-            "v=0\r\no=- {} 1 IN IP6 {}\r\ns=-\r\nc=IN IP6 {}\r\nt=0 0\r\n",
+            "v=0\r\no=- {} 1 IN {}\r\ns=-\r\nc=IN {}\r\nt=0 0\r\n",
             "m=audio {} RTP/AVP 116 96 111 110\r\nb=AS:49\r\n",
             "a=rtpmap:116 AMR-WB/16000/1\r\na=fmtp:116 mode-change-capability=2;max-red=0\r\n",
             "a=rtpmap:96 AMR/8000/1\r\na=fmtp:96 mode-change-capability=2;max-red=0\r\n",
@@ -117,6 +119,7 @@ impl Dialog {
 /// Keep the initial Via and security agreement fixed for CANCEL and refusal ACK.
 pub(crate) struct Wire {
     session: Session,
+    pub tcp: bool,
     current_path: Option<(u16, String, String)>,
     pub call_id: String,
     pub from_tag: String,
@@ -144,7 +147,7 @@ pub(crate) struct Packet {
 }
 
 impl Wire {
-    pub fn new(mut session: Session, number: &str, mode: Mode) -> Result<Self, Error> {
+    pub fn new(mut session: Session, target: String, mode: Mode) -> Result<Self, Error> {
         let persistent = mode != Mode::Standalone;
         if session.port == 0
             || session.proxy_port == 0
@@ -162,18 +165,38 @@ impl Wire {
         }
         session.routes.insert(
             0,
-            format!("<sip:[{}]:{};lr>", session.pcscf, session.proxy_port),
+            format!(
+                "<sip:{}:{};lr>",
+                address::host(session.pcscf),
+                session.proxy_port
+            ),
         );
-        Ok(Self {
+        let mut wire = Self {
+            tcp: false,
             call_id: format!("{:x}@a22x", session.call_id),
             from_tag: format!("{:x}", session.from_tag),
-            target: format!("tel:{number}"),
+            target,
             invite_branch: branch(&session),
             offer: offer_sdp(session.me, session.sdp_id, session.rtp_port),
             persistent,
             current_path: None,
             session,
-        })
+        };
+        // RFC 3261 §18.1.1 reserves 200 bytes on the 1400-byte IMS link.
+        // The access owner can still insert a serving-cell header after
+        // rendering. Its longest form fits within this reservation below.
+        const SAFE_DATAGRAM: usize = 1400 - 200;
+        const CELL_HEADER: usize =
+            "\r\nP-Access-Network-Info: 3GPP-E-UTRAN-FDD;utran-cell-id-3gpp=".len() + 6 + 4 + 7;
+        let extra = if persistent && wire.session.pani.as_deref().is_none_or(str::is_empty) {
+            CELL_HEADER
+        } else {
+            0
+        };
+        // The INVITE branch is already fixed. All messages in the same
+        // transaction and dialog retain the chosen transport.
+        wire.tcp = wire.render(Method::Invite, 1).bytes.len() + extra >= SAFE_DATAGRAM;
+        Ok(wire)
     }
 
     pub fn change_path(&mut self, port: u16, contact: &str, server: &str) -> Result<(), Error> {
@@ -188,6 +211,12 @@ impl Wire {
         self.current_path
             .as_ref()
             .map_or(&self.session.contact, |path| &path.1)
+    }
+
+    /// The endpoint, unless it has another IP version than this side. The
+    /// modem channel takes one version for both.
+    pub fn reachable(&self, remote: Option<crate::Endpoint>) -> Option<crate::Endpoint> {
+        remote.filter(|(ip, _)| address::same_version(*ip, self.session.me))
     }
 
     pub fn routes(&self) -> &[String] {
@@ -232,7 +261,12 @@ impl Wire {
         } else {
             512
         });
-        write!(out, "{name} {target} SIP/2.0\r\nVia: SIP/2.0/UDP [{}]:{port};branch={branch};rport\r\nMax-Forwards: 70\r\n", s.me).unwrap();
+        let (proto, rport) = if self.tcp {
+            ("TCP", "")
+        } else {
+            ("UDP", ";rport")
+        };
+        write!(out, "{name} {target} SIP/2.0\r\nVia: SIP/2.0/{proto} {}:{port};branch={branch}{rport}\r\nMax-Forwards: 70\r\n", address::host(s.me)).unwrap();
         for route in routes {
             write!(out, "Route: {route}\r\n").unwrap();
         }
@@ -265,7 +299,9 @@ impl Wire {
                 }
                 out.push_str(concat!(
                     "Supported: 100rel,timer\r\nSession-Expires: 1800\r\n",
-                    "Allow: INVITE,ACK,CANCEL,BYE,UPDATE,PRACK,OPTIONS\r\n"
+                    "Allow: INVITE,ACK,CANCEL,BYE,UPDATE,PRACK,OPTIONS\r\n",
+                    // RFC 5009. Stock sends it for every carrier.
+                    "P-Early-Media: supported\r\n"
                 ));
                 self.offer.as_str()
             }
@@ -303,11 +339,28 @@ impl Wire {
         timer: bool,
         body: &str,
     ) -> String {
-        let mut out = String::from(if other {
-            "SIP/2.0 481 Call/Transaction Does Not Exist\r\n"
+        let status = if other {
+            "481 Call/Transaction Does Not Exist"
         } else {
-            "SIP/2.0 200 OK\r\n"
-        });
+            "200 OK"
+        };
+        self.answer(status, request, contact, timer, body)
+    }
+
+    /// A refusal inside the dialog. The call itself is not touched.
+    pub fn refuse(&self, status: &str, request: &Request<'_>) -> String {
+        self.answer(status, request, false, false, "")
+    }
+
+    fn answer(
+        &self,
+        status: &str,
+        request: &Request<'_>,
+        contact: bool,
+        timer: bool,
+        body: &str,
+    ) -> String {
+        let mut out = format!("SIP/2.0 {status}\r\n");
         for via in request.vias {
             write!(out, "Via: {via}\r\n").unwrap();
         }
@@ -322,7 +375,14 @@ impl Wire {
         }
         if timer {
             if let Some(value) = request.session_expires {
-                write!(out, "Require: timer\r\nSession-Expires: {value}\r\n").unwrap();
+                // RFC 4028 section 9: the answer names the refresher, also
+                // when the request leaves the choice to us.
+                let named = value.split(';').skip(1).any(|part| {
+                    let name = part.split('=').next().unwrap_or_default().trim();
+                    name.eq_ignore_ascii_case("refresher")
+                });
+                let by = if named { "" } else { ";refresher=uac" };
+                write!(out, "Require: timer\r\nSession-Expires: {value}{by}\r\n").unwrap();
             }
         }
         finish(&mut out, body);

@@ -3,11 +3,11 @@
 use super::{Error, Result};
 use a22x_audio_core::{Helper, Session};
 use std::fs::File;
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 
 /// Do not pass an inherited copy of any input descriptor to the helper.
 pub(crate) fn check_fd(file: &File, output: bool) -> Result<()> {
@@ -69,7 +69,39 @@ impl Program {
         })
     }
 
-    pub fn start(&self, session: Session, sink: &File) -> Result<Process> {
+    /// `left`: the last helper has not cleaned up. This one does it first, and
+    /// answers for the headset request which is still open, 0 for none.
+    pub fn start(
+        &self,
+        session: Session,
+        sink: &File,
+        prepare: bool,
+        left: Option<u64>,
+    ) -> Result<Process> {
+        self.launch(
+            session,
+            sink,
+            if prepare { Job::Prepare } else { Job::Run },
+            left,
+        )
+    }
+
+    /// Without a call: only undo what the killed helper has left, and end.
+    pub fn clean(&self, session: Session, sink: &File, token: u64) -> Result<Process> {
+        self.launch(session, sink, Job::Clean, Some(token))
+    }
+
+    fn launch(
+        &self,
+        session: Session,
+        sink: &File,
+        job: Job,
+        left: Option<u64>,
+    ) -> Result<Process> {
+        if job != Job::Run && session.helper != Helper::Voice {
+            return Err(Error::WrongState);
+        }
+        let prepare = job == Job::Prepare;
         if stamp(&self.file, self.uid)? != self.stamp {
             return Err(Error::Stale);
         }
@@ -78,12 +110,20 @@ impl Program {
             .env("PATH", "/usr/bin:/bin")
             .process_group(0)
             .stdin(Stdio::piped())
-            .stdout(Stdio::from(sink.try_clone()?))
+            .stdout(match session.helper {
+                Helper::Voice => Stdio::piped(),
+                Helper::Inhibit => Stdio::from(sink.try_clone()?),
+            })
             .stderr(Stdio::from(sink.try_clone()?));
         if let Some(runtime) = self.runtime {
             cmd.env("A22X_RUNTIME", runtime);
         }
+        if let Some(token) = left {
+            cmd.env(LEFT, token.to_string());
+        }
         match session.helper {
+            Helper::Voice if prepare => cmd.arg0("a22x-voice").arg("--ims-receive"),
+            Helper::Voice if job == Job::Clean => cmd.arg0("a22x-voice").arg("off"),
             Helper::Voice => cmd.arg0("a22x-voice").args(["run", "earpiece"]),
             Helper::Inhibit => cmd.arg0("systemd-inhibit").args([
                 "--what=sleep:idle",
@@ -95,11 +135,19 @@ impl Program {
             ]),
         };
         let mut child = cmd.spawn()?;
-        drop(child.stdin.take());
+        if !prepare {
+            drop(child.stdin.take());
+        }
+        let report = child.stdout.take().filter(nonblocking);
         Ok(Process {
             child,
+            report,
+            ready: false,
+            may_activate: prepare,
             session,
             token: None,
+            left: left.filter(|token| *token != 0),
+            clean: false,
             disputed: None,
             reaped: false,
             forced: false,
@@ -107,21 +155,130 @@ impl Program {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Job {
+    Run,
+    Prepare,
+    Clean,
+}
+
+/// Read by a22x-voice.
+const LEFT: &str = "A22X_VOICE_LEFT";
+
+fn nonblocking(pipe: &ChildStdout) -> bool {
+    // SAFETY: F_GETFL and F_SETFL only change the flags of this live pipe.
+    unsafe {
+        let flags = libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL);
+        flags >= 0 && libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
+    }
+}
+
 pub(crate) struct Process {
     child: Child,
+    /// One byte comes here once the modem has confirmed the speech channel.
+    report: Option<ChildStdout>,
+    ready: bool,
+    may_activate: bool,
     pub session: Session,
     pub token: Option<u64>,
+    /// The open request of an earlier helper.
+    pub left: Option<u64>,
+    /// It has ended as it should, so nothing of it stays behind.
+    pub clean: bool,
     pub disputed: Option<u64>,
     reaped: bool,
     forced: bool,
 }
 
 impl Process {
+    pub fn may_report(&self) -> bool {
+        self.report.is_some()
+    }
+
+    pub fn ready(&self) -> bool {
+        self.ready && !self.reaped
+    }
+
+    /// Nonblocking. Anything but the one expected byte is no confirmation.
+    pub fn listen(&mut self) {
+        let Some(pipe) = self.report.as_mut() else {
+            return;
+        };
+        let mut word = [0; 1];
+        match pipe.read(&mut word) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            result => {
+                self.ready = matches!(result, Ok(1)) && word == *b"R";
+                self.report = None;
+            }
+        }
+    }
+
+    /// Keep the writer for the full lifetime of the helper. A dead parent
+    /// must revoke the audio lease even after successful activation.
+    pub fn activate(&mut self) -> Result<()> {
+        if !std::mem::take(&mut self.may_activate)
+            || self.forced
+            || self.disputed.is_some()
+            || self.token.is_some()
+            || self.exited()?
+        {
+            return Err(Error::Stale);
+        }
+        let pipe = self.child.stdin.as_mut().ok_or(Error::Stale)?;
+        if pipe.write(b"A")? != 1 {
+            return Err(Error::Uncertain);
+        }
+        Ok(())
+    }
+
     pub fn exited(&mut self) -> Result<bool> {
         if !self.reaped {
-            self.reaped = self.child.try_wait()?.is_some();
+            let status = self.child.try_wait()?;
+            self.reaped = status.is_some();
+            self.clean = status.is_some_and(|s| s.success());
         }
         Ok(self.reaped)
+    }
+
+    /// One orderly stop of the exact voice child on terminal exit. No HFP
+    /// token, prepared receiver, repeated signal or forced success is valid.
+    pub fn finish_voice(&mut self, mut check: impl FnMut() -> Result<()>) -> Result<()> {
+        use std::time::{Duration, Instant};
+        if self.session.helper != Helper::Voice
+            || self.may_activate
+            || self.forced
+            || self.token.is_some()
+            || self.disputed.is_some()
+        {
+            return Err(Error::Stale);
+        }
+        check()?;
+        if self.exited()? {
+            return Err(Error::Stale);
+        }
+        self.terminate()?;
+        let limit = Instant::now() + Duration::from_millis(u64::from(super::VOICE_STOP_MS));
+        while Instant::now() < limit {
+            check()?;
+            if Instant::now() >= limit {
+                break;
+            }
+            if let Some(status) = self.child.try_wait()? {
+                self.reaped = true;
+                return status.success().then_some(()).ok_or(Error::Uncertain);
+            }
+            std::thread::sleep(
+                limit
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_nanos(super::STOP_POLL_NS)),
+            );
+        }
+        Err(Error::Uncertain)
     }
 
     pub fn terminate(&self) -> Result<()> {

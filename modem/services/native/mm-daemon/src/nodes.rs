@@ -13,6 +13,25 @@ type Result<T> = std::result::Result<T, Error>;
 fn bad(_: std::io::Error) -> Error {
     Error::Aborted
 }
+
+/// A read of a record which the kernel is updating right now: it defers the
+/// reader (EAGAIN, EBUSY) or a signal cut it short (EINTR). That is a moment,
+/// not a lost record: the caller reads again later. Anything else is lost.
+fn deferred(e: std::io::Error) -> Error {
+    match e.raw_os_error() {
+        Some(libc::EAGAIN | libc::EBUSY | libc::EINTR) => Error::InProgress,
+        _ => Error::Aborted,
+    }
+}
+fn optional_fault(node: Node, paired: bool, empty: bool, e: std::io::Error) -> Error {
+    if node == Node::SecondaryResult {
+        deferred(e)
+    } else if node == Node::Dual && paired && empty && e.raw_os_error() == Some(libc::EAGAIN) {
+        Error::InProgress
+    } else {
+        bad(e)
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Identity(u64, u64);
 fn identity(meta: &Metadata) -> Identity {
@@ -36,6 +55,9 @@ pub enum Node {
     Dual,
     ModeOne,
     ModeTwo,
+    NrConfigOne,
+    NrConfigTwo,
+    Ims2Session,
     Apn,
     SignalLane,
     SecondaryQuery,
@@ -47,7 +69,8 @@ const QUERY: usize = 6;
 const RESULT: usize = 7;
 const REPORTS: usize = 8;
 const EQUIPMENT: usize = 9;
-const OPTIONAL_COUNT: usize = 10;
+const IMS2_SESSION: usize = 12;
+const OPTIONAL_COUNT: usize = 13;
 
 impl Node {
     pub fn calls(slot: Slot) -> Self {
@@ -82,6 +105,9 @@ impl Node {
             Self::SecondaryResult => Some(RESULT),
             Self::Reports => Some(REPORTS),
             Self::Equipment => Some(EQUIPMENT),
+            Self::NrConfigOne => Some(10),
+            Self::NrConfigTwo => Some(11),
+            Self::Ims2Session => Some(IMS2_SESSION),
             _ => None,
         }
     }
@@ -99,7 +125,10 @@ impl Node {
             | Self::SecondaryNr
             | Self::Dual
             | Self::ModeOne
-            | Self::ModeTwo => return None,
+            | Self::ModeTwo
+            | Self::NrConfigOne
+            | Self::NrConfigTwo
+            | Self::Ims2Session => return None,
             Self::Calls | Self::Command => FileName::Calls,
             Self::Calls1 => FileName::Calls1,
             Self::Sec => FileName::Sec,
@@ -119,6 +148,9 @@ impl Node {
             Self::Dual => "dual_v1",
             Self::ModeOne => "net_mode1_v1",
             Self::ModeTwo => "net_mode2_v1",
+            Self::NrConfigOne => "net_nr_config1_v1",
+            Self::NrConfigTwo => "net_nr_config2_v1",
+            Self::Ims2Session => "ims2_session_v1",
             Self::SignalLane => "data_lane",
             Self::SecondaryQuery => "sim2_settings_v1",
             Self::SecondaryResult => "sim2_result_v1",
@@ -135,9 +167,14 @@ impl Node {
             Self::SecondaryQuery | Self::SecondaryResult | Self::Reports | Self::Equipment => {
                 return None
             }
-            Self::SecondaryNr | Self::Dual | Self::ModeOne | Self::ModeTwo | Self::SignalLane => {
-                return None
-            }
+            Self::SecondaryNr
+            | Self::Dual
+            | Self::ModeOne
+            | Self::ModeTwo
+            | Self::NrConfigOne
+            | Self::NrConfigTwo
+            | Self::Ims2Session
+            | Self::SignalLane => return None,
             Self::Calls | Self::Calls1 => Source::Voice,
             Self::Sec => Source::Sec,
             Self::Inbox2 => Source::Sms,
@@ -190,6 +227,16 @@ impl Nodes {
         };
         this.pin_optional();
         Ok(this)
+    }
+    /// Pins no node, so every read fails.
+    #[cfg(all(test, feature = "service"))]
+    pub(crate) fn none() -> Self {
+        Self {
+            uid: 0,
+            optional: [None; OPTIONAL_COUNT],
+            dirs: [Identity(0, 0); 2],
+            nodes: [Identity(0, 0); 10],
+        }
     }
     #[cfg(feature = "service")]
     pub fn system() -> Result<Self> {
@@ -249,6 +296,9 @@ impl Nodes {
             // A missing or unsuitable report source cannot affect any admission.
             Node::Reports,
             Node::Equipment,
+            Node::NrConfigOne,
+            Node::NrConfigTwo,
+            Node::Ims2Session,
         ] {
             let Some(id) = self.identity(node) else {
                 continue;
@@ -434,6 +484,24 @@ impl Nodes {
         self.optional[REPORTS].is_some()
     }
 
+    /// Old modules do not have this endpoint. A lost pin, malformed file,
+    /// unreadable directory or replacement is never an old module.
+    #[cfg(all(feature = "service", not(feature = "guest")))]
+    pub(crate) fn ims2_session(&self) -> Result<Option<Vec<u8>>> {
+        let node = Node::Ims2Session;
+        if self.optional[IMS2_SESSION].is_some() {
+            return self.read(node).map(Some);
+        }
+        let dir = self.parent(node);
+        if Self::directory(&dir, self.uid)? != self.dirs[0] {
+            return Err(Error::Stale);
+        }
+        match dir.join(node.name()).symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            _ => Err(Error::Stale),
+        }
+    }
+
     /// n086 reports_show emits eight rows at most. Each has two decimal
     /// u32s, a four-digit command, three spaces, up to 700 bytes rendered
     /// as at most three characters each, and a newline. No raw read port.
@@ -507,6 +575,17 @@ impl Nodes {
     }
 
     pub fn read(&self, node: Node) -> Result<Vec<u8>> {
+        self.read_record(node, false)
+    }
+
+    /// Only the mode observer may distinguish a deferred seqlock cut
+    /// from a missing record. Every other reader retains its own policy.
+    #[cfg(not(feature = "guest"))]
+    pub(crate) fn mode_pair(&self) -> Result<Vec<u8>> {
+        self.read_record(Node::Dual, true)
+    }
+
+    fn read_record(&self, node: Node, paired: bool) -> Result<Vec<u8>> {
         if matches!(node, Node::Apn | Node::SecondaryQuery | Node::Equipment) {
             return Err(Error::Unsupported);
         }
@@ -552,7 +631,16 @@ impl Nodes {
                     return Err(Error::NotFound);
                 }
             }
-            read.map_err(bad)?;
+            if paired && read.is_err() {
+                let id = self.check(node, &reader.get_ref().metadata().map_err(bad)?)?;
+                if self.optional[node.optional().ok_or(Error::Protocol)?] != Some(id)
+                    || self.identity(node) != Some(id)
+                    || Self::directory(&self.parent(node), self.uid)? != self.dirs[0]
+                {
+                    return Err(Error::Stale);
+                }
+            }
+            read.map_err(|e| optional_fault(node, paired, buf.is_empty(), e))?;
             if buf.len() > limit {
                 return Err(Error::TooMany);
             }
@@ -576,6 +664,34 @@ impl Nodes {
 
 #[cfg(test)]
 #[test]
+fn ims2_session_is_an_independent_passive_endpoint() {
+    let node = Node::Ims2Session;
+    assert_eq!(node.name(), "ims2_session_v1");
+    assert_eq!(node.optional(), Some(IMS2_SESSION));
+    assert_ne!(node.optional(), Node::NrConfigTwo.optional());
+    assert!(!node.writable());
+    assert!(node.file().is_none() && node.source().is_none());
+    assert!(node.settings_mode().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn nr_config_is_optional_read_only_and_uses_distinct_pins() {
+    for (node, index, name) in [
+        (Node::NrConfigOne, 10, "net_nr_config1_v1"),
+        (Node::NrConfigTwo, 11, "net_nr_config2_v1"),
+    ] {
+        assert_eq!(node.name(), name);
+        assert_eq!(node.optional(), Some(index));
+        assert!(index > EQUIPMENT && index < OPTIONAL_COUNT);
+        assert!(!node.writable());
+        assert!(node.file().is_none() && node.source().is_none());
+        assert!(node.settings_mode().is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn reports_have_no_general_endpoint_or_command_role() {
     let reports = Node::Reports;
     assert_eq!(reports.name(), "reports");
@@ -588,3 +704,62 @@ fn reports_have_no_general_endpoint_or_command_role() {
 #[cfg(all(test, not(feature = "service")))]
 #[path = "nodes/secondary_tests.rs"]
 mod secondary_tests;
+
+#[cfg(test)]
+mod deferred_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_wholly_unavailable_paired_cut_can_defer_the_mode_observer() {
+        for node in [
+            Node::Dual,
+            Node::ModeOne,
+            Node::ModeTwo,
+            Node::SecondaryNr,
+            Node::Signal,
+        ] {
+            for paired in [false, true] {
+                for empty in [false, true] {
+                    for code in [
+                        libc::EBUSY,
+                        libc::EINTR,
+                        libc::EIO,
+                        libc::ENODEV,
+                        libc::EBADF,
+                        libc::ENODATA,
+                        libc::EAGAIN,
+                    ] {
+                        let error = optional_fault(
+                            node,
+                            paired,
+                            empty,
+                            std::io::Error::from_raw_os_error(code),
+                        );
+                        let busy = node == Node::Dual && paired && empty && code == libc::EAGAIN;
+                        assert_eq!(
+                            error,
+                            if busy {
+                                Error::InProgress
+                            } else {
+                                Error::Aborted
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// sim2_result_v1 answers EAGAIN while the kernel updates the record.
+    /// Before, that ended the SIM2 start as Aborted and MM with exit 73.
+    #[test]
+    fn a_deferred_read_is_a_moment_and_a_failed_one_is_lost() {
+        let error = |code| deferred(std::io::Error::from_raw_os_error(code));
+        for code in [libc::EAGAIN, libc::EBUSY, libc::EINTR] {
+            assert_eq!(error(code), Error::InProgress);
+        }
+        for code in [libc::EIO, libc::ENODEV, libc::EBADF] {
+            assert_eq!(error(code), Error::Aborted);
+        }
+    }
+}

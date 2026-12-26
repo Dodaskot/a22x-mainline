@@ -119,6 +119,126 @@ impl Legacy {
     }
 }
 
+/// Non-authorizing diagnostics. Keep only allowlisted classes and reasons,
+/// never a raw state word, a sample, a setting, a run or a card identifier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LegacyBlock {
+    CircuitMissing,
+    CircuitBeforeCard,
+    Not2g,
+    DomainMismatch,
+    FlagsMissing,
+    Flag1,
+    Flag2,
+    Flag3,
+    Flag4,
+    DRun,
+    ERun,
+    Override,
+    DataOff,
+    ImsNotClear,
+    InitialPending,
+    LteNotAllowed,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct LegacyWait {
+    pub circuit: &'static str,
+    pub packet: &'static str,
+    blocked: u16,
+}
+
+impl LegacyWait {
+    pub fn reasons(self) -> impl Iterator<Item = LegacyBlock> {
+        use LegacyBlock::*;
+        [
+            CircuitMissing,
+            CircuitBeforeCard,
+            Not2g,
+            DomainMismatch,
+            FlagsMissing,
+            Flag1,
+            Flag2,
+            Flag3,
+            Flag4,
+            DRun,
+            ERun,
+            Override,
+            DataOff,
+            ImsNotClear,
+            InitialPending,
+            LteNotAllowed,
+        ]
+        .into_iter()
+        .filter(move |reason| self.blocked & (1 << *reason as u8) != 0)
+    }
+}
+
+impl core::fmt::Debug for LegacyWait {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "cs={} ps={} blocked=", self.circuit, self.packet)?;
+        f.debug_list().entries(self.reasons()).finish()
+    }
+}
+
+impl Legacy {
+    /// Called only after the existing guard has denied the selection.
+    /// Bit numbers are zero-based. Do not assign them to a SIM here.
+    pub(crate) fn detail(self, sample: Sample, via: Registration) -> LegacyWait {
+        use LegacyBlock::*;
+        let key = sample.key();
+        let cs = sample.cs();
+        let ps = sample.ps();
+        let class = |act| match act {
+            Some(1) => "gsm",
+            Some(2) => "gprs",
+            Some(3) => "edge",
+            Some(33) => "lte",
+            Some(_) => "other",
+            None => "none",
+        };
+        let mut blocked = 0u16;
+        let mut mark = |reason: LegacyBlock, denied: bool| {
+            if denied {
+                blocked |= 1 << reason as u8;
+            }
+        };
+        mark(CircuitMissing, cs.is_none());
+        if let Some(cs) = cs {
+            mark(CircuitBeforeCard, cs.event <= key.card_event);
+            mark(Not2g, !matches!(cs.act, 1..=3));
+            mark(
+                DomainMismatch,
+                match via {
+                    Registration::Packet => {
+                        ps.is_none_or(|ps| ps.code != cs.code || ps.act != cs.act)
+                    }
+                    Registration::Circuit => false,
+                    Registration::Wait => true,
+                },
+            );
+        }
+        mark(FlagsMissing, self.flags.is_none());
+        if let Some(flags) = self.flags {
+            for (bit, reason) in [(1, Flag1), (2, Flag2), (3, Flag3), (4, Flag4)] {
+                mark(reason, flags & (1 << bit) != 0);
+            }
+        }
+        mark(DRun, self.d_run != Some(key.run_ns));
+        mark(ERun, self.e_run != Some(key.run_ns));
+        mark(Override, !self.no_apn_override);
+        mark(DataOff, !self.data_enabled);
+        mark(ImsNotClear, !self.ims_unregistered);
+        mark(InitialPending, !self.no_initial_pending);
+        mark(LteNotAllowed, self.allowed_modes & 8 == 0);
+        LegacyWait {
+            circuit: class(cs.map(|d| d.act)),
+            packet: class(ps.map(|d| d.act)),
+            blocked,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub struct Evidence {
     pub current_line: bool,
@@ -214,6 +334,13 @@ impl Snapshot {
             && e.legacy.data_enabled
             && now.consistent(e.wake_offset_ns)
             && self.current.registration_gate(via) == Gate::Open
+    }
+
+    // Data-only reuse of a retained Internet selection. The packet check
+    // also rejects a conflicting circuit registration. The observer's
+    // registration verdict for initial profile work remains unchanged.
+    pub(crate) fn confirms_nr_data(self, now: Clocks) -> bool {
+        self.current.sample().standalone_nr() && self.confirms_apn(now, Registration::Packet)
     }
 
     pub fn quiet(self, now: Clocks) -> bool {

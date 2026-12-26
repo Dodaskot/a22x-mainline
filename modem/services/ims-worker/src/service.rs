@@ -150,8 +150,18 @@ pub struct Service<S> {
 }
 impl<S: Store> Service<S> {
     pub fn new(owner: Binding, clock: Clock, store: S) -> std::io::Result<Self> {
+        Self::after_ticket(owner, clock, store, 0)
+    }
+    /// Continue only the ticket counter of a drained worker of this binding.
+    /// All sessions, flows and permissions still start empty.
+    pub fn after_ticket(
+        owner: Binding,
+        clock: Clock,
+        store: S,
+        floor: u64,
+    ) -> std::io::Result<Self> {
         Ok(Self {
-            reg: reg::State::new(owner, clock, store)?,
+            reg: reg::State::after_ticket(owner, clock, store, floor)?,
             actions: Vec::new(),
             dialog: None,
             serial: 0,
@@ -680,6 +690,13 @@ impl<S: Store> Service<S> {
                 out.push(Intent::Line(line.into()));
                 return Ok(());
             }
+            // A second dial that could not even reserve its place.
+            (Dialog::Multi, "multi")
+                if detail.strip_prefix("refused ").is_some_and(wire::detail) =>
+            {
+                out.push(Intent::Line(line.into()));
+                return Ok(());
+            }
             (
                 Dialog::Multi
                 | Dialog::Incoming { active: true, .. }
@@ -689,10 +706,22 @@ impl<S: Store> Service<S> {
                 let (key, rest) = detail.split_once(' ').ok_or(Error::Protocol)?;
                 let (state, data) = rest.split_once(' ').unwrap_or((rest, ""));
                 if !wire::leg_key(key)
-                    || !matches!(state, "active" | "held" | "waiting" | "ended" | "failed")
+                    || !matches!(
+                        state,
+                        "active"
+                            | "held"
+                            | "waiting"
+                            | "dialing"
+                            | "alerting"
+                            | "joined"
+                            | "ended"
+                            | "failed"
+                    )
                     || (!data.is_empty() && !wire::detail(data))
                     || (state == "waiting" && !data.is_empty() && !wire::number(data))
-                    || (!matches!(dialog, Dialog::Multi) && state != "active")
+                    // A real call opens the group, never a conference server.
+                    || (!matches!(dialog, Dialog::Multi)
+                        && (state != "active" || key.starts_with("3-")))
                 {
                     return Err(Error::Protocol);
                 }

@@ -3,7 +3,7 @@ use super::{
     leg::Method,
     sip,
     timers::{Change, Kind, Offer, Repeat, Retry},
-    Action, Control, Error, Key, Phase, Result, State, ALLOW,
+    Acquired, Action, Control, Error, Key, Phase, Result, Start, State, ALLOW,
 };
 
 impl State {
@@ -15,20 +15,64 @@ impl State {
         Ok(())
     }
 
-    fn acquire(&mut self, key: Key, io: &mut dyn Control) -> Result<bool> {
-        if self.playing.is_some() || self.fenced {
+    pub(super) fn acquire(&mut self, start: Start, io: &mut dyn Control) -> Result {
+        if self.playing.is_some() || self.starting.is_some() || self.fenced {
             return Err(Error::Rejected);
         }
+        let key = start.key();
         self.playing = Some(key);
-        if io.acquire(self.leg(key).ok_or(Error::NotFound)?.media()) {
-            Ok(true)
-        } else {
-            self.release(io)?;
-            Ok(false)
+        let leg = self.leg_mut(key)?;
+        leg.endpoint = leg.peer.endpoint;
+        leg.format = leg.agreed();
+        match io.acquire_media(leg.media()) {
+            Acquired::Ready => self.started(start, true, io),
+            Acquired::Refused => self.started(start, false, io),
+            Acquired::Pending => {
+                self.starting = Some(start);
+                Ok(())
+            }
         }
     }
 
-    fn bye(&mut self, key: Key, io: &mut dyn Control) -> Result {
+    pub(super) fn started(&mut self, start: Start, ok: bool, io: &mut dyn Control) -> Result {
+        let key = start.key();
+        if !ok {
+            self.release(io)?;
+        }
+        match start {
+            Start::Answer(_) if ok => self.accept(key, io),
+            Start::Answer(_) => self.reject(key, 480, "failed-media", io),
+            Start::Resume(_) if ok => self.talking(key, io),
+            // Another offer can have come meanwhile.
+            Start::Renew(_) if ok => self.settled_offer(key, io),
+            Start::Resume(_) | Start::Renew(_) => self.leave(key, "failed-media", true, true, io),
+        }
+    }
+
+    fn settled_offer(&mut self, key: Key, io: &mut dyn Control) -> Result {
+        match self.leg(key) {
+            Some(leg) if leg.awaiting_ack.is_none() => self.retune(key, io),
+            _ => Ok(()),
+        }
+    }
+
+    /// The conversation has its audio. A call that was put aside before it
+    /// now returns by the rules for the end of this conversation.
+    pub(super) fn talking(&mut self, key: Key, io: &mut dyn Control) -> Result {
+        let legacy = self.legacy;
+        for leg in &mut self.legs {
+            if leg.key == key || !legacy {
+                leg.manual_hold = false;
+            }
+        }
+        let leg = self.leg_mut(key)?;
+        leg.phase = Phase::Active;
+        let detail = if leg.peer.holds() { "held-by-peer" } else { "" };
+        Self::event(io, key, "active", detail);
+        Ok(())
+    }
+
+    pub(super) fn bye(&mut self, key: Key, io: &mut dyn Control) -> Result {
         let leg = self
             .legs
             .iter_mut()
@@ -49,9 +93,28 @@ impl State {
         Ok(())
     }
 
-    fn interrupted(&self, kind: Offer, target: Option<Key>, io: &mut dyn Control) {
-        if let Some(target) = self.alive(target).filter(|_| kind == Offer::Hold) {
-            Self::event(io, target, "failed", "interrupted");
+    /// The peer of an unfinished hold is gone, so nothing keeps the call the
+    /// user already chose from taking the audio.
+    fn interrupted(&mut self, kind: Offer, target: Option<Key>, io: &mut dyn Control) {
+        if kind != Offer::Hold {
+            return;
+        }
+        if self.legacy || self.finished {
+            self.unsettled(target, "interrupted", io);
+        } else {
+            self.follow = self.alive(target);
+        }
+    }
+
+    /// The chosen call did not get the audio. A waiting or held one stays.
+    pub(super) fn unsettled(&mut self, target: Option<Key>, why: &str, io: &mut dyn Control) {
+        let Some(key) = self.alive(target) else {
+            return;
+        };
+        if self.calling(key) {
+            self.end_dial("failed:hold", io);
+        } else {
+            Self::event(io, key, "failed", why);
         }
     }
 
@@ -72,11 +135,39 @@ impl State {
         if self.playing == Some(key) {
             self.release(io)?;
         }
+        // Telecom returns to the held call after the user hangs up or the
+        // second call never connects. After the other side or the network
+        // ends a conversation, the return belongs to the user.
+        let returns = self.auto_return
+            || self.back.is_some()
+            || cause == "local"
+            || self.legs[index].phase != Phase::Active
+            || !recover;
         self.retire(index, cause, io);
+        if let Some(next) = self.follow.take() {
+            return self.connect(next, None, io);
+        }
+        if !returns {
+            self.leave_held(io);
+        }
         if recover {
             self.recover(io)?;
         }
         Ok(())
+    }
+
+    fn leave_held(&mut self, io: &mut dyn Control) {
+        if self.playing.is_some() || self.dialing.is_some() || self.finished {
+            return;
+        }
+        for leg in &mut self.legs {
+            if leg.phase == Phase::Held && !leg.manual_hold && !leg.local_stop {
+                leg.manual_hold = true;
+                leg.pending_resume = false;
+                // Distinct from "manual", the answer to the user's own hold.
+                Self::event(io, leg.key, "held", "kept");
+            }
+        }
     }
 
     fn retire(&mut self, index: usize, cause: &'static str, io: &mut dyn Control) {
@@ -90,8 +181,16 @@ impl State {
                 self.interrupted(r.kind, r.target, io);
             }
         }
-        if self.choice.is_some_and(|(k, _)| k == key) {
-            self.choice = None;
+        if let Some((target, action)) = self.choice {
+            if target == key {
+                self.choice = None;
+            } else if action == Action::Replace && self.legs[index].phase == Phase::Active {
+                // A reliable waiter can still be awaiting PRACK when its
+                // only active peer departs. Keep the waiter addressable,
+                // but retire the replacement request with that peer.
+                self.choice = None;
+                Self::event(io, target, "failed", "interrupted");
+            }
         }
         let leg = self.legs.remove(index);
         if self.changing(key) {
@@ -102,12 +201,24 @@ impl State {
             }
         }
         Self::event(io, key, "ended", cause);
+        self.conference_ended(key, cause, io);
     }
 
     pub(super) fn recover(&mut self, io: &mut dyn Control) -> Result {
-        if self.playing.is_some() || self.change.is_some() || self.retry.is_some() || self.finished
+        if self.playing.is_some()
+            || self.change.is_some()
+            || self.retry.is_some()
+            || self.dialing.is_some()
+            || self.finished
         {
             return Ok(());
+        }
+        if let Some(back) = self.back.take() {
+            if self.leg(back).is_some_and(|leg| leg.phase == Phase::Held)
+                && self.offer(back, Offer::Resume, None, false, io)?
+            {
+                return Ok(());
+            }
         }
         let Some(held) = self.remaining(Phase::Held) else {
             return Ok(());
@@ -195,7 +306,7 @@ impl State {
                 .alive(target)
                 .filter(|_| kind == Offer::Hold)
                 .unwrap_or(key);
-            Self::event(io, owner, "failed", "offer");
+            self.unsettled(Some(owner), "offer", io);
             if kind == Offer::Resume {
                 self.restore(target, io)?;
             }
@@ -247,6 +358,13 @@ impl State {
     }
 
     pub(super) fn act(&mut self, key: Key, action: Action, io: &mut dyn Control) -> Result {
+        self.back = None;
+        if self.calling(key) {
+            return self.act_dial(key, action, io);
+        }
+        if self.act_member(key, action, io)? {
+            return Ok(());
+        }
         let Some(leg) = self.leg(key) else {
             return Ok(());
         };
@@ -266,6 +384,8 @@ impl State {
         if self.choice.is_some()
             || self.change.is_some()
             || self.retry.is_some()
+            || self.dialing.is_some()
+            || self.conferring()
             || io.binding_loss()
             || self.finished
         {
@@ -300,6 +420,16 @@ impl State {
             || leg.refreshing.is_some()
         {
             Self::event(io, key, "failed", "pending");
+            return Ok(());
+        }
+        // act can run twice, once at command arrival and once after PRACK.
+        // Never reinterpret Replace as an independent answer or resume.
+        if action == Action::Replace
+            && current
+                .and_then(|k| self.leg(k))
+                .is_none_or(|peer| peer.phase != Phase::Active || peer.key == key)
+        {
+            Self::event(io, key, "failed", "state");
             return Ok(());
         }
         if leg.phase == Phase::Waiting {
@@ -337,6 +467,9 @@ impl State {
     }
 
     fn connect(&mut self, key: Key, previous: Option<Key>, io: &mut dyn Control) -> Result {
+        if self.dial_free(key) {
+            return Ok(());
+        }
         let Some(leg) = self.leg(key) else {
             return self.recover(io);
         };
@@ -356,9 +489,11 @@ impl State {
         if self.unavailable(key, io) {
             return self.reject(key, 480, "unavailable", io);
         }
-        if !self.acquire(key, io)? {
-            return self.reject(key, 480, "failed-media", io);
-        }
+        self.acquire(Start::Answer(key), io)
+    }
+
+    /// The channel is up. The answer may still find a crossed CANCEL.
+    fn accept(&mut self, key: Key, io: &mut dyn Control) -> Result {
         if self.cancelled(key, io)? {
             return Ok(());
         }
@@ -396,14 +531,11 @@ impl State {
         let Some(leg) = self.leg(tx.leg) else {
             return self.recover(io);
         };
-        if leg.local_stop || matches!(code, 408 | 481) {
+        let stopped = leg.local_stop;
+        if stopped || matches!(code, 408 | 481) {
             self.interrupted(tx.kind, tx.target, io);
-            let cause = if leg.local_stop {
-                "local"
-            } else {
-                "failed-dialog"
-            };
-            return self.leave(tx.leg, cause, leg.local_stop || code == 408, true, io);
+            let cause = if stopped { "local" } else { "failed-dialog" };
+            return self.leave(tx.leg, cause, stopped || code == 408, true, io);
         }
         let desired =
             tx.kind == Offer::Resume || tx.target.is_none() || self.alive(tx.target).is_some();
@@ -421,9 +553,7 @@ impl State {
                 next: self.now.saturating_add(units * 10_000_000),
             });
         } else if tx.kind == Offer::Hold {
-            if let Some(k) = self.alive(tx.target.or(Some(tx.leg))) {
-                Self::event(io, k, "failed", "hold");
-            }
+            self.unsettled(tx.target.or(Some(tx.leg)), "hold", io);
         } else {
             Self::event(io, tx.leg, "failed", "resume");
             self.restore(tx.target, io)?;
@@ -451,12 +581,14 @@ impl State {
             .and_then(|peer| {
                 let allowed = match tx.kind {
                     Offer::Hold => matches!(peer.mode, Mode::Receive | Mode::Inactive),
-                    Offer::Resume => peer.mode == Mode::Duplex,
+                    // The other side may hold this call by itself. That is
+                    // no reason to lose it.
+                    Offer::Resume => peer.mode == Mode::Duplex || !self.legacy,
                 };
                 if !contact_ok
                     || !allowed
                     || !tx.proposal.offered(&peer)
-                    || !leg.peer.precedes(&peer)
+                    || self.legacy && !leg.peer.precedes(&peer)
                 {
                     return Err(Error::Protocol);
                 }
@@ -474,9 +606,7 @@ impl State {
                 self.release(io)?;
                 self.leg_mut(key)?.phase = Phase::Held;
                 Self::event(io, key, "held", "");
-                if let Some(k) = self.alive(tx.target) {
-                    Self::event(io, k, "failed", "answer");
-                }
+                self.unsettled(tx.target, "answer", io);
                 self.offer(key, Offer::Resume, None, false, io)?;
             } else {
                 self.leave(key, "failed-answer", true, true, io)?;
@@ -498,21 +628,17 @@ impl State {
             } else {
                 self.recover(io)?;
             }
-        } else if self.acquire(key, io)? {
-            let leg = self.leg_mut(key)?;
-            leg.phase = Phase::Active;
-            leg.manual_hold = false;
-            Self::event(io, key, "active", "");
+            Ok(())
         } else {
-            self.leave(key, "failed-media", true, true, io)?;
+            self.acquire(Start::Resume(key), io)
         }
-        Ok(())
     }
 
     fn drop_all(&mut self, io: &mut dyn Control) -> Result {
         self.finished = true;
         self.retry = None;
         self.choice = None;
+        self.drop_dial(io);
         for key in self.keys().into_iter().flatten() {
             let Some(leg) = self.leg(key) else { continue };
             if leg.phase == Phase::Waiting {
@@ -529,15 +655,18 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn keys(&self) -> [Option<Key>; 2] {
+    pub(super) fn keys(&self) -> [Option<Key>; 3] {
         [
             self.legs.first().map(|l| l.key),
             self.legs.get(1).map(|l| l.key),
+            self.legs.get(2).map(|l| l.key),
         ]
     }
 
     pub(super) fn shutdown(&mut self, cause: &'static str, mut notify: bool, io: &mut dyn Control) {
         self.finished = true;
+        self.starting = None;
+        self.end_dial(cause, io);
         while let Some(leg) = self.legs.first() {
             let key = leg.key;
             if notify {

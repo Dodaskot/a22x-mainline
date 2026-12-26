@@ -88,6 +88,55 @@ fn observe(address: Option<u16>) -> Observation {
 }
 
 #[test]
+fn committed_cid6_close_beats_both_address_and_old_witness() {
+    let b = secondary().0;
+    let mut sample = Sample::fixture(b, 5, 6);
+    sample.packet.cid6 = Some(cid6::State::Configured {
+        configs: 1,
+        losses: 0,
+    });
+    let live = sample.witness();
+    assert!(live.unchanged_for_idle(&sample));
+    assert!(!sample.ended(Some(0)));
+    assert!(sample.connected());
+
+    sample.packet.cid6 = Some(cid6::State::Closed { configs: 1 });
+    assert!(sample.ready());
+    assert!(sample.closed() && !sample.connected());
+    assert!(!live.unchanged_for_idle(&sample));
+    assert!(sample.ended(Some(0)));
+    let after = sample.interface().unwrap();
+    assert!(after.link.is_none());
+    assert_eq!(after.closed, Some(1));
+
+    // Even an identical alias and a prompt new configuration cannot
+    // transfer SIP registration to the next packet session.
+    sample.packet.cid6 = Some(cid6::State::Configured {
+        configs: 2,
+        losses: 1,
+    });
+    assert!(sample.ended(Some(0)));
+    assert!(!sample.ended(Some(1)));
+    assert!(!live.unchanged_for_idle(&sample));
+    assert!(sample.connected());
+    let new = sample.interface().unwrap();
+    for action in [Action::Define, Action::Activate, Action::Configure] {
+        assert!(!sample.follows_release(&after, &new, false, action));
+        assert_eq!(
+            sample.follows_release(&after, &new, true, action),
+            action == Action::Activate
+        );
+    }
+    sample.packet.cid6 = Some(cid6::State::Configured {
+        configs: 3,
+        losses: 1,
+    });
+    assert!(!sample.follows_release(&after, &new, true, Action::Activate));
+    sample.packet.cid6 = None;
+    assert!(!sample.follows_release(&after, &new, true, Action::Activate));
+}
+
+#[test]
 fn secondary_witness_cannot_mix_events_or_registration_samples() {
     let (b, mut raw) = secondary();
     assert!(Packet::from_sample(b, &raw).is_ok());
@@ -189,6 +238,18 @@ fn only_configuration_completion_can_gain_an_address_for_the_same_interface() {
     assert!(same_interface(&after, &after, true));
     assert!(!same_interface(&after, &before, true));
     assert!(!same_interface(&after, &observe(Some(3)), true));
+    // The advisory route proof changes none of these comparisons: neither
+    // its appearance nor its absence may move or refuse a step.
+    let mut routed = after.clone();
+    routed.link = routed.link.map(Link::with_routes);
+    for finishing in [false, true] {
+        assert!(same_interface(&after, &routed, finishing));
+        assert!(same_interface(&routed, &after, finishing));
+    }
+    assert!(same_interface(&before, &routed, true));
+    let mut other = observe(Some(3));
+    other.link = other.link.map(Link::with_routes);
+    assert!(!same_interface(&after, &other, true));
     for n in 0..10 {
         let mut changed = after.clone();
         match n {
@@ -216,4 +277,83 @@ fn only_configuration_completion_can_gain_an_address_for_the_same_interface() {
         assert!(!same_interface(&before, &changed, true));
         assert!(!same_interface(&after, &changed, false));
     }
+}
+
+#[test]
+fn an_unchanged_modem_marker_alone_cannot_cover_a_changed_ims_network() {
+    for slot in Slot::ALL {
+        let owner = Binding {
+            slot,
+            generation: 7,
+        };
+        let observed = || Sample::fixture(owner, 2, 0);
+        let before = observed().witness();
+        assert!(before.unchanged_for_idle(&observed()));
+        assert!(!before.unchanged_for_idle(&Sample::fixture(owner, 3, 0)));
+        assert!(!before.unchanged_for_idle(&Sample::fixture(owner, 2, 3)));
+        for case in 0..5 {
+            let mut fresh = observed();
+            match case {
+                0 => fresh.link = None,
+                1 => fresh.packet.ready = false,
+                2 => fresh.packet.owner.generation += 1,
+                3 => fresh.packet.act = None,
+                _ => fresh.packet.code = None,
+            }
+            assert!(!before.unchanged_for_idle(&fresh));
+        }
+    }
+}
+
+#[test]
+fn ps1_lte_veto_also_reaches_the_volte_and_ussi_inputs() {
+    use a22x_ussd_service::{Availability, Mode};
+    let owner = Binding {
+        slot: Slot::One,
+        generation: 1,
+    };
+    for (registered, act, ps, admit) in [
+        (4, 33, Some(2), false), // PS33 with a later CS36. Legacy veto retained.
+        (4, 33, Some(0), false),
+        (0, 33, Some(1), false),
+        (8, 36, Some(2), false),
+        (12, 36, Some(6), false),
+        (12, 33, Some(2), true),
+        (8, 33, Some(6), true),
+        (12, 33, None, true), // Existing mixed-report module.
+    ] {
+        let raw = ImsSample {
+            radio: Radio::PrimaryRaw {
+                card: Status::Ready,
+                registered,
+                act,
+            },
+            generation: None,
+            ready: true,
+            ps,
+            act: Some(act),
+        };
+        let observed = Sample {
+            packet: Packet::from_sample(owner, &raw).unwrap(),
+            radio: raw.radio,
+            link: None,
+        };
+        // The confirmation retains the observed ACT even when admission was vetoed.
+        assert_eq!(observed.packet.act, Some(act));
+        let radio = observed.act().map(|n| (observed.owner(), n));
+        assert_eq!(radio == Some((owner, 33)), admit);
+        let availability = Availability {
+            registered: true,
+            worker_available: true,
+            in_call: false,
+            connected: true,
+            switching: false,
+            act: observed.act(),
+        };
+        for mode in [Mode::Online, Mode::Exempt] {
+            assert_eq!(availability.usable(mode), admit);
+        }
+    }
+    let peer = Sample::fixture(secondary().0, 5, 6);
+    assert_eq!(peer.act(), Some(33));
 }

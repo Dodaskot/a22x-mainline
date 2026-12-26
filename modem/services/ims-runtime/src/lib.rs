@@ -65,6 +65,8 @@ pub struct Runtime {
     generation_floor: [u64; 2],
     cooldown: [Cooldown; 2],
     wake: [Option<u64>; 2],
+    /// A worker which is stopped because of a doubt.
+    doubted: [bool; 2],
     closing: bool,
 }
 
@@ -191,6 +193,7 @@ impl Runtime {
             admit,
         )?;
         self.generation_floor[i] = binding.generation;
+        self.doubted[i] = false;
         let verified = config.verify()?;
         let now = clock()?.boot_ns;
         match self.service.attach(binding, verified, now) {
@@ -219,7 +222,7 @@ impl Runtime {
             Command::Busy => Kind::Busy,
             Command::Hangup => Kind::Hangup,
             Command::EnableMulti => Kind::EnableMulti,
-            Command::Multi { .. } => Kind::Multi,
+            Command::Multi { .. } | Command::DialLeg(_) | Command::Join(_) => Kind::Multi,
             Command::DropAll => Kind::DropAll,
             Command::Ussi(_) => Kind::Ussi,
         };
@@ -302,7 +305,11 @@ impl Runtime {
         for n in &out {
             if let NoticeKind::Withdraw(EventKind::Exited { planned, .. }) = &n.kind {
                 let i = n.binding.slot as usize;
-                self.cooldown[i].exited(now.boot_ns, *planned);
+                let planned = *planned && !std::mem::take(&mut self.doubted[i]);
+                self.cooldown[i].exited(now.boot_ns, planned);
+                if self.service.owed(n.binding.slot) == Some(false) {
+                    self.cooldown[i].soon(now.boot_ns);
+                }
                 if !self.closing && self.uncertain(n.binding.slot).is_none() {
                     self.wake[i] = self.cooldown[i].until_ns();
                 }
@@ -324,8 +331,34 @@ impl Runtime {
     pub fn stop(&mut self, binding: Binding) -> Result<(), Error> {
         self.service.stop(binding, clock()?.boot_ns)
     }
+    /// See [service::dispatch::Dispatcher::farewell].
+    pub fn farewell(&mut self, binding: Binding) -> Vec<String> {
+        self.service.farewell(binding)
+    }
     pub fn interrupt(&mut self, binding: Binding) -> Result<(), Error> {
         self.service.interrupt(binding)
+    }
+    /// See [service::Service::owed].
+    pub fn owed(&self, slot: Slot) -> Option<bool> {
+        self.service.owed(slot)
+    }
+    /// See [service::Service::apart].
+    pub fn apart(&mut self, binding: Binding) -> Result<(), Error> {
+        self.service.apart(binding)
+    }
+    /// End one worker because a step of its line is in doubt. The stop is
+    /// planned, but it counts as a failure for the pause before the next
+    /// one: a modem which stays silent must not get a client per second.
+    pub fn abandon(&mut self, binding: Binding) -> Result<(), Error> {
+        if self.drained(binding) {
+            return Ok(());
+        }
+        self.doubted[binding.slot as usize] = true;
+        self.stop(binding)?;
+        if !self.drained(binding) {
+            self.interrupt(binding)?;
+        }
+        Ok(())
     }
     /// End both workers without blocking MM. Continue step until both lanes
     /// are drained, and persist all outstanding doubts before destruction.
@@ -363,6 +396,17 @@ impl Runtime {
     }
     pub fn reader_available(&self, b: Binding) -> bool {
         self.service.reader_available(b)
+    }
+    pub fn sms_line(
+        &mut self,
+        b: Binding,
+        declared: bool,
+        line: service::dispatch::sms::submit::Line,
+    ) -> Result<(), Error> {
+        self.service.sms_line(b, declared, line)
+    }
+    pub fn sms_ready(&self, b: Binding) -> bool {
+        self.service.sms_ready(b)
     }
     pub fn owns_voice(&self, b: Binding) -> bool {
         self.service.owns_voice(b)

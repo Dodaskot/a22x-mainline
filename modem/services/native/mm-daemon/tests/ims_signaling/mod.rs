@@ -97,6 +97,7 @@ impl Values for Public {
                 client_port: h.client_port,
                 proxy_port: 5100,
                 server: "synthetic",
+                naming: Default::default(),
             },
         ))
     }
@@ -284,20 +285,36 @@ fn the_issuer_must_still_own_the_same_line_worker_and_registration() {
 }
 
 #[test]
-fn expired_send_before_or_during_lookup_is_fenced_without_a_write() {
-    for at in [5, 100] {
-        let s = scope(Slot::Two);
-        let (mut signal, mut v, peer) = queued(s.binding.slot);
-        delivery(
-            signal.consume(Some(s), at, &mut v, || Ok(100)).unwrap(),
-            s,
-            Outcome::Unknown,
-        );
-        assert!(signal.parts().0.stopped());
-        assert_eq!(v.reads, usize::from(at < 100));
-        assert_eq!(signal.handoff(job(s, 2), Some(s), 101), Handoff::Unknown);
-        empty(&peer);
-    }
+fn expired_send_during_lookup_is_fenced_without_a_write() {
+    let s = scope(Slot::Two);
+    let (mut signal, mut v, peer) = queued(s.binding.slot);
+    delivery(
+        signal.consume(Some(s), 5, &mut v, || Ok(100)).unwrap(),
+        s,
+        Outcome::Unknown,
+    );
+    assert!(signal.parts().0.stopped());
+    assert_eq!(v.reads, 1);
+    assert_eq!(signal.handoff(job(s, 2), Some(s), 101), Handoff::Unknown);
+    empty(&peer);
+}
+
+/// The phone slept, or the loop was held, past the deadline of a send
+/// that was handed over and never written: a known refusal, no doubt.
+#[test]
+fn a_send_expired_before_its_turn_is_refused_without_a_doubt() {
+    let s = scope(Slot::Two);
+    let (mut signal, mut v, peer) = queued(s.binding.slot);
+    delivery(
+        signal.consume(Some(s), 100, &mut v, || panic!()).unwrap(),
+        s,
+        Outcome::Rejected,
+    );
+    assert_eq!(signal.uncertain(), None);
+    assert!(!signal.parts().0.stopped());
+    assert_eq!(v.reads, 0);
+    assert_eq!(signal.handoff(job(s, 2), Some(s), 101), Handoff::Rejected);
+    empty(&peer);
 }
 
 #[test]

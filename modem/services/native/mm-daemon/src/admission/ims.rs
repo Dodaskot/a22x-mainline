@@ -1,9 +1,6 @@
 //! Read both BOOT-pinned IMS programs from their original file descriptors.
 //! The caller owns any later process admission. Nothing here executes a file.
-use super::{
-    bytes, digest, mark, missing, require, stamp, Fail, Profile, Result, Stamp, MAX_ELF,
-    WRITER_LOCK,
-};
+use super::{bytes, digest, mark, require, stamp, Fail, Profile, Result, Stamp, WRITER_LOCK};
 use a22x_ims_runtime::{Config, Slot};
 use std::fs::{File, Metadata, OpenOptions};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
@@ -11,6 +8,8 @@ use std::path::Path;
 
 #[path = "ims_preferences.rs"]
 mod preferences;
+#[cfg(test)]
+pub(crate) use preferences::bench_profile;
 pub(crate) use preferences::Preferences;
 
 const PROOF: &str = "run/a22x/native-r.ims";
@@ -35,6 +34,9 @@ fn metadata(file: &File) -> Result<Metadata> {
     file.metadata().map_err(|_| Fail::Policy)
 }
 
+/// The same limit as in the supervisor which starts these two.
+const MAX_WORKER: u64 = 4 << 20;
+
 struct Program {
     file: File,
     original: Stamp,
@@ -47,7 +49,7 @@ impl Program {
         profile.parents(&path)?;
         let md = path.symlink_metadata().map_err(|_| Fail::Policy)?;
         regular(&md, profile.uid, 0o755)?;
-        require((64..=MAX_ELF).contains(&md.len()))?;
+        require((64..=MAX_WORKER).contains(&md.len()))?;
         let original = mark(&md);
         // program validates the service's AArch64 ELF header and opens
         // without following symlinks. Read by offset and return this same FD.

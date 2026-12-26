@@ -93,6 +93,11 @@ impl Service {
                 return Ok(self.issue(token, false));
             }
             Request::SendDtmf { call, tones } => {
+                // Every member hears the one channel to the server.
+                let call = match self.dialog.as_ref().and_then(Dialog::speaker) {
+                    Some(speaker) if self.conference_member(call) => speaker,
+                    _ => call,
+                };
                 self.tone_allowed(b, owner, call)?;
                 return Ok(Update {
                     intent: Some(Intent::Tone {
@@ -104,6 +109,7 @@ impl Service {
                     ..Update::default()
                 });
             }
+            Request::Join(id) => return self.request_join(b, owner, serial, id),
             Request::Voice(v) => v,
         };
         use cs::Request::*;
@@ -154,6 +160,14 @@ impl Service {
                 return Ok(Update::done(owner, serial));
             }
         }
+        let aside = match req {
+            SetHeld(..) | HoldAndAccept | HangupAndAccept => true,
+            Answer(id) => phase(b, id)? == Phase::Waiting,
+            _ => false,
+        };
+        if aside && self.emergency_talk(b, owner) {
+            return Err(Error::WrongState);
+        }
         if matches!(req, HangupAll) && !current(b).is_some_and(|(o, _)| o == owner) {
             return Ok(Update::done(owner, serial));
         }
@@ -182,10 +196,16 @@ impl Service {
             if !self.available() || lane.stopped {
                 return Err(Error::WrongState);
             }
-            if matches!(req, Start(_)) && phase(b, d.primary)? != Phase::Draft {
+            if matches!(req, Start(_)) && !d.grouped() && phase(b, d.primary)? != Phase::Draft {
                 return Err(Error::WrongState);
             }
             if d.grouped() {
+                if let Create(raw) = req {
+                    return self.create_added(b, owner, serial, raw);
+                }
+                if let Some(update) = self.request_added(b, owner, serial, req)? {
+                    return Ok(update);
+                }
                 return self.multi_request(b, owner, serial, req);
             }
             let action = match req {
@@ -247,7 +267,7 @@ impl Service {
             if lane.can_dial()
                 && self.available()
                 && !self.gate.ims_owns_voice
-                && b.line(owner.slot).state.registered()
+                && b.in_service(owner)
             {
                 let t = if let Some(t) = prior {
                     t
@@ -321,7 +341,14 @@ impl Service {
         let affected = match token.operation {
             Operation::Single(t) => [Some(t.object()), None],
             Operation::Fallback(c) => [Some(c.id), None],
-            Operation::Multi { .. } | Operation::DropAll => self
+            Operation::Add { id } => [
+                Some(id),
+                self.dialog
+                    .as_ref()
+                    .and_then(|d| d.group.iter().flatten().next())
+                    .map(|l| l.id),
+            ],
+            Operation::Multi { .. } | Operation::Join { .. } | Operation::DropAll => self
                 .dialog
                 .as_ref()
                 .map(|d| d.group.map(|leg| leg.map(|l| l.id)))
@@ -335,6 +362,7 @@ impl Service {
             uncertain: false,
             replied: false,
             answering: false,
+            receive_worker: None,
             delete,
         });
         let intent = if matches!(token.operation, Operation::Fallback(_)) {
@@ -420,6 +448,17 @@ impl Service {
                 self.check_multi(b, l, key, action)?;
                 ims::Command::Multi { action, key }
             }
+            Operation::Add { id }
+                if self.addition_reserved(t) && self.addition_ready(b, t.binding, id) =>
+            {
+                ims::Command::DialLeg(&b.object(id)?.number)
+            }
+            Operation::Join { id } => {
+                self.check_join(b, l, t, id)?;
+                // The owner of the operator's settings puts the address in.
+                // Without it the client refuses to write the line.
+                ims::Command::Join("")
+            }
             Operation::DropAll
                 if l.multi
                     && self
@@ -477,12 +516,28 @@ impl Service {
         stamp: impl FnOnce() -> Result<u64, Error>,
         submit: impl FnOnce(Binding, u64, ims::Command<'_>) -> Result<ims::Receipt, Error>,
     ) -> Result<Update<'static>, Error> {
+        self.dispatch_ims_kept(b, t, now_ns, stamp, || false, submit)
+    }
+
+    /// `unsent` is asked only after a refusal. True is the owner's proof
+    /// that a Start has not reached the pipe, and gives the draft back: the
+    /// error is returned and the same object can be started again.
+    pub fn dispatch_ims_kept(
+        &mut self,
+        b: &mut Backend,
+        t: Token,
+        now_ns: u64,
+        stamp: impl FnOnce() -> Result<u64, Error>,
+        unsent: impl FnOnce() -> bool,
+        submit: impl FnOnce(Binding, u64, ims::Command<'_>) -> Result<ims::Receipt, Error>,
+    ) -> Result<Update<'static>, Error> {
         let cmd = self.take_ims(b, t, now_ns)?;
         match submit(t.binding, t.serial, cmd) {
             Ok(receipt) => match stamp() {
                 Ok(at) if at >= now_ns => self.delivered(b, t, at, receipt),
                 _ => self.handoff(b, t, Outcome::Unknown),
             },
+            Err(error) if unsent() && self.withdraw_start(b, t).is_ok() => Err(error),
             Err(error) => {
                 let mut u = self.handoff(b, t, Outcome::Rejected)?;
                 if let Some(reply) = u.reply.as_mut() {
@@ -491,6 +546,66 @@ impl Service {
                 Ok(u)
             }
         }
+    }
+
+    /// The same for a Start on the circuit path, on the owner's word that
+    /// the driver has got nothing.
+    pub fn withdraw_circuit_start(&mut self, b: &mut Backend, t: Ticket) -> Result<(), Error> {
+        if self.flight.is_some() || self.dialog.is_some() || self.fallback_live.is_some() {
+            return Err(Error::Stale);
+        }
+        self.cs.withdraw_start(b, t)
+    }
+
+    /// The only call of this line over IMS, while its INVITE has no answer.
+    /// Never one for help: it does not go over IMS.
+    pub fn unanswered(&self, b: &Backend, owner: Binding) -> Option<Id> {
+        let d = self.dialog.as_ref().filter(|d| d.owner == owner)?;
+        let open = d.dial.is_some()
+            && d.preinvite
+            && !d.active
+            && !d.grouped()
+            && self.flight.is_none()
+            && self.candidate.is_none()
+            && self.lane(owner).is_ok_and(|l| l.ending.is_none())
+            && phase(b, d.primary) == Ok(Phase::Dialing);
+        let number = &b.object(d.primary).ok()?.number;
+        (open && !emergency(b, owner, number)).then_some(d.primary)
+    }
+
+    /// Asked anew in every turn. None takes it back for this line only.
+    pub fn expect_retry(&mut self, owner: Binding, call: Option<Id>) {
+        match call {
+            Some(id) => self.retry = Some((owner, id)),
+            None => {
+                self.retry.take_if(|(line, _)| *line == owner);
+            }
+        }
+    }
+
+    fn withdraw_start(&mut self, b: &mut Backend, t: Token) -> Result<(), Error> {
+        let Operation::Single(ticket) = t.operation else {
+            return Err(Error::Stale);
+        };
+        let ours = self
+            .flight
+            .is_some_and(|p| p.token == t && !p.uncertain && !p.replied && !p.answering)
+            && self.dialog.as_ref().is_some_and(|d| {
+                d.owner == t.binding
+                    && d.primary == ticket.object()
+                    && d.attempt == Some(ticket)
+                    && d.dial == Some(t.serial)
+                    && d.preinvite
+                    && !d.active
+                    && !d.grouped()
+            });
+        if !ours || ticket.action() != Action::Start {
+            return Err(Error::Stale);
+        }
+        b.withdraw_start(ticket)?;
+        self.dialog = None;
+        self.flight = None;
+        Ok(())
     }
 
     /// Convert one independently attributed IMS pipe delivery into a MM result.
@@ -563,6 +678,10 @@ impl Service {
                     u.cancel_tones = Some(id);
                     u.audio_changed = true;
                 }
+            }
+            if t.operation == Operation::Automatic(Automatic::Busy) {
+                // This worker's caller cannot be presented any more.
+                u.missed = self.missed_worker(owner);
             }
             self.flight = Some(Pending {
                 uncertain: true,
@@ -641,15 +760,17 @@ impl Service {
                     dial: None,
                     active: false,
                 });
+                u.missed = self.missed_worker(owner);
             }
             Operation::Automatic(Automatic::EnableMulti) if accepted => {
                 self.lanes[owner.slot as usize].enable_serial = Some(t.serial);
             }
             Operation::Automatic(_) => (),
-            Operation::Multi { .. } | Operation::DropAll if accepted => {
+            Operation::Multi { .. } | Operation::Join { .. } | Operation::DropAll if accepted => {
                 self.group_written(b, p, &mut u)?
             }
-            Operation::Multi { .. } | Operation::DropAll => (),
+            Operation::Multi { .. } | Operation::Join { .. } | Operation::DropAll => (),
+            Operation::Add { .. } => self.added_written(b, t, accepted, &mut u)?,
             Operation::Fallback(c) => {
                 if accepted {
                     self.fallback_live = Some((owner, c.id));

@@ -186,7 +186,7 @@ fn enqueue_clock_and_wall_clock_are_independent_and_stamp_at_dispatch() {
 
 #[test]
 fn unknown_or_missing_send_latches_only_the_exact_plan_and_never_resumes_its_tail() {
-    for mode in 0..4 {
+    for mode in 0..3 {
         for resolution in [Outcome::Confirmed, Outcome::Rejected] {
             let mut t = Link::new(ONE);
             let first = t.begin(control_plan(&Action::ClearRegistered, 0).unwrap().unwrap());
@@ -197,13 +197,9 @@ fn unknown_or_missing_send_latches_only_the_exact_plan_and_never_resumes_its_tai
             let failed = match mode {
                 0 => t.pump(Some(cp::Event::SendUnknown(token))),
                 1 => t.due(),
-                2 => {
-                    t.now += 1;
-                    t.sent(token)
-                }
                 _ => {
                     t.now += 1;
-                    t.pump(Some(cp::Event::SendFailed(token)))
+                    t.sent(token)
                 }
             };
             assert!(matches!(
@@ -246,6 +242,36 @@ fn unknown_or_missing_send_latches_only_the_exact_plan_and_never_resumes_its_tai
                 Err(Error::Stale)
             ));
         }
+    }
+}
+
+#[test]
+fn a_late_proof_of_no_write_fails_the_plan_without_a_doubt() {
+    // The phone slept through the deadline, or the owner's loop was held:
+    // its SendFailed comes late, and only then, or after the clock jumped.
+    for jump in [0, 1, 40 * SEND_TIMEOUT_NS] {
+        let mut t = Link::new(ONE);
+        let first = t.begin(control_plan(&Action::ClearRegistered, 0).unwrap().unwrap());
+        t.enqueue(cp::idle());
+        let token = first.token;
+        t.now = SEND_TIMEOUT_NS + jump;
+        assert!(matches!(
+            one(t.pump(Some(cp::Event::SendFailed(token)))),
+            Output::Failed {
+                serial: 1,
+                error: Error::Timeout,
+                uncertain: false
+            }
+        ));
+        assert_eq!(t.driver.uncertain(), None);
+        // The rest of the failed plan never follows; the next plan does.
+        let next = submit(t.pump(None));
+        assert_eq!((next.token.serial, next.token.step), (2, 0));
+        assert!(matches!(
+            t.driver
+                .step(ONE, t.now, 0, Some(cp::Event::SendFailed(token))),
+            Err(Error::Stale)
+        ));
     }
 }
 
@@ -377,6 +403,49 @@ fn adapter_confirmation_consumes_only_the_final_observed_verdict() {
                     | (cp::Verdict::Refused, ResultOf::Refused)
                     | (cp::Verdict::SendFailed, ResultOf::Unknown)
             ));
+        }
+    }
+}
+
+#[test]
+fn application_start_times_the_verdict_from_sent_and_never_resumes_after_timeout() {
+    // All times are synthetic. The optional 110 ms here is delivery of
+    // Sent to the queue, not an extension of the verdict deadline.
+    for binding in [ONE, TWO] {
+        for handoff in [0, 110_000_000] {
+            for wait in [1_499_999_999, 1_500_000_000, 1_610_000_000] {
+                let mut t = Link::new(binding);
+                let cmd = t.begin(cp::ims_state(cp::Registration::ApplicationStart, 0).unwrap());
+                assert_eq!(cmd.command, cp::Command::Registration);
+                assert_eq!(cmd.token.step, 0);
+                assert_eq!(t.driver.deadline_ns(), Some(SEND_TIMEOUT_NS));
+                t.now = handoff;
+                assert!(t.sent(cmd.token).is_empty());
+                assert_eq!(t.driver.deadline_ns(), Some(handoff + 1_500_000_000));
+                t.now += wait;
+                let output = t.receipt(&cmd, true);
+                if wait < 1_500_000_000 {
+                    let result = report(output, 1);
+                    assert_eq!(result.results().count(), 1);
+                    assert_eq!(t.driver.uncertain(), None);
+                } else {
+                    assert!(matches!(
+                        one(output),
+                        Output::Failed {
+                            serial: 1,
+                            error: Error::Timeout,
+                            uncertain: true
+                        }
+                    ));
+                    assert_eq!(t.driver.uncertain_step(), Some(cmd.token));
+                    assert_eq!(t.driver.deadline_ns(), None);
+                    assert!(t.pump(None).is_empty());
+                    assert_eq!(
+                        t.driver.enqueue(binding, 2, t.now, cp::idle()),
+                        Err(Error::InProgress)
+                    );
+                }
+            }
         }
     }
 }

@@ -26,6 +26,8 @@ pub use a22x_telephony::registration::{CardKey, Snapshot, Status};
 
 type Result<T> = std::result::Result<T, Error>;
 
+pub mod access;
+pub mod iwlan;
 mod retained;
 pub use retained::{InitialFields, Retained, Scope};
 
@@ -72,6 +74,8 @@ pub enum Radio {
     },
     /// The current independent card witness and its complete v2 sample.
     Secondary { card: CardKey, sample: Snapshot },
+    /// The operator's ePDG instead of a cell. up: its tunnel still stands.
+    Wlan { up: bool },
 }
 
 impl Radio {
@@ -115,6 +119,7 @@ impl Radio {
                     .is_some_and(|p| p.event > card.card_event && p.registered() && p.act == 33);
                 (sample.status() == Status::Ready, packet)
             }
+            (_, Self::Wlan { up }) => (up, up),
             _ => return Err(Error::Stale),
         };
         Ok((ready, ready && lte))
@@ -168,6 +173,10 @@ impl Line {
     }
     pub fn policy(&self) -> VoicePolicy {
         self.policy
+    }
+    /// Before the first use of this line: see `VoicePolicy::moved`.
+    pub fn move_ports(&mut self, step: u64) {
+        self.policy = self.policy.moved(step);
     }
 
     /// Supply the session observed on this binding's interface in the same

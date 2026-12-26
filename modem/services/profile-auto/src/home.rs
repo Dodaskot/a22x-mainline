@@ -107,18 +107,37 @@ impl Cut {
                 .all(|r| r.serial < u64::MAX - 1 && r.phase != 2)
     }
 
+    /// Before dispatch only. A complete new observation of both cards
+    /// may move the lower event bound forward within the eight-entry ring.
+    /// A pending request, a prior answer or any other changed field must
+    /// never obtain a new start through this comparison.
+    pub fn same_secondary_start(self, newer: Self) -> bool {
+        self.valid()
+            && self.can_start()
+            && newer.valid()
+            && newer.can_start()
+            && (self.head == newer.head
+                || (matches!(self.receipts[1].phase, 0 | 4)
+                    && matches!(newer.head.checked_sub(self.head), Some(1..=8))))
+            && Self {
+                head: newer.head,
+                ..self
+            } == newer
+    }
+
+    /// The answer of SIM2 to the request made at `first`. What SIM1 does in
+    /// the meantime, even another card there, has no part in it.
     pub(crate) fn follows(self, first: Self) -> bool {
         let current = self.receipts[1];
         self.valid()
             && self.run == first.run
             && self.source == first.source
             && self.control == first.control
-            && self.cards == first.cards
+            && self.cards[1] == first.cards[1]
             && (self.ps == first.ps || !matches!(first.ps, 2 | 6))
             && self.ps_event >= first.ps_event
             && self.head >= first.head
             && self.head - first.head <= 8
-            && self.receipts[0].serial == first.receipts[0].serial
             && current.phase == 3
             && Some(current.serial) == first.receipts[1].serial.checked_add(1)
             && current.event > first.head

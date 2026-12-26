@@ -338,6 +338,7 @@ fn accepted(b: Binding) -> (Retained, Registration) {
                 client_port: 6100,
                 proxy_port: 5100,
                 server: "synthetic",
+                naming: Default::default(),
             },
         )
         .unwrap();

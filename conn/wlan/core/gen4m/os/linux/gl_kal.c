@@ -1074,6 +1074,29 @@ kalProcessRxPacket(IN struct GLUE_INFO *prGlueInfo,
 	return rStatus;
 }
 
+static struct wakeup_source *g_prWowRxWakeup;
+
+void kalWowRxWakeupInit(void)
+{
+	g_prWowRxWakeup = wakeup_source_register(NULL, "wlan_rx");
+}
+
+void kalWowRxWakeupUninit(void)
+{
+	wakeup_source_unregister(g_prWowRxWakeup);
+	g_prWowRxWakeup = NULL;
+}
+
+/* A packet that arrives while the phone falls asleep, or wakes it, is for a
+ * program that is frozen. The vendor wake locks need CONFIG_ANDROID; without
+ * one the phone would sleep on with the packet unread.
+ */
+static void kalWowRxWakeup(struct GLUE_INFO *prGlueInfo)
+{
+	if (READ_ONCE(prGlueInfo->fgIsInSuspendMode))
+		__pm_wakeup_event(g_prWowRxWakeup, 500);
+}
+
 /*----------------------------------------------------------------------------*/
 /*!
  * \brief To indicate an array of received packets is available for higher
@@ -1101,6 +1124,8 @@ uint32_t kalRxIndicatePkts(IN struct GLUE_INFO *prGlueInfo,
 	KAL_WAKE_LOCK_TIMEOUT(prGlueInfo->prAdapter,
 		prGlueInfo->rTimeoutWakeLock, MSEC_TO_JIFFIES(
 		prGlueInfo->prAdapter->rWifiVar.u4WakeLockRxTimeout));
+
+	kalWowRxWakeup(prGlueInfo);
 
 	return WLAN_STATUS_SUCCESS;
 }
@@ -3502,6 +3527,15 @@ kalIoctlByBssIdx(IN struct GLUE_INFO *prGlueInfo,
 		return WLAN_STATUS_FAILURE;
 	}
 
+	/* The callers hold the locks of the whole network configuration.
+	 * Waiting 30 s again and again would take it down with Wi-Fi.
+	 */
+	if (READ_ONCE(prGlueInfo->fgMainThreadSilent)) {
+		up(&prGlueInfo->ioctl_sem);
+		up(&g_halt_sem);
+		return WLAN_STATUS_FAILURE;
+	}
+
 	/* <2> TODO: thread-safe */
 
 	/* <3> point to the OidEntry of Glue layer */
@@ -3617,6 +3651,13 @@ kalIoctlByBssIdx(IN struct GLUE_INFO *prGlueInfo,
 			"wait main_thread timeout, duration:%llums, sched(x%llu/r%llu/i%llu)\n",
 			schedstats.time, schedstats.exec,
 			schedstats.runnable, schedstats.iowait);
+
+		/* A request it took and still works on is no such case. */
+		if (test_bit(GLUE_FLAG_OID_BIT, &prGlueInfo->ulFlag)) {
+			WRITE_ONCE(prGlueInfo->fgMainThreadSilent, TRUE);
+			DBGLOG(OID, ERROR,
+				"main_thread is stuck or gone, requests are refused until it runs again\n");
+		}
 
 		ret = WLAN_STATUS_FAILURE;
 	}
@@ -4491,6 +4532,7 @@ int rx_thread(void *data)
 					prGlueInfo->rTimeoutWakeLock,
 					MSEC_TO_JIFFIES(prGlueInfo->prAdapter
 					->rWifiVar.u4WakeLockRxTimeout));
+				    kalWowRxWakeup(prGlueInfo);
 				}
 			}
 			kalTraceEnd(); /* RX_TO_OS */
@@ -4580,6 +4622,7 @@ int main_thread(void *data)
 	rtc_update = jiffies;	/* update rtc_update time base */
 
 	while (TRUE) {
+		WRITE_ONCE(prGlueInfo->fgMainThreadSilent, FALSE);
 #ifdef UT_TEST_MODE
 		testThreadBegin(prGlueInfo->prAdapter);
 #endif

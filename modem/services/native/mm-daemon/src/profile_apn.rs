@@ -130,6 +130,22 @@ impl Owners {
         self.bindings[owner.slot as usize] == owner && self.current == second
     }
 
+    pub(super) fn observes_nr(self, owner: Binding, second: profile::Observation) -> bool {
+        use a22x_telephony::subscription::LineState::{Home, Roaming};
+        owner.slot == Slot::Two
+            && self.observes(owner, second)
+            && second.sample().standalone_nr()
+            && self.lines[1].is_some_and(|line| {
+                line.access == a22x_radio_core::access::NR
+                    && line.packet == 2
+                    && line.packet_code == second.sample().ps().map(|ps| i32::from(ps.code))
+                    && matches!(
+                        (line.status, line.packet_code, line.registration),
+                        (Home, Some(2), 1) | (Roaming, Some(6), 5)
+                    )
+            })
+    }
+
     pub(super) fn current(self, owner: Binding, source: &Source, work: &mut Work) -> Option<()> {
         if !self.observes(owner, source.profile_sample?) {
             return None;
@@ -152,5 +168,39 @@ impl Owners {
             && second == peer.card
             && source.epoch()? == second.run_ns)
             .then_some(())
+    }
+}
+
+/// A card whose neighbour is known to be absent, locked or faulty. Its data
+/// moves without the other slot. Everything which the pair has to prove of
+/// this card is proved here as well.
+#[cfg(all(feature = "service", not(feature = "guest")))]
+pub(super) struct Only;
+
+#[cfg(all(feature = "service", not(feature = "guest")))]
+impl Only {
+    pub(super) fn current(ctx: &Context<'_>, owner: Binding, work: &mut Work) -> Option<()> {
+        if !ctx.policy.operational() || !ctx.current_bus() || !ctx.radio_on {
+            return None;
+        }
+        Self::validated(Slot::ALL.map(|s| ctx.core.line(s)), ctx.lines, owner)?;
+        let transport = work.io().ok()?;
+        transport.ready().ok()?;
+        transport.confirm_line(owner).ok()?;
+        ctx.source.only_witness(owner.slot, ctx.lines)
+    }
+
+    fn validated(live: [Line; 2], lines: Lines, owner: Binding) -> Option<()> {
+        let own = live[owner.slot as usize];
+        let line = lines[owner.slot as usize]?;
+        (owner.generation != 0
+            && own.owner == owner
+            && own.state == line.status
+            && line.status.unlocked()
+            && line.unlock == 1
+            && line.card == a22x_profile_native::Status::Ready
+            && !live[1 - owner.slot as usize].state.unlocked()
+            && lines[1 - owner.slot as usize].is_none_or(|peer| !peer.status.unlocked()))
+        .then_some(())
     }
 }

@@ -12,18 +12,25 @@ pub use a22x_telephony::{
 pub use a22x_voice_core as cs;
 pub use cs::Gate;
 use ims::client::{mm, CallEvent, EventKind, LegKey, LegState, MultiAction};
+mod adding;
 mod control;
 mod current;
 pub use current::CurrentCalls;
 pub mod d18;
 mod group;
 mod incoming;
+mod joining;
 mod media;
+mod missed;
 mod poll;
+mod sound;
 mod view;
+mod yielding;
 pub use media::AudioSnapshot;
+pub use missed::Missed;
 pub use poll::{Poll, PollSink, Row};
 pub use view::{MmFinish, View};
+pub use yielding::Yielding;
 
 const WINDOW: u64 = 30_000_000_000;
 
@@ -42,10 +49,27 @@ pub enum Automatic {
     Busy,
 }
 
+/// Private evidence only. No call object, address, generation or command.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PeerCollision {
+    ImsBusyPlanned,
+    CsRingBlocked,
+    CsListBlocked,
+}
+
+/// Internal to one receiving line generation. No caller address is retained.
+#[derive(Clone, Copy)]
+struct PeerRing {
+    other: (Binding, Id),
+    leg: Option<u8>,
+}
+
 /// Internal work is returned to the owner to allocate a fresh serial and journal it.
 pub enum Request<'a> {
     Voice(cs::Request<'a>),
     ListCalls,
+    /// Join this held call with the conversation.
+    Join(Id),
     SendDtmf {
         call: Id,
         tones: &'a str,
@@ -66,7 +90,18 @@ impl<'a> From<cs::Request<'a>> for Request<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
     Single(Ticket),
-    Multi { key: LegKey, action: MultiAction },
+    Multi {
+        key: LegKey,
+        action: MultiAction,
+    },
+    /// Dial one more call inside the group.
+    Add {
+        id: Id,
+    },
+    /// Make this held call and the conversation one.
+    Join {
+        id: Id,
+    },
     DropAll,
     Automatic(Automatic),
     Fallback(Candidate),
@@ -121,7 +156,27 @@ pub struct Update<'a> {
     pub hidden: Option<Id>,
     pub cancel_tones: Option<Id>,
     pub candidate: Option<Candidate>,
+    /// A dial which is a draft again. Its owner starts it over the circuit,
+    /// or ends it.
+    pub redial: Option<Id>,
     pub automatic: Option<Automatic>,
+    /// This new incoming call was forwarded, as its own INVITE says.
+    pub forwarded: Option<Id>,
+    /// This new incoming call comes from the server of a conference.
+    pub conference: Option<Id>,
+    /// One local observation. Never use as a receipt or permission to write.
+    pub peer_collision: Option<PeerCollision>,
+    /// A caller this line could never present has certainly left. One value
+    /// per caller. It grants no answer, command or change to another call.
+    pub missed: Option<Missed>,
+    /// A rule of the user refuses the caller of this notification. The Busy
+    /// in `automatic` is the refusal.
+    pub blocked_caller: bool,
+    /// End this unanswered call of the other line with an ordinary Hangup.
+    /// Its caller waits. Follow with settle_deferred.
+    pub yielding: Option<Yielding>,
+    /// The next caller of this line is a callback of the emergency services.
+    pub emergency_callback: bool,
     pub audio_changed: bool,
     pub tone_refused: bool,
     /// Worker cause for the consumer, independent of narrower MM rules.
@@ -173,13 +228,17 @@ struct Lane {
     registered: bool,
     usable: bool,
     stopped: bool,
+    reaped: bool,
     multi: bool,
     last_leg: u64,
     enable_issued: bool,
     enable_serial: Option<u64>,
     busy_due: bool,
+    deferred: Option<yielding::Deferred>,
+    peer_ring: Option<PeerRing>,
     ending: Option<Ending>,
     retiring_leg: Option<RetiringLeg>,
+    sound: sound::Sound,
 }
 impl Lane {
     fn next(&mut self) -> Result<u64, Error> {
@@ -236,8 +295,14 @@ struct Leg {
     id: Id,
     control: Option<u64>,
     manual: bool,
+    /// The other side holds this conversation. Nobody hears the user.
+    peer_hold: bool,
+    /// This side is still calling. No answer has arrived.
+    calling: bool,
     closing: bool,
     hidden: bool,
+    /// Part of the conference. Its own dialog is gone.
+    member: bool,
 }
 
 struct Dialog {
@@ -253,6 +318,12 @@ struct Dialog {
     group: [Option<Leg>; 2],
     pending: Option<LegKey>,
     draining: bool,
+    /// The other side holds the single call. Nobody hears the user.
+    peer_hold: bool,
+    adding: Option<adding::Adding>,
+    joining: Option<joining::Joining>,
+    /// The dialog of the worker with the server of a conference.
+    focus: Option<LegKey>,
 }
 
 impl Dialog {
@@ -268,6 +339,10 @@ impl Dialog {
             group: [None; 2],
             pending: None,
             draining: false,
+            peer_hold: false,
+            adding: None,
+            joining: None,
+            focus: None,
         }
     }
     fn grouped(&self) -> bool {
@@ -275,6 +350,11 @@ impl Dialog {
     }
     fn leg(&self, id: Id) -> Option<&Leg> {
         self.group.iter().flatten().find(|l| l.id == id)
+    }
+    /// A written dial before the worker named its leg.
+    fn placed(&self, id: Id) -> bool {
+        self.adding
+            .is_some_and(|a| a.id == id && a.serial.is_some())
     }
     fn owns(&self, id: Id) -> bool {
         if self.grouped() {
@@ -300,8 +380,17 @@ impl Dialog {
     }
     fn path(&self, b: &Backend) -> Option<Id> {
         if self.grouped() {
-            self.target(b, &[Phase::Active, Phase::Waiting, Phase::Held])
-                .map(|l| l.id)
+            self.target(
+                b,
+                &[
+                    Phase::Active,
+                    Phase::Alerting,
+                    Phase::Dialing,
+                    Phase::Waiting,
+                    Phase::Held,
+                ],
+            )
+            .map(|l| l.id)
         } else {
             Some(self.primary)
         }
@@ -319,6 +408,8 @@ struct Pending {
     replied: bool,
     /// The worker accepted Answer but no Active has arrived.
     answering: bool,
+    /// Only the one-step incoming media start was written. Not an Active receipt.
+    receive_worker: Option<u64>,
     delete: bool,
 }
 
@@ -328,12 +419,16 @@ pub struct Service {
     cs: cs::State,
     gate: Gate,
     lanes: [Lane; 2],
+    withheld: [missed::Withheld; 2],
     finishes: Vec<MmFinish>,
     multi: bool,
     dialog: Option<Dialog>,
     flight: Option<Pending>,
     candidate: Option<Candidate>,
     fallback_live: Option<(Binding, Id)>,
+    /// This dial starts anew over the circuit when it ends without a word
+    /// from the network.
+    retry: Option<(Binding, Id)>,
     last_serial: u64,
     now: u64,
 }
@@ -343,6 +438,17 @@ fn phase(b: &Backend, id: Id) -> Result<Phase, Error> {
         Object::Call(s, _) => Ok(s),
         _ => Err(Error::InvalidArgs),
     }
+}
+/// A line exists only with a card. A replaced one says nothing any more.
+pub fn card(b: &Backend, owner: Binding) -> bool {
+    let line = b.line(owner.slot);
+    line.owner == owner && line.state != a22x_telephony::subscription::LineState::Absent
+}
+/// An emergency number for this line: one that counts everywhere, or one of
+/// its card or of the country of its network. For the protection of a call
+/// only; how a number is dialed is decided by `cs::wire::emergency` alone.
+pub fn emergency(b: &Backend, owner: Binding, number: &str) -> bool {
+    cs::wire::emergency(number, card(b, owner)) || b.names_emergency(owner, number)
 }
 fn current(b: &Backend) -> Option<(Binding, Id)> {
     b.objects().find_map(|o| {
@@ -364,12 +470,14 @@ impl Service {
             cs: cs::State::new(cs_multi),
             gate: Gate::default(),
             lanes: [Lane::default(); 2],
+            withheld: Default::default(),
             finishes: Vec::new(),
             multi: ims_multi,
             dialog: None,
             flight: None,
             candidate: None,
             fallback_live: None,
+            retry: None,
             last_serial: 0,
             now: 0,
         }
@@ -388,6 +496,7 @@ impl Service {
         }
         self.cs.seed(binding, 0)?;
         self.finishes.retain(|f| f.binding.slot != binding.slot);
+        self.withheld[binding.slot as usize] = Default::default();
         *lane = Lane {
             generation: binding.generation,
             calls_floor: Some(sequence),
@@ -533,10 +642,12 @@ impl Service {
         self.cs.action_pending(id)
             || self.candidate.is_some_and(|c| c.id == id)
             || self.flight.is_some_and(|p| p.affected.contains(&Some(id)))
+            || self.dialog.as_ref().is_some_and(|d| d.placed(id))
             || self.dialog.as_ref().is_some_and(|d| {
                 d.owns(id)
                     && if d.grouped() {
                         d.pending.is_some()
+                            || d.leg(id).is_some_and(|l| l.calling)
                             || d.draining
                             || d.group.iter().flatten().any(|l| l.closing)
                     } else {
@@ -552,7 +663,11 @@ impl Service {
             .map(|o| (o.owner, o.id))
     }
     pub fn switching(&self) -> bool {
-        self.cs.switching() || self.dialog.as_ref().is_some_and(|d| d.pending.is_some())
+        self.cs.switching()
+            || self
+                .dialog
+                .as_ref()
+                .is_some_and(|d| d.pending.is_some() || d.joining.is_some())
     }
     pub fn closing(&self) -> bool {
         self.cs.closing()
@@ -586,6 +701,7 @@ impl Service {
         self.lane(owner).ok()?;
         self.lanes[owner.slot as usize].retired = true;
         self.finishes.retain(|f| f.binding != owner);
+        self.withheld[owner.slot as usize] = Default::default();
         if self.dialog.as_ref().is_some_and(|d| d.owner == owner) {
             self.dialog = None
         }

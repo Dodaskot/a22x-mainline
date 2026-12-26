@@ -1,0 +1,16 @@
+[package]
+name = "a22x-carrier-profile"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "GPL-2.0-or-later"
+description = "IMS settings of a home operator as data: strict table reader and card matching"
+include = ["src/**", "README.md", "Cargo.toml", "Cargo.lock"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true

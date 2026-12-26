@@ -308,7 +308,7 @@ struct PRIV_CONFIG_ENTRY {
 };
 
 typedef uint32_t(*PFN_OID_HANDLER_FUNC_REQ) (
-	IN void *prAdapter,
+	IN struct ADAPTER *prAdapter,
 	IN OUT void *pvBuf, IN uint32_t u4BufLen,
 	OUT uint32_t *pu4OutInfoLen);
 

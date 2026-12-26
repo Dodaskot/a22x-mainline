@@ -182,6 +182,7 @@ impl FlightReadback {
         if blocked || !awake {
             authority.observe_blocked(Some(true));
         }
+        authority.observe_sealed(blocked);
         Self {
             blocked,
             awake,
@@ -518,6 +519,14 @@ impl Manager<'_> {
     /// Entered from poll, after name acquisition. The initial snapshots in
     /// Manager::update, before policy.claim, cannot grant even this binding.
     pub(super) fn radio_scan(&mut self, source: &Source) -> Result<()> {
+        self.read_radio(source)?;
+        if let Some(wire) = self.work.io().ok().and_then(|io| io.access_device()) {
+            self.live.sec_scan(wire.cp_scan);
+        }
+        Ok(())
+    }
+
+    fn read_radio(&mut self, source: &Source) -> Result<()> {
         let Some(policy) = self.policy.filter(|p| p.operational()) else {
             return self.work.scan().map_err(|_| "event snapshot".into());
         };
@@ -780,6 +789,7 @@ mod tests {
             access: 0,
             packet: 0,
             packet_code: None,
+            packet_act: None,
             circuit: false,
             quality: (0, false),
             modem_state: None,

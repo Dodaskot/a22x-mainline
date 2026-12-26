@@ -40,7 +40,8 @@ impl Networks {
         }
     }
 
-    fn code(self) -> u8 {
+    /// The byte of 080A, in a command as in an answer.
+    pub fn code(self) -> u8 {
         [0x01, 0x03, 0x0b, 0x4b][self as usize]
     }
 }
@@ -50,6 +51,12 @@ impl Networks {
 pub enum Command<'a> {
     VoiceStart {
         number: &'a str,
+    },
+    /// The same command with the kind of a call for help, for a line without
+    /// a network of its own. The modem looks for any cell which takes it.
+    VoiceHelp {
+        number: &'a str,
+        service: HelpService,
     },
     VoiceAnswer,
     VoiceHangup,
@@ -84,6 +91,10 @@ pub enum Command<'a> {
     /// The module observes this reply on the first port only, for both SIMs.
     ImsEquipment,
     ImsCell,
+    /// One read of a SIM file (IPC SEC RSIM ACCESS GET), in the stock RIL's
+    /// layout. Only READ BINARY, READ RECORD and GET RESPONSE: nothing that
+    /// writes the SIM is representable. The answer is in the reply ring.
+    SimRead(&'a [u8; SIM_READ]),
     /// AUTHENTICATE on the SIM, with the network's RAND and AUTN.
     ImsAuthenticate {
         rand: &'a [u8; 16],
@@ -97,9 +108,23 @@ pub enum Command<'a> {
         total: u8,
     },
     Ussd(&'a [u8; 185]),
+    /// Read one supplementary service of the line: call waiting (01), caller
+    /// id (02) or call forwarding (05), always for voice.
+    LineServiceGet {
+        sub: u8,
+        body: &'a [u8],
+    },
+    /// Change call waiting or one forwarding rule for voice. The owner needs
+    /// a separate permission and a confirmed reading before it builds one.
+    LineServiceSet {
+        sub: u8,
+        body: &'a [u8],
+    },
     Radio(Power),
     /// Query the bound slot's current network mode. MM still needs a separate reply.
     ModeGet,
+    /// Query the separate NR policy. This is not a registration indication.
+    NrConfigGet,
     /// Choose the networks of the bound slot. The modem keeps the choice only
     /// until it restarts. An independent ModeGet has to confirm it.
     ModeSet(Networks),
@@ -113,6 +138,33 @@ pub enum Command<'a> {
     Ims2Define,
     /// Requires a separate SIM2 iface::Intent with Action::Activate.
     Ims2Activate,
+    /// Close the IMS session of this SIM, one which carries nothing.
+    ImsClose,
+}
+
+/// The service of TS 24.008, 10.5.4.33. Without one the network connects its
+/// ordinary emergency centre.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum HelpService {
+    Any = 0,
+    Police = 1,
+}
+
+/// Command, a reserved zero, AID length, 16 bytes of AID, file id (little
+/// endian), path length in file ids, 12 bytes of path, P1, P2, P3.
+pub const SIM_READ: usize = 37;
+
+fn valid_sim_read(body: &[u8; SIM_READ]) -> bool {
+    let (aid, path) = (usize::from(body[2]), usize::from(body[21]));
+    matches!(body[0], 0xb0 | 0xb2 | 0xc0)
+        && body[1] == 0
+        && aid <= 16
+        && body[3 + aid..19].iter().all(|&b| b == 0)
+        && (1..=6).contains(&path)
+        && body[22 + 2 * path..34].iter().all(|&b| b == 0)
+        // Every path starts at the master file.
+        && body[22..24] == [0x00, 0x3f]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,11 +179,17 @@ pub enum Control<'a> {
     Pin(&'a [u8; 19]),
     Radio(Slot, Power),
     Networks(Slot, Networks),
+    /// What networks the modem holds for this SIM, see net_mode1_v1.
+    ReadNetworks(Slot),
     /// "Ready for messages" and "calls are not barred" of the second SIM.
     /// The module sends both for the first one only.
     SecondService(Service),
     /// SIM2's own identity, to find the profile kept for this card.
     SecondIdentity,
+    /// The IMS session of this SIM has no address, or nobody answers there.
+    ImsClose(Slot),
+    /// The same of the first SIM, for its profile before its radio goes on.
+    FirstIdentity,
     /// The LTE profile of the second SIM, before its radio goes on.
     SecondAttach(&'a [u8; 320]),
     /// The LTE profile of the first SIM, after its access point changed.
@@ -167,6 +225,15 @@ const IMS2_ACTIVATE: [u8; 241] = {
     body[1] = IMS2_CID;
     body
 };
+
+/// The module opens the session of SIM1 under this number.
+const IMS1_CID: u8 = 3;
+
+const fn ims_close(cid: u8) -> [u8; 241] {
+    let mut body = [0; 241];
+    body[1] = cid;
+    body
+}
 
 const TONES: &[u8] = b"0123456789*#ABCD";
 const INVALID: Error = Error::InvalidArgs;
@@ -230,6 +297,40 @@ fn valid_ussd(frame: &[u8; 185]) -> bool {
                 && frame[3 + usize::from(frame[2])..].iter().all(|&b| b == 0)
         }
         3 => frame[1..].iter().all(|&b| b == 0),
+        _ => false,
+    }
+}
+
+/// Bodies of the stock RIL's IpcTxSsGet*, for the voice class (0x11) only.
+fn valid_service_get(sub: u8, body: &[u8]) -> bool {
+    matches!(
+        (sub, body),
+        (0x01, [0x11]) | (0x02, [1 | 2]) | (0x05, [1..=4, 0x11])
+    )
+}
+
+/// IpcTxSsSetCallWaiting and IpcTxSsSetCallForward. Barring, passwords, other
+/// classes, "all reasons" and erasing a rule are not representable.
+fn valid_service_set(sub: u8, body: &[u8]) -> bool {
+    match (sub, body) {
+        (0x01, [0x11, 3 | 4]) => true,
+        (0x05, [4, 1..=4, 0x11, rest @ ..]) => rest.len() == 85 && rest.iter().all(|&b| b == 0),
+        (0x05, [1, reason @ 1..=4, 0x11, seconds, length, kind, number @ ..]) => {
+            let size = usize::from(*length);
+            number.len() == 82
+                && (4..=21).contains(&size)
+                && number[size..].iter().all(|&b| b == 0)
+                && match (*kind, number[0]) {
+                    (0x91, b'+') => number[1..size].iter().all(u8::is_ascii_digit),
+                    (0x81, _) => number[..size].iter().all(u8::is_ascii_digit),
+                    _ => false,
+                }
+                && if *reason == 3 {
+                    matches!(seconds, 5 | 10 | 15 | 20 | 25 | 30)
+                } else {
+                    *seconds == 0
+                }
+        }
         _ => false,
     }
 }
@@ -385,8 +486,11 @@ fn valid_pin(body: &[u8; 19]) -> bool {
 impl Frame {
     pub fn control(request: Control<'_>) -> Result<Self, Error> {
         let slot = match request {
-            Control::Pin(_) | Control::Attach(_) => Slot::One,
-            Control::Radio(slot, _) | Control::Networks(slot, _) => slot,
+            Control::Pin(_) | Control::Attach(_) | Control::FirstIdentity => Slot::One,
+            Control::Radio(slot, _)
+            | Control::Networks(slot, _)
+            | Control::ReadNetworks(slot)
+            | Control::ImsClose(slot) => slot,
             Control::SecondService(_) | Control::SecondIdentity | Control::SecondAttach(_) => {
                 Slot::Two
             }
@@ -411,7 +515,9 @@ impl Frame {
             }
             Control::Radio(_, power) => Command::Radio(power),
             Control::Networks(_, networks) => Command::ModeSet(networks),
-            Control::SecondIdentity => Command::ImsSubscriber,
+            Control::ReadNetworks(_) => Command::ModeGet,
+            Control::SecondIdentity | Control::FirstIdentity => Command::ImsSubscriber,
+            Control::ImsClose(_) => Command::ImsClose,
             Control::Attach(body) | Control::SecondAttach(body) => Command::InitialSubmit(body),
         };
         Self::encode(slot, command)
@@ -479,6 +585,23 @@ impl Frame {
                 out.put(if second { b"dial1 " } else { b"dial " })?;
                 out.put(number.as_bytes())?;
             }
+            Command::VoiceHelp { number, service } => {
+                if !(2..=6).contains(&number.len())
+                    || !number.bytes().all(|c| c.is_ascii_digit())
+                {
+                    return Err(INVALID);
+                }
+                // Kind, privacy, length, type of the number, the number in 82
+                // places, and in the last byte who is called.
+                let mut body = [0; 92];
+                body[1] = 7;
+                body[3] = number.len() as u8;
+                body[4] = 0x21;
+                body[5..5 + number.len()].copy_from_slice(number.as_bytes());
+                body[91] = service as u8;
+                out.put(b"020101")?;
+                out.hex(&body)?;
+            }
             Command::VoiceAnswer => out.put(if second { b"answer1" } else { b"answer" })?,
             Command::VoiceHangup => out.put(if second { b"hangup1" } else { b"hangup" })?,
             Command::VoiceList => out.put(b"020602")?,
@@ -520,6 +643,13 @@ impl Frame {
             Command::ImsSubscriber => out.put(b"0a0202")?,
             Command::ImsEquipment => out.put(b"0a030201")?,
             Command::ImsCell => out.put(b"16180201")?,
+            Command::SimRead(body) => {
+                if !valid_sim_read(body) {
+                    return Err(INVALID);
+                }
+                out.put(b"050502")?;
+                out.hex(body)?;
+            }
             Command::ImsAuthenticate { rand, autn } => {
                 out.put(b"0509020210")?;
                 out.hex(rand)?;
@@ -552,9 +682,24 @@ impl Frame {
                 out.put(b"0c0801")?;
                 out.hex(frame)?;
             }
+            Command::LineServiceGet { sub, body } => {
+                if !valid_service_get(sub, body) {
+                    return Err(INVALID);
+                }
+                out.hex(&[0x0c, sub, 2])?;
+                out.hex(body)?;
+            }
+            Command::LineServiceSet { sub, body } => {
+                if !valid_service_set(sub, body) {
+                    return Err(INVALID);
+                }
+                out.hex(&[0x0c, sub, 3])?;
+                out.hex(body)?;
+            }
             Command::Radio(Power::On) => out.put(b"0107010202")?,
             Command::Radio(Power::Off) => out.put(b"0107010100")?,
             Command::ModeGet => out.put(b"080a02")?,
+            Command::NrConfigGet => out.put(b"083a02")?,
             Command::ModeSet(networks) => {
                 out.put(b"080a03")?;
                 out.hex(&[networks.code()])?;
@@ -566,6 +711,10 @@ impl Frame {
             Command::Ims2Activate if second => {
                 out.put(b"0d0403")?;
                 out.hex(&IMS2_ACTIVATE)?;
+            }
+            Command::ImsClose => {
+                out.put(b"0d0403")?;
+                out.hex(&ims_close(if second { IMS2_CID } else { IMS1_CID }))?;
             }
             Command::Ims2Define | Command::Ims2Activate => return Err(INVALID),
             Command::HomeBegin(_) | Command::SecondaryQuery(_) => return Err(INVALID),
@@ -585,6 +734,72 @@ impl Frame {
 mod tests {
     use super::*;
     use a22x_telephony::{backend::SmsOptions, sms_submit};
+
+    fn forward(mode: u8, reason: u8, seconds: u8, kind: u8, number: &[u8]) -> Vec<u8> {
+        let mut body = vec![mode, reason, 0x11, seconds, number.len() as u8, kind];
+        body.extend(number);
+        body.resize(88, 0);
+        body
+    }
+
+    #[test]
+    fn line_services_have_only_the_stock_voice_bodies() {
+        let get = |slot, sub, body: &[u8]| {
+            Frame::encode(slot, Command::LineServiceGet { sub, body }).map(|f| f.bytes().to_vec())
+        };
+        assert_eq!(get(Slot::One, 1, &[0x11]).unwrap(), b"raw 0c010211");
+        assert_eq!(get(Slot::Two, 5, &[3, 0x11]).unwrap(), b"raw1 0c05020311");
+        assert_eq!(get(Slot::Two, 2, &[2]).unwrap(), b"raw1 0c020202");
+        for (sub, body) in [
+            (1, &[0x10][..]),
+            (1, &[]),
+            (2, &[3]),
+            (3, &[0x11]),
+            (4, &[0x11]),
+            (5, &[0, 0x11]),
+            (5, &[5, 0x11]),
+            (5, &[1, 0xff]),
+            (7, &[0x11]),
+            (8, &[0x11]),
+        ] {
+            assert!(get(Slot::One, sub, body).is_err());
+        }
+
+        let set =
+            |sub, body: &[u8]| Frame::encode(Slot::One, Command::LineServiceSet { sub, body });
+        assert_eq!(set(1, &[0x11, 3]).unwrap().bytes(), b"raw 0c01031103");
+        let on = forward(1, 3, 20, 0x91, b"+000123456");
+        let out = set(5, &on).unwrap();
+        assert!(out
+            .bytes()
+            .starts_with(b"raw 0c0503010311140a912b303030313233343536"));
+        assert_eq!(out.bytes().len(), b"raw 0c0503".len() + 2 * 88);
+        assert!(set(5, &forward(4, 1, 0, 0, b"")).is_ok());
+        for bad in [
+            forward(1, 3, 21, 0x91, b"+000123456"),
+            forward(1, 1, 20, 0x91, b"+000123456"),
+            forward(1, 1, 0, 0x91, b"000123456"),
+            forward(1, 1, 0, 0x81, b"+000123456"),
+            forward(1, 1, 0, 0x81, b"*21#"),
+            forward(1, 1, 0, 0x81, b"000"),
+            forward(1, 1, 0, 0x81, b""),
+            forward(4, 1, 0, 0x81, b"000123"),
+            forward(2, 1, 0, 0, b""),
+            forward(3, 1, 0, 0, b""),
+            forward(4, 5, 0, 0, b""),
+            forward(1, 1, 0, 0x81, b"000123")[..87].to_vec(),
+        ] {
+            assert!(set(5, &bad).is_err());
+        }
+        for (sub, body) in [
+            (1, &[0x11, 1][..]),
+            (1, &[0x12, 3]),
+            (2, &[2, 3]),
+            (3, &[0x11, 3]),
+        ] {
+            assert!(set(sub, body).is_err());
+        }
+    }
 
     #[test]
     fn only_dial_characters_and_controlled_voice_actions_are_representable() {
@@ -715,6 +930,45 @@ mod tests {
     }
 
     #[test]
+    fn a_sim_read_is_the_stock_frame_and_cannot_write() {
+        // The layout of the stock RIL's READ BINARY of EF_IMSI, with a
+        // made-up AID of the same length.
+        let mut body = [0u8; SIM_READ];
+        body[..3].copy_from_slice(&[0xb0, 0, 16]);
+        body[3..19].copy_from_slice(&[0xa0, 0, 0, 0, 0x87, 0x10, 0x02, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        body[19..26].copy_from_slice(&[0x07, 0x6f, 2, 0x00, 0x3f, 0xff, 0x7f]);
+        body[36] = 9;
+        for (slot, port) in [(Slot::One, "raw "), (Slot::Two, "raw1 ")] {
+            let frame = Frame::encode(slot, Command::SimRead(&body)).unwrap();
+            let text = std::str::from_utf8(frame.bytes()).unwrap();
+            assert_eq!(text.len(), port.len() + 6 + 2 * SIM_READ);
+            assert!(text.starts_with(&format!("{port}050502b00010a000000087100201")));
+            assert!(text.ends_with(&format!("076f02003fff7f{}09", "00".repeat(10))));
+        }
+        let bad = |change: fn(&mut [u8; SIM_READ])| {
+            let mut b = body;
+            change(&mut b);
+            Frame::encode(Slot::One, Command::SimRead(&b)).is_err()
+        };
+        // UPDATE BINARY, UPDATE RECORD and other commands.
+        assert!(bad(|b| b[0] = 0xd6));
+        assert!(bad(|b| b[0] = 0xdc));
+        assert!(bad(|b| b[0] = 0x88));
+        assert!(bad(|b| b[1] = 1));
+        assert!(bad(|b| b[2] = 17));
+        assert!(bad(|b| b[2] = 4));
+        assert!(bad(|b| b[21] = 0));
+        assert!(bad(|b| b[21] = 7));
+        assert!(bad(|b| b[21] = 1));
+        assert!(bad(|b| b[22] = 0x10));
+        for ok in [0xb2, 0xc0] {
+            let mut b = body;
+            b[0] = ok;
+            assert!(Frame::encode(Slot::Two, Command::SimRead(&b)).is_ok());
+        }
+    }
+
+    #[test]
     fn ims_queries_are_the_exact_stock_commands() {
         let (rand, autn) = ([0x1a; 16], [0x2b; 16]);
         for (slot, port) in [(Slot::One, "raw "), (Slot::Two, "raw1 ")] {
@@ -734,6 +988,40 @@ mod tests {
                 let frame = Frame::encode(slot, op).unwrap();
                 assert_eq!(frame.bytes(), format!("{port}{body}").as_bytes());
             }
+        }
+    }
+
+    #[test]
+    fn each_sim_closes_its_own_ims_session() {
+        for (slot, head) in [
+            (Slot::One, "raw 0d04030003"),
+            (Slot::Two, "raw1 0d04030006"),
+        ] {
+            let frame = Frame::control(Control::ImsClose(slot)).unwrap();
+            let text = format!("{head}{}", "00".repeat(239));
+            assert_eq!(frame.bytes(), text.as_bytes());
+        }
+    }
+
+    /// Bytes only, for a model. Nothing here has ever been sent.
+    #[test]
+    fn a_call_for_help_differs_from_a_dial_in_two_bytes() {
+        for (slot, head) in [(Slot::One, "raw 020101"), (Slot::Two, "raw1 020101")] {
+            for (number, service, last) in [
+                ("112", HelpService::Any, "00"),
+                ("110", HelpService::Police, "01"),
+            ] {
+                let frame = Frame::encode(slot, Command::VoiceHelp { number, service }).unwrap();
+                let digits: String = number.bytes().map(|b| format!("{b:02x}")).collect();
+                let zeros = "00".repeat(82 - 2 + 6 - number.len());
+                let text = format!("{head}0007000321{digits}{zeros}{last}");
+                assert_eq!(frame.bytes(), text.as_bytes());
+                assert_eq!(text.len(), head.len() + 2 * 92);
+            }
+        }
+        for number in ["", "1", "+112", "1a2", "1234567", "11*"] {
+            let service = HelpService::Any;
+            assert!(Frame::encode(Slot::One, Command::VoiceHelp { number, service }).is_err());
         }
     }
 

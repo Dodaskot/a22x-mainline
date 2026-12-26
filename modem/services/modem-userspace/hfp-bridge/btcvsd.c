@@ -1,4 +1,4 @@
-#include "btcvsd.h"
+/* SPDX-License-Identifier: GPL-2.0-or-later */ #include "btcvsd.h"
 #include "plc.h"
 #include <alsa/asoundlib.h>
 #include <dlfcn.h>

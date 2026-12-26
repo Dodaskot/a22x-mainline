@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-use super::policy::{self, Entry, HFP, MM, VOICE};
+use super::policy::{self, Entry, HFP, VOICE};
 use crate::{bus::Bus, invalid, Result};
 use dbus::blocking::Connection;
 use std::ffi::CString;
 use std::ffi::OsStr;
-use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read};
+use std::fs::{self, File, Metadata};
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
 const FILE: &str = "native selection changed";
 const OWNER: &str = "native owner changed";
@@ -111,77 +111,6 @@ impl Selection {
     }
 }
 
-fn parent(status: impl Read) -> Result<u32> {
-    for line in BufReader::new(status.take(4096)).split(b'\n') {
-        if let Some(value) = line?.strip_prefix(b"PPid:\t") {
-            return std::str::from_utf8(value)
-                .ok()
-                .and_then(|v| v.parse::<u32>().ok())
-                .filter(|n| *n > 1)
-                .ok_or_else(|| invalid(OWNER));
-        }
-    }
-    Err(invalid(OWNER))
-}
-
-// A held proc directory stays tied to that incarnation even if its PID is
-// recycled. The only intentional link traversal is via kernel proc handles.
-struct Process {
-    directory: File,
-    pid: u32,
-    image: Stamp,
-}
-impl Process {
-    fn open(pid: u32, image: Stamp) -> Result<Self> {
-        if pid <= 1 {
-            return Err(invalid(OWNER));
-        }
-        let directory = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(format!("/proc/{pid}"))?;
-        Ok(Self {
-            directory,
-            pid,
-            image,
-        })
-    }
-    fn node(&self, name: &str) -> String {
-        format!("/proc/self/fd/{}/{name}", self.directory.as_raw_fd())
-    }
-    fn identity(&self, expected: u32) -> Result<(Identity, Identity)> {
-        let held = self.directory.metadata()?;
-        let current = fs::symlink_metadata(format!("/proc/{expected}"))?;
-        Ok((
-            (self.pid, held.dev(), held.ino(), self.image),
-            (
-                expected,
-                current.dev(),
-                current.ino(),
-                mark(&fs::metadata(self.node("exe"))?),
-            ),
-        ))
-    }
-}
-
-type Identity = (u32, u64, u64, Stamp);
-fn lineage(
-    uid: u32,
-    (mm, owner): (Identity, Identity),
-    (voice, controller): (Identity, Identity),
-    parent_pid: u32,
-    worker: Stamp,
-) -> bool {
-    uid == 0
-        && mm.0 > 1
-        && voice.0 > 1
-        && mm.0 != voice.0
-        && mm == owner
-        && voice == controller
-        && mm.0 == parent_pid
-        && voice.3 == worker
-}
-
 fn runtime(root: Option<&OsStr>) -> Result<&'static str> {
     if root.is_some_and(|path| path != "/run/a22x-selected") {
         return Err(invalid(FILE));
@@ -198,37 +127,6 @@ pub fn hfp_program() -> Result<&'static str> {
         return Err(invalid(FILE));
     }
     Ok(program)
-}
-
-pub struct Seal {
-    selected: Selection,
-    mm: Process,
-    voice: Process,
-}
-impl Seal {
-    pub fn open(pid: u32, voice_pid: u32) -> Result<Self> {
-        let selected = Selection::open()?;
-        let mm = Process::open(pid, selected.image(MM)?)?;
-        let voice = Process::open(voice_pid, selected.image(VOICE)?)?;
-        Ok(Self {
-            selected,
-            mm,
-            voice,
-        })
-    }
-    pub fn verify(&self, uid: u32, pid: u32, voice_pid: u32) -> Result<()> {
-        self.selected.current()?;
-        if !lineage(
-            uid,
-            self.mm.identity(pid)?,
-            self.voice.identity(voice_pid)?,
-            parent(File::open(self.voice.node("status"))?)?,
-            mark(&fs::metadata("/proc/self/exe")?),
-        ) {
-            return Err(invalid(OWNER));
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -253,39 +151,6 @@ mod tests {
             (mode, 0, 0, 1, 1153),
         ] {
             assert!(!regular(entry, args.0, args.1, args.2, args.3, args.4));
-        }
-    }
-
-    #[test]
-    fn retained_process_ancestry_and_image_are_all_required() {
-        let image = Stamp(5, 6, 7, 8, 9);
-        let helper = Stamp(5, 7, 7, 8, 9);
-        let mm = (12, 2, 1, image);
-        let voice = (13, 2, 2, helper);
-        let same = (voice, voice);
-        assert!(lineage(0, (mm, mm), same, 12, helper));
-        for changed in [
-            (14, 2, 1, image),
-            (12, 2, 3, image),
-            (12, 1, 1, image),
-            (12, 2, 1, helper),
-            (12, 2, 1, Stamp(5, 6, 7, 9, 9)),
-        ] {
-            assert!(!lineage(0, (mm, changed), same, 12, helper));
-        }
-        assert!(!lineage(1, (mm, mm), same, 12, helper));
-        assert!(!lineage(0, (mm, mm), same, 14, helper));
-        assert!(!lineage(0, (mm, mm), same, 12, image));
-        assert!(!lineage(
-            0,
-            (mm, mm),
-            (voice, (13, 2, 3, helper)),
-            12,
-            helper
-        ));
-        assert_eq!(parent(&b"Pid:\t13\nPPid:\t12\n"[..]).unwrap(), 12);
-        for bad in ["", "PPid:\t1\n", "PPid:\t12x\n", "Pid:\t12\n"] {
-            assert!(parent(bad.as_bytes()).is_err());
         }
     }
 

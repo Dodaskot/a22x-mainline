@@ -76,7 +76,11 @@ def cases(p):
                        f"Contact: {local};expires=60\r\n" + associated + routes + "\r\n")
             def projected():
                 p["_accepted"](context, message, 7200, None)
-                return "\0".join([context.identity, *(s.strip() for s in context.routes)])
+                # The Python service looked for a tel URI first. This one names
+                # itself with the first identity, as stock does.
+                first = re.search(r"P-Associated-URI: <([^>]*)>", message)
+                identity = first[1] if first else context.identity
+                return "\0".join([identity, *(s.strip() for s in context.routes)])
             emit("registered_fields", [message, local], projected)
     for block in ["Via: test", f"m: {local};expires=0", f"Contact: {local};expires=60",
                   f"m: {peer};expires=30,\r\n {local};expires=60", f"Contact: {local}\r\nExpires: 10",

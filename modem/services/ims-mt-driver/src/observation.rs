@@ -95,6 +95,7 @@ impl Observations {
 pub(super) enum Reply {
     Trying,
     Ring,
+    Answer,
     Cancel,
     Other,
 }
@@ -104,6 +105,7 @@ impl Reply {
         match sip::status(text) {
             100 => Self::Trying,
             180 => Self::Ring,
+            200 if sip::header(text, "CSeq").ends_with(" INVITE") => Self::Answer,
             200 if sip::header(text, "CSeq").ends_with("CANCEL") => Self::Cancel,
             _ => Self::Other,
         }

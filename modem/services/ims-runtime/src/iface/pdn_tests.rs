@@ -449,3 +449,210 @@ fn all_rows_must_fit_the_same_bounded_snapshot() {
         assert_eq!(m.uncertain().is_some(), result == Outcome::Unknown);
     }
 }
+
+#[test]
+fn a_session_which_never_had_an_address_is_followed_once_without_a_pause() {
+    const S: u64 = 1_000_000_000;
+    let alias = Sample {
+        link: Link::Alias,
+        ..SAMPLE
+    };
+    let (mut m, _, mut port) = defined();
+    let active = reserve(&mut m, Action::Activate);
+    m.submit_pdn(active, 9, SAMPLE, &mut port).unwrap();
+    assert_eq!(m.retire_dead_pdn(LINE, 9, SAMPLE, 1), Err(Error::Stale));
+    port.rows.push_back(Row::parse(active, 9, &ACTIVATE));
+    let done = m.poll_pdn(active, 10, Some(alias), &mut port);
+    assert_eq!(done, Ok(Some(Outcome::Confirmed)));
+    m.complete(active.intent, Outcome::Confirmed).unwrap();
+    assert!(m.plan(LINE, 11, Some(alias)).is_ok());
+    // Neither the ordinary way nor another count or card.
+    assert_eq!(m.retire_pdn(LINE, 12 * S, SAMPLE, 1), Err(Error::Stale));
+    assert_eq!(
+        m.retire_dead_pdn(LINE, 12 * S, SAMPLE, 2),
+        Err(Error::Stale)
+    );
+    let mut other = SAMPLE;
+    other.generation.card_event += 1;
+    assert_eq!(m.retire_dead_pdn(LINE, 12 * S, other, 1), Err(Error::Stale));
+    m.retire_dead_pdn(LINE, 12 * S, SAMPLE, 1).unwrap();
+    assert_eq!(
+        m.retire_dead_pdn(LINE, 12 * S, SAMPLE, 1),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        m.plan(LINE, 12 * S, Some(SAMPLE)),
+        Ok(Plan::Request(Action::Define))
+    );
+}
+
+#[test]
+fn closed_cid6_requires_receipted_activation_then_ready_on_the_original_line() {
+    let ready = Sample {
+        link: Link::Ready,
+        ..SAMPLE
+    };
+    let denied = |m: &mut Interface, at| {
+        assert_eq!(m.retire_pdn(LINE, at, SAMPLE, 1), Err(Error::Stale));
+    };
+    let mut adopted = Interface::new(LINE).unwrap();
+    assert_eq!(adopted.plan(LINE, 1, Some(ready)), Ok(Plan::Ready));
+    denied(&mut adopted, 2);
+    let (mut m, _, mut port) = defined();
+    denied(&mut m, 4);
+    let active = reserve(&mut m, Action::Activate);
+    m.submit_pdn(active, 9, SAMPLE, &mut port).unwrap();
+    denied(&mut m, 9);
+    port.rows.push_back(Row::parse(active, 9, &ACTIVATE));
+    assert_eq!(
+        m.poll_pdn(active, 10, Some(ready), &mut port),
+        Ok(Some(Outcome::Confirmed))
+    );
+    denied(&mut m, 10);
+    m.complete(active.intent, Outcome::Confirmed).unwrap();
+    denied(&mut m, 10);
+    assert_eq!(m.plan(LINE, 11, Some(ready)), Ok(Plan::Ready));
+    for n in [0, 2, u32::MAX] {
+        assert_eq!(m.retire_pdn(LINE, 12, SAMPLE, n), Err(Error::Stale));
+    }
+    for defect in 0..11 {
+        let (mut b, mut at, mut s) = (LINE, 12, SAMPLE);
+        match defect {
+            0 => b.slot = Slot::One,
+            1 => b.generation += 1,
+            2 => at = 10,
+            3 => s.generation.run_ns += 1,
+            4 => s.generation.epoch += 1,
+            5 => s.generation.card_event += 1,
+            6 => s.ps = 1,
+            7 => s.ps_act = 36,
+            8 => s.sim_ready = false,
+            9 => s.helper_running = true,
+            _ => s.link = Link::Alias,
+        }
+        assert_eq!(m.retire_pdn(b, at, s, 1), Err(Error::Stale));
+    }
+    m.retire_pdn(LINE, 12, SAMPLE, 1).unwrap();
+    denied(&mut m, 13);
+    assert_eq!(m.retire_pdn(LINE, 13, SAMPLE, 2), Err(Error::Stale));
+    assert_eq!(
+        m.plan(LINE, 13, Some(SAMPLE)),
+        Ok(Plan::Until(60_000_000_001))
+    );
+    let at = 60_000_000_001;
+    let key = Reservation {
+        intent: m.issue(LINE, 12, at, SAMPLE, Action::Define).unwrap(),
+        tag: 72,
+        floor: 9,
+        deadline_ns: at + 20,
+        channel: FileName::Calls1,
+    };
+    assert_eq!(
+        m.submit_pdn(key, at, SAMPLE, &mut port),
+        Ok(Delivery::Written)
+    );
+    assert_eq!(m.submit_pdn(key, at, SAMPLE, &mut port), Err(Error::Stale));
+    assert_eq!(port.writes.len(), 3);
+    fenced(m, key, port);
+}
+
+/// 23.12., r7.8: the service started anew beside the open session of SIM2. An
+/// hour later the network closed it, and SIM2 had no VoLTE until a reboot.
+#[test]
+fn a_session_of_an_earlier_service_has_a_known_end_as_well() {
+    let ready = Sample {
+        link: Link::Ready,
+        ..SAMPLE
+    };
+    for before in [0, 3] {
+        let mut m = Interface::new(LINE).unwrap();
+        assert_eq!(m.plan(LINE, 1, Some(ready)), Ok(Plan::Ready));
+        m.count_pdn(LINE, 1, ready, before).unwrap();
+        for n in [0, before, before + 2, u32::MAX] {
+            assert_eq!(m.retire_pdn(LINE, 2, SAMPLE, n), Err(Error::Stale));
+        }
+        m.retire_pdn(LINE, 2, SAMPLE, before + 1).unwrap();
+        // Once, and the next session starts without a pause of the old one.
+        let again = m.retire_pdn(LINE, 3, SAMPLE, before + 1);
+        assert_eq!(again, Err(Error::Stale));
+        assert_eq!(
+            m.plan(LINE, 3, Some(SAMPLE)),
+            Ok(Plan::Request(Action::Define))
+        );
+    }
+}
+
+/// SIM2 was on 5G for a moment before the session closed. The count of the
+/// module still names the session.
+#[test]
+fn a_counted_session_keeps_its_name_through_a_gap() {
+    let ready = Sample {
+        link: Link::Ready,
+        ..SAMPLE
+    };
+    let gap = Sample {
+        ps_act: 36,
+        ..ready
+    };
+    let mut m = Interface::new(LINE).unwrap();
+    m.count_pdn(LINE, 1, ready, 0).unwrap();
+    assert_eq!(m.plan(LINE, 2, Some(gap)), Ok(Plan::Idle));
+    assert_eq!(m.plan(LINE, 3, None), Ok(Plan::Idle));
+    let mut other = SAMPLE;
+    other.generation.card_event += 1;
+    assert_eq!(m.retire_pdn(LINE, 4, other, 1), Err(Error::Stale));
+    m.retire_pdn(LINE, 4, SAMPLE, 1).unwrap();
+}
+
+#[test]
+fn nothing_is_counted_beside_an_open_request_or_without_an_address() {
+    let ready = Sample {
+        link: Link::Ready,
+        ..SAMPLE
+    };
+    let mut m = Interface::new(LINE).unwrap();
+    assert_eq!(m.count_pdn(LINE, 1, SAMPLE, 0), Err(Error::Stale));
+    let alias = Sample {
+        link: Link::Alias,
+        ..SAMPLE
+    };
+    assert_eq!(m.count_pdn(LINE, 1, alias, 0), Err(Error::Stale));
+    let (mut m, _, mut port) = defined();
+    let active = reserve(&mut m, Action::Activate);
+    assert_eq!(m.count_pdn(LINE, 9, ready, 0), Err(Error::InProgress));
+    m.submit_pdn(active, 9, SAMPLE, &mut port).unwrap();
+    assert_eq!(m.count_pdn(LINE, 9, ready, 0), Err(Error::InProgress));
+}
+
+/// 24.12.: the service begins, or begins this line again, when the session
+/// of the card has already ended.
+#[test]
+fn an_end_which_came_before_this_owner_is_followed_as_well() {
+    for closed in [1, 4] {
+        let mut m = Interface::new(LINE).unwrap();
+        assert_eq!(m.retire_pdn(LINE, 1, SAMPLE, closed), Err(Error::Stale));
+        for n in [0, u32::MAX] {
+            assert_eq!(m.adopt_closed(LINE, 1, SAMPLE, n), Err(Error::Stale));
+        }
+        let ready = Sample {
+            link: Link::Ready,
+            ..SAMPLE
+        };
+        assert_eq!(m.adopt_closed(LINE, 1, ready, closed), Err(Error::Stale));
+        m.adopt_closed(LINE, 1, SAMPLE, closed).unwrap();
+        // Once. From here on this owner counts by itself.
+        assert_eq!(m.adopt_closed(LINE, 2, SAMPLE, closed), Err(Error::Stale));
+        assert_eq!(
+            m.plan(LINE, 2, Some(SAMPLE)),
+            Ok(Plan::Request(Action::Define))
+        );
+    }
+    // Not beside a session which this owner knows.
+    let ready = Sample {
+        link: Link::Ready,
+        ..SAMPLE
+    };
+    let mut m = Interface::new(LINE).unwrap();
+    m.count_pdn(LINE, 1, ready, 0).unwrap();
+    assert_eq!(m.adopt_closed(LINE, 2, SAMPLE, 3), Err(Error::Stale));
+}

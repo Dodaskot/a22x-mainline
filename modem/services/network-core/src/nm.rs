@@ -4,6 +4,16 @@ use crate::{need, profile_slot, Error, Slot, DEVICE_IDS, IFACE, MODEMS, SIM_IDS}
 
 pub const ROOT: &str = "/org/freedesktop/NetworkManager";
 
+/// Read-only policy version for the WWAN panel. Version 1 accepts a
+/// confirmed IPv6-only preference under the same coherent-family rules as
+/// IPv4. It does not assert that a bearer, subscription or route exists.
+pub const DATA_PREFERENCE_POLICY: u32 = 1;
+
+// These are the two explicit values written by the WWAN panel. A route
+// selected automatically by NetworkManager is not a request to change SIM.
+pub(crate) const PREFERRED: i64 = 1040;
+pub(crate) const STANDBY: i64 = 1050;
+
 #[derive(Clone, Copy)]
 pub enum Value<'a> {
     Bool(bool),
@@ -132,11 +142,46 @@ pub struct Connection<'a> {
     pub rechecked: Option<u64>,
 }
 
+/// A selection must be unambiguous in every active address family. Reject
+/// the walk on a contradictory bound profile rather than selecting its peer.
+/// A disabled family carrying the old preferred metric can still be read
+/// as a preferred subscription by older clients, so do not act on it.
+fn internet_metric(sections: Sections<'_>) -> Result<i64, Error> {
+    let mut agreed = None;
+    for key in ["ipv4", "ipv6"] {
+        let Some(family) = lookup(sections, key)? else {
+            continue;
+        };
+        let method = family.text("method")?;
+        let never = family.default_flag("never-default", false)?;
+        let metric = match lookup(family, "route-metric")? {
+            Some(Value::I64(metric)) => Some(metric),
+            None => None,
+            _ => return Err(Error::Protocol),
+        };
+        match method {
+            "disabled" | "ignore" if metric != Some(PREFERRED) => continue,
+            "auto" | "manual" if !never => {}
+            _ => return Err(Error::Rejected),
+        }
+        let Some(value @ (PREFERRED | STANDBY)) = metric else {
+            return Err(Error::Rejected);
+        };
+        if agreed.is_some_and(|old| old != value) {
+            return Err(Error::Rejected);
+        }
+        agreed = Some(value);
+    }
+    agreed.ok_or(Error::Rejected)
+}
+
 impl<'a> Connection<'a> {
-    pub(crate) fn choice(&self) -> Result<Option<(Slot, bool, bool)>, Error> {
+    /// The slot, autoconnect and the data preference of a mobile profile.
+    /// The preference of a switched off profile may be unclear (None): an
+    /// enabled one can still decide. Everywhere else it rejects the walk.
+    pub(crate) fn choice(&self) -> Result<Option<(Slot, bool, Option<i64>)>, Error> {
         let con = lookup(self.sections, "connection")?.ok_or(Error::Protocol)?;
         let gsm = lookup(self.sections, "gsm")?;
-        let ip = lookup(self.sections, "ipv4")?;
         if con.text("type")? != "gsm" {
             return Ok(None);
         }
@@ -149,13 +194,12 @@ impl<'a> Connection<'a> {
             return Ok(None);
         };
         let auto = con.default_flag("autoconnect", true)?;
-        let high = match lookup(ip.unwrap_or_default(), "route-metric")? {
-            Some(Value::I64(metric)) => metric == 1040,
-            None => false,
-            _ => return Err(Error::Protocol),
-        };
         need(self.version != 0 && self.rechecked == Some(self.version))?;
-        Ok(Some((slot, auto, high)))
+        let metric = match internet_metric(self.sections) {
+            Err(Error::Rejected) if !auto => None,
+            metric => Some(metric?),
+        };
+        Ok(Some((slot, auto, metric)))
     }
 }
 

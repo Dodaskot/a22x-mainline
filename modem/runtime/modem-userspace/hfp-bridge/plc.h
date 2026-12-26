@@ -1,4 +1,4 @@
-#pragma once
+/* SPDX-License-Identifier: GPL-2.0-or-later */ #pragma once
 #include <stdint.h>
 /* Packet-loss concealment for 16 kHz mSBC frames of 120 samples: pitch-period waveform
  * continuation with overlap-add at loss entry/exit and progressive attenuation. */

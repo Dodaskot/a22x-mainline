@@ -32,7 +32,7 @@ fn legacy_without_worker_or_backlog_remains_available_between_turns() {
     let third = w.profile_turn(&b);
     assert!(!w.profile_ready(&b, &second).idle);
     let current = w.profile_ready(&b, &third);
-    assert!(current.idle && current.ims_unregistered);
+    assert!(current.idle && current.ims_unregistered == [true; 2]);
     assert_eq!(current.ussd_state, 1);
     w.bind(b.line(Slot::One).owner, Witness::Primary(1))
         .unwrap();
@@ -244,11 +244,132 @@ fn a_rest_of_the_loop_keeps_every_veto_without_a_worker() {
         w.profile_ims_owner(&q, &j);
         assert!(!w.profile_resting(&b));
         j.cancel_unissued(1, a).unwrap();
+        // An earlier observation is still busy. Only an inert wait is safe.
+        assert!(!w.profile_resting(&b) && w.mode_wait_clear(&b));
         w.profile_ims_owner(&q, &j);
         assert!(w.profile_resting(&b));
         w.ims_journal.bind(1, a).unwrap();
         assert!(!w.profile_resting(&b));
+        assert!(!w.mode_wait_clear(&b));
         w.ims_journal.cancel_unissued(1, a).unwrap();
         assert!(w.profile_resting(&b));
+    }
+}
+
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[test]
+fn a_quiet_primary_registration_and_a_queued_result_have_different_data_gates() {
+    let b = core();
+    let mut work = Work::new(None);
+    let primary = b.line(Slot::One).owner;
+    let ports = [Port::fixture(primary, 7, Some(11)), Port::default()];
+    // The lane switch consumes idle. Legacy Initial also needs unregistered.
+    for quiet in [true, false] {
+        work.profile_owner.observe(ports, quiet);
+        let turn = work.profile_owner.take(&b, ports);
+        let current = turn.current(&work.profile_owner, &b, ports);
+        let ready = work.evaluate(&b, current, ports.map(|p| p.unregistered()));
+        assert_eq!(ready.idle, quiet);
+        // SIM1 is registered. That is no registration of SIM2.
+        assert_eq!(ready.ims_unregistered, [false, quiet]);
+    }
+    let queue = Queue::default();
+    let mut journal = Journal::default();
+    let attempt = Attempt::fixture(1, primary, 1, 0);
+    journal.bind(1, attempt).unwrap();
+    work.profile_ims_owner(&queue, &journal);
+    let turn = work.profile_turn(&b);
+    assert_eq!(work.profile_wait(&b, &turn), "IMS queue or journal");
+    journal.cancel_unissued(1, attempt).unwrap();
+    assert!(!work.profile_ready(&b, &turn).idle);
+    work.profile_ims_owner(&queue, &journal);
+    let next = work.profile_turn(&b);
+    assert!(work.profile_ready(&b, &next).idle);
+    assert!(!work.profile_ready(&b, &turn).idle);
+}
+
+/// A message or a dialogue of the other line does not keep this one from
+/// registering. Its own ones, and a call of either line, do.
+#[cfg(all(feature = "service", not(feature = "guest")))]
+#[test]
+fn a_line_starts_beside_the_messages_and_dialogues_of_the_other_one() {
+    for slot in Slot::ALL {
+        let other = Slot::ALL[1 - slot as usize];
+        let mut b = core();
+        let mut w = Work::new(None);
+        assert!(w.client_clear(&b, slot) && w.client_clear(&b, other));
+        let a = Attempt::fixture(1, b.line(other).owner, 1, 0);
+        w.session = Some(a);
+        assert!(w.client_clear(&b, slot) && !w.client_clear(&b, other));
+        // Nor from a change of its PIN.
+        assert_eq!(w.line_work(&b, slot), None);
+        assert!(w.line_work(&b, other).is_some());
+        assert!(!w.profile_resting(&b));
+        w.session = None;
+        // The shared journal still goes first.
+        w.ims_journal.bind(1, a).unwrap();
+        assert!(!w.client_clear(&b, slot));
+        assert_eq!(w.line_work(&b, other), None);
+        w.ims_journal.cancel_unissued(1, a).unwrap();
+        assert!(w.client_clear(&b, slot));
+        let call = b
+            .create_call(Selection::Explicit(other), "555".into())
+            .unwrap();
+        assert!(!w.client_clear(&b, slot) && !w.client_clear(&b, other));
+        // A call which is not up yet, not even for the trial.
+        assert!(!w.client_beside_call(&b, slot));
+        let owner = b.line(other).owner;
+        b.delete(owner, call).unwrap();
+        let call = b.incoming(owner, 1, "555".into(), None).unwrap();
+        assert!(!w.client_beside_call(&b, slot));
+        b.call_observed(
+            owner,
+            call,
+            CallState::Active,
+            a22x_telephony::backend::Reason::Accepted,
+        )
+        .unwrap();
+        assert!(w.client_beside_call(&b, slot) && !w.client_beside_call(&b, other));
+        assert!(!w.client_clear(&b, slot));
+    }
+}
+
+#[cfg(not(feature = "guest"))]
+#[test]
+fn data_moves_during_a_call_only_for_its_own_settled_line_and_with_consent() {
+    for slot in Slot::ALL {
+        let mut b = core();
+        let owner = b.line(slot).owner;
+        let peer = b.line(Slot::ALL[1 - slot as usize]).owner;
+        let mut w = Work::new(None);
+        w.call_data = Some(owner);
+        // Without a call the ordinary rule decides.
+        assert!(!w.data_in_call(&b, owner));
+        let id = b.incoming(owner, 1, "0000".into(), None).unwrap();
+        assert!(!w.data_in_call(&b, owner), "ringing");
+        b.call_observed(
+            owner,
+            id,
+            CallState::Active,
+            a22x_telephony::backend::Reason::Accepted,
+        )
+        .unwrap();
+        assert!(w.data_in_call(&b, owner));
+        assert!(!w.data_in_call(&b, peer), "the other line");
+        let turn = w.profile_turn(&b);
+        assert!(!w.profile_ready(&b, &turn).idle);
+        w.call_data = None;
+        assert!(!w.data_in_call(&b, owner), "no consent");
+        w.call_data = Some(owner);
+        w.ims_journal
+            .bind(1, Attempt::fixture(1, owner, 1, 0))
+            .unwrap();
+        assert!(!w.data_in_call(&b, owner), "an open write");
+        w.ims_journal
+            .cancel_unissued(1, Attempt::fixture(1, owner, 1, 0))
+            .unwrap();
+        // A second caller needs an answer first.
+        b.incoming_waiting(owner, 2, "0001".into()).unwrap();
+        assert!(!w.data_in_call(&b, owner), "a second call");
     }
 }

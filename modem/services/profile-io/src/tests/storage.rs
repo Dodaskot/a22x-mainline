@@ -505,3 +505,197 @@ fn concurrent_reservation_has_one_winner() {
     assert_eq!(outcomes, [Outcome::Confirmed, Outcome::Rejected]);
     assert!(matches!(lookup(&a), Lookup::Unpaired));
 }
+
+const AUTO: &[u8] = b"common-internet-v1\n";
+
+fn automatic_fixture() -> Fixture {
+    let t = Fixture::new();
+    write(
+        &t.path("db/serviceproviders.xml"),
+        0o644,
+        br#"<!DOCTYPE serviceproviders SYSTEM "serviceproviders.2.dtd">
+    <serviceproviders><country><provider><gsm>
+      <network-id mcc="001" mnc="01"/>
+      <network-id mcc="001" mnc="02"/>
+      <apn value="attach.test"><usage type="internet"/></apn>
+    </gsm></provider></country></serviceproviders>"#,
+    );
+    write(
+        &t.path("db/apns-conf.xml"),
+        0o644,
+        br#"<apns>
+      <apn mcc="001" mnc="01" apn="attach.test" type="default,supl"/>
+      <apn mcc="001" mnc="02" apn="attach.test" type="default,supl"/>
+    </apns>"#,
+    );
+    write(
+        &t.path("policy/index"),
+        0o600,
+        br#"{"data_profiles_v1":{"00101":null,"00102":["ipv4v6","other.test"]}}"#,
+    );
+    t
+}
+
+#[test]
+fn opt_in_resolves_only_unselected_rows_and_invalidates_witnesses() {
+    let t = automatic_fixture();
+    let policy = t.path("policy/data-catalogue");
+    let mut files = t.files();
+    let off = files.inputs().unwrap().0;
+    assert!(off.indexed("00101").is_none());
+    assert!(off.select("00101", true).body.is_none());
+    let before = off.initial.revision().unwrap();
+    write(&policy, 0o600, AUTO);
+    let current = files.inputs().unwrap().0;
+    assert!(!current.initial.confirms(Some(&before)));
+    for (home, name) in [
+        ("00101", "attach.test"),
+        ("00102", "other.test"),
+        ("00101", "attach.test"),
+    ] {
+        let a = current.indexed(home).unwrap();
+        assert_eq!(a.fields().1, name);
+        assert!(a.fields().2.is_empty() && a.fields().3.is_empty());
+        let selected = current.select(home, true);
+        assert_eq!(selected.apn.unwrap().fields(), a.fields());
+        assert!(selected.body.is_some());
+    }
+    assert!(current.indexed("00103").is_none());
+    let prepared = current.initial.revision().unwrap();
+    assert!(files.inputs().unwrap().0.initial.confirms(Some(&prepared)));
+    let manual = t.path("policy/apn");
+    write(&manual, 0o600, b"ip explicit.test\n");
+    let now = files.inputs().unwrap().0;
+    assert!(now.override_exists && !now.initial.confirms(Some(&prepared)));
+    assert!(now.indexed("00101").is_none() && now.select("00101", true).body.is_none());
+    fs::remove_file(manual).unwrap();
+    let again = files.inputs().unwrap().0;
+    assert!(again.indexed("00101").is_some() && !again.initial.confirms(Some(&prepared)));
+    let previous = again.initial.revision().unwrap();
+    fs::remove_file(policy).unwrap();
+    let off = files.inputs().unwrap().0;
+    assert!(!off.initial.confirms(Some(&previous)));
+    assert!(off.indexed("00101").is_none());
+}
+
+#[test]
+fn invalid_opt_in_never_enables_a_lookup_or_reuses_the_old_revision() {
+    let t = automatic_fixture();
+    let policy = t.path("policy/data-catalogue");
+    write(&policy, 0o600, AUTO);
+    let mut files = t.files();
+    for (perm, body) in [
+        (0o644, AUTO),
+        (0o600, b"unknown\n".as_slice()),
+        (0o600, &AUTO[1..]),
+    ] {
+        let prior = files.inputs().unwrap().0.initial.revision().unwrap();
+        write(&policy, perm, body);
+        assert!(files.inputs().is_err());
+        write(&policy, 0o600, AUTO);
+        assert!(!files.inputs().unwrap().0.initial.confirms(Some(&prior)));
+    }
+    fs::remove_file(&policy).unwrap();
+    symlink(t.path("policy/index"), &policy).unwrap();
+    assert!(files.inputs().is_err());
+    fs::remove_file(policy).unwrap();
+    assert!(files.inputs().unwrap().0.indexed("00101").is_none());
+}
+
+#[test]
+fn sealed_input_change_revokes_the_common_directory() {
+    let t = automatic_fixture();
+    write(&t.path("policy/data-catalogue"), 0o600, AUTO);
+    let mut files = t.files();
+    assert!(files.inputs().unwrap().0.indexed("00101").is_some());
+    let path = t.path("db/apns-conf.xml");
+    let original = fs::read(&path).unwrap();
+    write(&path, 0o644, ANDROID);
+    assert!(files.inputs().is_err());
+    write(&path, 0o644, &original);
+    assert!(files.inputs().is_err());
+}
+
+fn card(home: &str, name: &str) -> Option<a22x_profile_service::CardApn> {
+    a22x_profile_service::CardApn::new(home, 6, name)
+}
+
+#[test]
+fn a_card_settles_only_what_the_index_leaves_open() {
+    let t = automatic_fixture();
+    let mut files = t.files();
+    let name = |files: &mut Files, home: &str| {
+        let apn = files.inputs().unwrap().0.indexed(home);
+        apn.map(|a| a.fields().1.to_owned())
+    };
+    let start = files.inputs().unwrap().0.initial.revision().unwrap();
+    // The index has this network: nothing changes, and nothing is revoked.
+    let used = files
+        .card_apn(Slot::One, card("00102", "card.test"))
+        .unwrap();
+    assert_eq!(used, (CardUse::Index, Some("other.test".into()), false));
+    let current = files.inputs().unwrap().0;
+    assert!(current.initial.confirms(Some(&start)));
+    // It leaves this one open.
+    let used = files
+        .card_apn(Slot::Two, card("00101", "card.test"))
+        .unwrap();
+    assert_eq!(used, (CardUse::Card, Some("card.test".into()), true));
+    let current = files.inputs().unwrap().0;
+    assert!(!current.initial.confirms(Some(&start)));
+    assert!(current.select("00101", true).body.is_some());
+    assert!(current.networks().unwrap().known("00101"));
+    assert!(current.indexed("00103").is_none());
+    // Also a network which no catalogue names becomes known by its card.
+    files
+        .card_apn(Slot::One, card("00103", "third.test"))
+        .unwrap();
+    assert!(files.inputs().unwrap().0.networks().unwrap().known("00103"));
+    // What the card told comes before the policy for the whole device.
+    write(&t.path("policy/data-catalogue"), 0o600, AUTO);
+    assert_eq!(name(&mut files, "00101").as_deref(), Some("card.test"));
+    // Another card: its predecessor's choice is gone.
+    let (_, _, changed) = files.card_apn(Slot::Two, None).unwrap();
+    assert!(changed);
+    assert_eq!(name(&mut files, "00101").as_deref(), Some("attach.test"));
+    fs::remove_file(t.path("policy/data-catalogue")).unwrap();
+    assert!(name(&mut files, "00101").is_none());
+}
+
+#[test]
+fn the_access_point_set_by_hand_always_comes_first() {
+    let t = automatic_fixture();
+    let mut files = t.files();
+    write(&t.path("policy/apn"), 0o600, b"ip explicit.test\n");
+    let used = files
+        .card_apn(Slot::One, card("00101", "card.test"))
+        .unwrap();
+    assert_eq!(used, (CardUse::Manual, None, false));
+    let inputs = files.inputs().unwrap().0;
+    assert!(inputs.indexed("00101").is_none() && inputs.select("00101", true).body.is_none());
+    assert_eq!(
+        files.explicit_apn().unwrap(),
+        Some((2, "explicit.test".into()))
+    );
+}
+
+#[test]
+fn two_cards_of_one_network_share_a_choice_or_have_none() {
+    let t = automatic_fixture();
+    let mut files = t.files();
+    files
+        .card_apn(Slot::One, card("00101", "one.test"))
+        .unwrap();
+    let same = files
+        .card_apn(Slot::Two, card("00101", "one.test"))
+        .unwrap();
+    assert_eq!(same, (CardUse::Card, Some("one.test".into()), false));
+    let other = files
+        .card_apn(Slot::Two, card("00101", "two.test"))
+        .unwrap();
+    assert_eq!(other, (CardUse::Nothing, None, true));
+    // The first card has its own again when the second one leaves.
+    assert!(files.card_apn(Slot::Two, None).unwrap().2);
+    let inputs = files.inputs().unwrap().0;
+    assert_eq!(inputs.indexed("00101").unwrap().fields().1, "one.test");
+}

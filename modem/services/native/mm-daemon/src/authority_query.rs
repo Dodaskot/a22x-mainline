@@ -68,6 +68,59 @@ pub(super) fn uid(bus: &Connection, sender: &str) -> Option<u32> {
     Identity::User(sender).query(bus)
 }
 
+/// What the bus daemon said about names, kept between its signals instead
+/// of asked again for every request and turn (nine calls a second on an
+/// idle phone). A unique name is never reused on a bus and its user never
+/// changes. MM's name was requested without replacement or queueing, so
+/// only this connection can give it up; the bus sends NameLost and
+/// NameOwnerChanged before any later message, and the admission ends the
+/// service on either. The service only keeps these answers (policy set);
+/// a fresh question still precedes every turn that may settle a journal.
+#[derive(Default)]
+pub(crate) struct Names {
+    /// MM's name confirmed by the bus and not reported lost since.
+    manager: std::cell::Cell<bool>,
+    /// oFono's owner as last reported; None: not known.
+    adapter: std::cell::RefCell<Option<String>>,
+    users: std::cell::RefCell<std::collections::HashMap<String, u32>>,
+}
+
+/// Unique names of clients that have gone are only forgotten in bulk.
+const USERS: usize = 32;
+
+impl Names {
+    pub(crate) fn observe(&self, m: &Message) {
+        if m.msg_type() != MessageType::Signal
+            || m.sender().as_deref() != Some(DBUS)
+            || m.interface().as_deref() != Some(DBUS)
+        {
+            return;
+        }
+        match m.member().as_deref() {
+            Some("NameOwnerChanged") => {
+                let Ok((name, _, now)) = m.read3::<String, String, String>() else {
+                    // Unreadable: forget everything.
+                    self.manager.set(false);
+                    self.adapter.take();
+                    self.users.borrow_mut().clear();
+                    return;
+                };
+                match name.as_str() {
+                    MM => self.manager.set(false),
+                    OFONO => *self.adapter.borrow_mut() = Some(now),
+                    unique => {
+                        self.users.borrow_mut().remove(unique);
+                    }
+                }
+            }
+            Some("NameLost") if m.read1::<&str>().map_or(true, |name| name == MM) => {
+                self.manager.set(false);
+            }
+            _ => {}
+        }
+    }
+}
+
 const RETIRE: &str = "ConfirmRetirement";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -116,18 +169,63 @@ impl Transition {
 // non-activating bus-daemon queries as Authority1. These methods provide
 // evidence only. The caller still applies the existing client/peer policy.
 impl super::super::Manager<'_> {
+    /// A fresh answer of the bus: before an action or a journal entry.
     pub(in super::super) fn owns_mm(&self) -> bool {
-        owns_manager(self.connection)
+        let owns = owns_manager(self.connection);
+        self.names.manager.set(owns && self.policy.is_some());
+        owns
+    }
+
+    /// The kept answer, for reads. Asks the bus only when nothing is kept.
+    pub(in super::super) fn owns_mm_kept(&self) -> bool {
+        if self.policy.is_none() || !self.names.manager.get() {
+            return self.owns_mm();
+        }
+        self.connection.channel().is_connected()
+    }
+
+    pub(crate) fn observe_names(&self, m: &Message) {
+        self.names.observe(m);
     }
 
     pub(in super::super) fn request_uid(&self, request: &Message) -> Option<u32> {
-        uid(self.connection, &request.sender()?)
+        self.user(&request.sender()?)
+    }
+
+    pub(in super::super) fn user(&self, sender: &str) -> Option<u32> {
+        if self.policy.is_none() {
+            return uid(self.connection, sender);
+        }
+        if let Some(&kept) = self.names.users.borrow().get(sender) {
+            return Some(kept);
+        }
+        let found = uid(self.connection, sender)?;
+        let mut users = self.names.users.borrow_mut();
+        if users.len() >= USERS {
+            users.clear();
+        }
+        users.insert(sender.to_owned(), found);
+        Some(found)
     }
 
     pub(in super::super) fn current_adapter(&self, sender: &str) -> bool {
         self.policy
             .is_some_and(crate::admission::Admission::adapter)
-            && owns_adapter(self.connection, sender)
+            && self.adapter_is(sender)
+    }
+
+    pub(in super::super) fn adapter_is(&self, sender: &str) -> bool {
+        if self.policy.is_none() {
+            return owns_adapter(self.connection, sender);
+        }
+        if let Some(owner) = self.names.adapter.borrow().as_deref() {
+            return matches(Some(owner.to_owned()), sender);
+        }
+        let owner = Identity::Adapter.query::<String>(self.connection);
+        if let Some(found) = &owner {
+            *self.names.adapter.borrow_mut() = Some(found.clone());
+        }
+        matches(owner, sender)
     }
 
     // Called after the mandatory sensitive-request sample. No update, poll,
@@ -308,5 +406,41 @@ mod tests {
             let user = response(sender).append1(19u32);
             assert_eq!(read::<u32>(&user), (sender == DBUS).then_some(19));
         }
+    }
+
+    #[test]
+    fn kept_names_are_dropped_by_the_bus_signals_only() {
+        let names = Names::default();
+        names.manager.set(true);
+        *names.adapter.borrow_mut() = Some(":1.40".into());
+        names.users.borrow_mut().insert(":1.41".into(), 1000);
+        let signal = |sender: &str, member: &str| {
+            let mut m = Message::new_signal(DBUS_PATH, DBUS, member).unwrap();
+            m.set_sender(Some(BusName::new(sender.to_owned()).unwrap()));
+            m
+        };
+        let owner = |sender, name: &str, new: &str| {
+            signal(sender, "NameOwnerChanged").append3(name, ":1.9", new)
+        };
+        // Only the bus daemon speaks for names.
+        names.observe(&owner(":1.41", MM, ""));
+        names.observe(&owner(":1.41", OFONO, ""));
+        assert!(names.manager.get());
+        assert_eq!(names.adapter.borrow().as_deref(), Some(":1.40"));
+        names.observe(&owner(DBUS, OFONO, ":1.50"));
+        assert_eq!(names.adapter.borrow().as_deref(), Some(":1.50"));
+        names.observe(&owner(DBUS, ":1.41", ""));
+        assert!(names.users.borrow().is_empty());
+        names.observe(&signal(DBUS, "NameLost").append1("org.example.Other"));
+        assert!(names.manager.get());
+        names.observe(&signal(DBUS, "NameLost").append1(MM));
+        assert!(!names.manager.get());
+        names.manager.set(true);
+        names.observe(&owner(DBUS, MM, ":1.7"));
+        assert!(!names.manager.get());
+        // A signal that cannot be read forgets everything.
+        names.manager.set(true);
+        names.observe(&signal(DBUS, "NameOwnerChanged").append1(MM));
+        assert!(!names.manager.get() && names.adapter.borrow().is_none());
     }
 }

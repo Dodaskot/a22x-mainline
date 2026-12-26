@@ -69,10 +69,14 @@ fn write(root: &Path, file: &str, data: impl AsRef<[u8]>, mode: u32) -> String {
 }
 
 fn fake(root: &Path, name: &str) -> (String, usize) {
+    padded(root, name, 0)
+}
+fn padded(root: &Path, name: &str, size: usize) -> (String, usize) {
     let mut buffer = vec![0u8; 64];
     buffer[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     buffer[16..20].copy_from_slice(&[3, 0, 183, 0]);
     buffer.extend_from_slice(name.as_bytes());
+    buffer.resize(size.max(buffer.len()), 0);
     (write(root, name, &buffer, 0o755), buffer.len())
 }
 
@@ -84,6 +88,10 @@ struct Lab {
 }
 impl Lab {
     fn new(source: Source) -> Self {
+        Self::sized(source, 0)
+    }
+    /// The manager padded to at least `size` bytes.
+    fn sized(source: Source, size: usize) -> Self {
         let root = scratch();
         let mut files = Vec::new();
         for rel in receipt::HELPERS {
@@ -93,7 +101,7 @@ impl Lab {
         let manifest=write(&root,MANIFEST,format!("{{\"files\":{{{}}},\"requires\":{{\"mode\":\"native-r\"}},\"schema\":\"a22x-userspace-r1\",\"version\":\"{VERSION}\"}}\n",files.join(",")),0o644);
         let lock = digest(include_bytes!("../../../../Cargo.lock"));
         let git = "bc58756dc6811d53a54b3941f1560847520a5214";
-        let (m, m_size) = fake(&root, MM);
+        let (m, m_size) = padded(&root, MM, size);
         let (o, o_size) = fake(&root, OWNER);
         let mm = write(
             &root,
@@ -259,6 +267,14 @@ fn both_sources_exact_receipt_and_private_profile() {
         write(&lab.root, LOCK, hash, 0o600);
         assert!(proof.current().is_err() && lab.open().is_err());
     }
+}
+
+#[test]
+#[ignore = "isolated tmpfs"]
+fn the_manager_may_have_exactly_the_size_limit() {
+    let limit = MAX_ELF as usize;
+    assert!(Lab::sized(Source::Boot, limit).open().is_ok());
+    assert!(Lab::sized(Source::Boot, limit + 1).open().is_err());
 }
 
 #[test]

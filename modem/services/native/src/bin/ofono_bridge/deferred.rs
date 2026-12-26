@@ -146,6 +146,10 @@ pub(super) struct Queue {
 }
 
 impl Queue {
+    pub(super) fn quiet(&self) -> bool {
+        self.create.is_none() && self.cancel.is_none() && self.held.is_none() && self.sim.is_none()
+    }
+
     pub(super) fn busy_create(&self) -> bool {
         self.create.is_some()
     }

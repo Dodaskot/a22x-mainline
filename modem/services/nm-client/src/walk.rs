@@ -5,7 +5,8 @@ use crate::{
     codec::{self, Profile, Props, Text},
     need,
     policy::{self, nm, IFACE, MODEMS, PORTS},
-    Error, Goal, Slot, ACTIVE, CONNECTION, DEVICE, MODEM, NM, PROPS, SETTINGS, SETTINGS_PATH,
+    Error, Goal, Grant, Slot, ACTIVE, CONNECTION, DEVICE, MODEM, NM, PROPS, SETTINGS,
+    SETTINGS_PATH,
 };
 use dbus::Message;
 
@@ -681,6 +682,13 @@ impl Work {
         owner: &str,
         f: impl FnOnce(policy::Choice<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
+        self.with_profiles(|rows| f(policy::nm_choice(owner, rows, owner)?))
+    }
+
+    pub(super) fn with_profiles<T>(
+        &self,
+        f: impl FnOnce(&[nm::Connection<'_>]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         need(matches!(self.goal, Goal::Choice))?;
         let fields: Vec<_> = self.profiles.iter().map(Profile::fields).collect();
         let sections: Vec<Vec<_>> = fields
@@ -693,7 +701,26 @@ impl Work {
             .zip(&sections)
             .map(|(p, s)| p.view(s))
             .collect();
-        f(policy::nm_choice(owner, &rows, owner)?)
+        f(&rows)
+    }
+
+    pub fn latched_idle(&self) -> bool {
+        matches!(
+            self.goal,
+            Goal::Target {
+                disconnect: false,
+                path: Some(_),
+                ..
+            }
+        ) && self.first.device().is_ok_and(|d| {
+            [&d.fields, &self.end.device].into_iter().all(|p| {
+                p.flag("Autoconnect") == Ok(false)
+                    && p.number("State") == Ok(30)
+                    && p.state_reason() == Ok((30, 0))
+                    && p.inactive_interface()
+                    && p.text("ActiveConnection") == Ok("/")
+            })
+        })
     }
 
     pub fn target(
@@ -701,6 +728,7 @@ impl Work {
         modem: nm::Modem<'_>,
         roaming: bool,
         prior: Option<(&str, &str, u32)>,
+        grant: Grant,
     ) -> Result<crate::Action, Error> {
         let Goal::Target {
             slot,
@@ -742,12 +770,31 @@ impl Work {
             });
         }
         let root = &self.first.root;
+        // Device.Disconnect on the previous SIM latches device auto off.
+        // A newly selected profile may finish that move, once, only on
+        // a neutral idle device. Never write Autoconnect or override the
+        // profile's own policy, a manual release or a changing device.
+        let auto = d.fields.flag("Autoconnect")?;
+        need(self.end.device.flag("Autoconnect")? == auto)?;
+        if !auto {
+            let reason = d.fields.state_reason()?;
+            // NetworkManager also latches a device whose Connect was refused
+            // with SimWrong, and no edit, no flight mode and no time lifts
+            // that. It is ours to lift. A manual release (39) needs an
+            // activation in between, which has ended our latch.
+            need(match grant {
+                Grant::None => false,
+                Grant::Selected => reason == (30, 0),
+                Grant::Refused => reason.0 == 30 && reason.1 != 39,
+            })?;
+            for props in [&d.fields, &self.end.device] {
+                need(props.state_reason()? == reason && props.inactive_interface())?;
+            }
+        }
         need(
             root.flag("NetworkingEnabled")?
                 && root.flag("WwanEnabled")?
                 && root.flag("WwanHardwareEnabled")?
-                && d.fields.flag("Autoconnect")?
-                && self.end.device.flag("Autoconnect")?
                 && d.fields.paths("AvailableConnections")?
                     == self.end.device.paths("AvailableConnections")?
                 && state == 30

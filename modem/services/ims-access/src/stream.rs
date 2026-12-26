@@ -17,7 +17,9 @@ use std::{
     },
 };
 
-const RETRY_NS: u64 = 30_000_000_000;
+/// Only after a helper that failed. A tunnel which was open once comes back
+/// with the next connection attempt: a call may be waiting for it.
+const RETRY_NS: u64 = 5_000_000_000;
 pub(crate) const OPEN_TICK_NS: u64 = 20_000_000;
 const BATCH: usize = 32;
 const PREFIX: usize = 40;
@@ -30,12 +32,32 @@ pub trait Opening {
 pub trait Stream: Read + Write + AsRawFd {}
 impl<T: Read + Write + AsRawFd> Stream for T {}
 
-/// One TUN and one listening socket in their own namespace, nonblocking.
+/// One TUN and one listening or client socket in their own namespace.
 pub trait Tunnel {
     fn fds(&self) -> [RawFd; 2];
     fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>>;
     fn send(&mut self, packet: &[u8]) -> io::Result<()>;
     fn accept(&mut self) -> io::Result<Option<(Box<dyn Stream>, SocketAddrV6)>>;
+    /// The nonblocking client socket, once connected to its one peer.
+    fn client(&mut self) -> io::Result<Option<&mut dyn Stream>> {
+        Err(ErrorKind::Unsupported.into())
+    }
+}
+
+/// Fixed labels for the service journal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Listening {
+    Opening,
+    Ready,
+    /// The helper failed. New attempts wait for a few seconds.
+    Failed,
+    /// A connection attempt within that time was not answered.
+    Postponed,
+    Accepted,
+    /// Another port than the negotiated one, or a second connection.
+    Refused,
+    Ended,
+    Lost,
 }
 
 /// What the scheduler attaches, in this order. Channels are ours to name.
@@ -84,6 +106,7 @@ pub(crate) struct Inbound {
     events: VecDeque<Event>,
     segments: VecDeque<Vec<u8>>,
     retry_ns: u64,
+    pub(crate) notes: Vec<Listening>,
 }
 
 fn blocked(e: &io::Error) -> bool {
@@ -129,15 +152,20 @@ impl Inbound {
             events: VecDeque::new(),
             segments: VecDeque::new(),
             retry_ns: 0,
+            notes: Vec::new(),
         }
     }
 
     /// A verified segment. Only a first SYN can ask for the listener, and
-    /// only once in 30 s after a failure. TCP itself repeats a lost one.
+    /// only once in 5 s after a failed helper. TCP itself repeats a lost one.
     /// Returns whether the owner has to start a helper now.
     pub(crate) fn segment(&mut self, now_ns: u64, bytes: &[u8]) -> bool {
         let start = matches!(self.state, State::Idle);
-        if start && (bytes[13] & 0x17 != 0x02 || now_ns < self.retry_ns) {
+        if start && bytes[13] & 0x17 != 0x02 {
+            return false;
+        }
+        if start && now_ns < self.retry_ns {
+            self.note(Listening::Postponed);
             return false;
         }
         if self.segments.len() < BATCH {
@@ -149,8 +177,20 @@ impl Inbound {
     pub(crate) fn opened(&mut self, now_ns: u64, helper: io::Result<Box<dyn Opening>>) {
         self.retry_ns = now_ns.saturating_add(RETRY_NS);
         match helper {
-            Ok(helper) => self.state = State::Opening(helper),
-            Err(_) => self.close(),
+            Ok(helper) => {
+                self.note(Listening::Opening);
+                self.state = State::Opening(helper);
+            }
+            Err(_) => {
+                self.note(Listening::Failed);
+                self.close();
+            }
+        }
+    }
+
+    fn note(&mut self, label: Listening) {
+        if self.notes.len() < BATCH {
+            self.notes.push(label);
         }
     }
 
@@ -216,21 +256,47 @@ impl Inbound {
         Ok(())
     }
 
-    /// Move everything that is ready. send gets one sealed segment.
+    /// Without associations nothing announces a connection beforehand, so
+    /// the listener is there from the start. Whether to open it now.
+    pub(crate) fn waiting(&self, now_ns: u64) -> bool {
+        matches!(self.state, State::Idle) && now_ns >= self.retry_ns
+    }
+
+    /// Not before then: the scheduler first has to know this path.
+    pub(crate) fn hold(&mut self, until_ns: u64) {
+        self.retry_ns = until_ns;
+    }
+
+    pub(crate) fn retry_ns(&self) -> u64 {
+        self.retry_ns
+    }
+
+    /// The registration has moved on. A connection which still runs may end
+    /// by itself, but the port is free for the successor otherwise.
+    pub(crate) fn retire(&mut self) {
+        if !matches!(&self.state, State::Open(o) if o.pipe.is_some()) {
+            self.close();
+        }
+    }
+
+    /// Move everything that is ready. send gets one sealed segment. Without
+    /// an association there are no segments, and the peer has any port.
     pub(crate) fn poll(
         &mut self,
         (peer, peer_port): (Ipv6Addr, u16),
-        (esp, spi): (&mut Esp, u32),
+        mut guard: Option<(&mut Esp, u32)>,
         channel: u64,
         buffer: &mut [u8],
         send: &mut dyn FnMut(&[u8]),
     ) {
         if let State::Opening(helper) = &mut self.state {
             let Some(result) = helper.poll() else { return };
-            if result
-                .and_then(|tunnel| self.start(tunnel, peer_port, channel))
-                .is_err()
-            {
+            let opened = result.and_then(|tunnel| self.start(tunnel, peer_port, channel));
+            if opened.is_ok() {
+                self.retry_ns = 0;
+                self.note(Listening::Ready);
+            } else {
+                self.note(Listening::Failed);
                 self.close();
             }
         }
@@ -240,14 +306,15 @@ impl Inbound {
         if open
             .pump(
                 (peer, peer_port),
-                (esp, spi),
+                &mut guard,
                 &mut self.segments,
-                &mut self.events,
+                (&mut self.events, &mut self.notes),
                 buffer,
                 send,
             )
             .is_err()
         {
+            self.note(Listening::Lost);
             self.close();
         }
     }
@@ -257,9 +324,9 @@ impl Open {
     fn pump(
         &mut self,
         (peer, peer_port): (Ipv6Addr, u16),
-        (esp, spi): (&mut Esp, u32),
+        guard: &mut Option<(&mut Esp, u32)>,
         segments: &mut VecDeque<Vec<u8>>,
-        events: &mut VecDeque<Event>,
+        (events, notes): (&mut VecDeque<Event>, &mut Vec<Listening>),
         buffer: &mut [u8],
         send: &mut dyn FnMut(&[u8]),
     ) -> io::Result<()> {
@@ -295,7 +362,10 @@ impl Open {
         for _ in 0..BATCH {
             match self.forward.recv(buffer) {
                 Ok(n) if n >= 20 => {
-                    if let Some(packet) = esp.seal(spi, crate::esp::TCP, &buffer[..n]) {
+                    if let Some(packet) = guard
+                        .as_mut()
+                        .and_then(|(esp, spi)| esp.seal(*spi, crate::esp::TCP, &buffer[..n]))
+                    {
                         send(&packet);
                     }
                 }
@@ -304,8 +374,13 @@ impl Open {
                 Err(e) => return Err(e),
             }
         }
+        // First see whether the previous connection has ended. The next one
+        // can be waiting already, with the request that matters.
+        self.exchange(notes, buffer);
         while let Some((stream, from)) = self.tunnel.accept()? {
-            if self.pipe.is_some() || (*from.ip(), from.port()) != (peer, peer_port) {
+            let known = *from.ip() == peer && (guard.is_none() || from.port() == peer_port);
+            if self.pipe.is_some() || !known {
+                notes.push(Listening::Refused);
                 continue;
             }
             let (local, remote) = UnixStream::pair()?;
@@ -315,21 +390,27 @@ impl Open {
                 port: peer_port,
                 stream: remote.into(),
             });
+            notes.push(Listening::Accepted);
             self.pipe = Some(Pipe {
                 peer: stream,
                 local,
                 to_peer: Vec::new(),
                 to_local: Vec::new(),
             });
+            self.exchange(notes, buffer);
         }
+        Ok(())
+    }
+
+    fn exchange(&mut self, notes: &mut Vec<Listening>, buffer: &mut [u8]) {
         if let Some(p) = &mut self.pipe {
             let received = copy(&mut *p.peer, &mut p.local, &mut p.to_local, buffer);
             let sent = copy(&mut p.local, &mut *p.peer, &mut p.to_peer, buffer);
             if received.and(sent).is_err() {
                 // Both ends see the close. The next connection is a new one.
                 self.pipe = None;
+                notes.push(Listening::Ended);
             }
         }
-        Ok(())
     }
 }
